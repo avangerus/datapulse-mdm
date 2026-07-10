@@ -1,0 +1,43 @@
+package io.datapulse.application.web;
+
+import io.datapulse.kernel.CommandContext;
+import io.datapulse.kernel.TenantId;
+import java.time.Instant;
+import java.util.UUID;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.security.oauth2.jwt.Jwt;
+import org.springframework.stereotype.Component;
+import org.springframework.web.server.ResponseStatusException;
+import org.springframework.http.HttpStatus;
+
+@Component
+public class RequestContexts {
+
+    private final String tenantClaim;
+
+    public RequestContexts(@Value("${datapulse.security.tenant-claim}") String tenantClaim) {
+        this.tenantClaim = tenantClaim;
+    }
+
+    public TenantId tenantOf(Jwt jwt) {
+        var claim = jwt.getClaimAsString(tenantClaim);
+        if (claim == null || claim.isBlank()) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Token is missing the tenant claim");
+        }
+        try {
+            return new TenantId(UUID.fromString(claim));
+        } catch (IllegalArgumentException exception) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Tenant claim must be a UUID");
+        }
+    }
+
+    public CommandContext commandContext(Jwt jwt, UUID correlationId) {
+        return new CommandContext(
+                tenantOf(jwt),
+                jwt.getSubject(),
+                UUID.randomUUID(),
+                correlationId,
+                Instant.now()
+        );
+    }
+}

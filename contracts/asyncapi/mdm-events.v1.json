@@ -1,0 +1,1110 @@
+{
+  "asyncapi": "3.0.0",
+  "info": {
+    "title": "DataPulse MDM Events",
+    "version": "1.0.0"
+  },
+  "defaultContentType": "application/json",
+  "channels": {
+    "mdm.events": {
+      "address": "mdm.events",
+      "messages": {
+        "sourceRecordReceived": {
+          "$ref": "#/components/messages/source-record.received.v1"
+        },
+        "sourceRecordRejected": {
+          "$ref": "#/components/messages/source-record.rejected.v1"
+        },
+        "matchCaseReviewRequired": {
+          "$ref": "#/components/messages/match-case.review-required.v1"
+        },
+        "matchCaseResolved": {
+          "$ref": "#/components/messages/match-case.resolved.v1"
+        },
+        "cannotLinkRecorded": {
+          "$ref": "#/components/messages/cannot-link.recorded.v1"
+        },
+        "entityMembershipAdded": {
+          "$ref": "#/components/messages/entity.membership-added.v1"
+        },
+        "entityMembershipRemoved": {
+          "$ref": "#/components/messages/entity.membership-removed.v1"
+        },
+        "goldenRecordCalculated": {
+          "$ref": "#/components/messages/golden-record.calculated.v1"
+        },
+        "goldenRecordQualityChanged": {
+          "$ref": "#/components/messages/golden-record.quality-changed.v1"
+        },
+        "goldenRecordPublished": {
+          "$ref": "#/components/messages/golden-record.published.v1"
+        },
+        "changeRequestCreated": {
+          "$ref": "#/components/messages/change-request.created.v1"
+        },
+        "changeRequestSubmitted": {
+          "$ref": "#/components/messages/change-request.submitted.v1"
+        },
+        "changeRequestApproved": {
+          "$ref": "#/components/messages/change-request.approved.v1"
+        },
+        "changeRequestRejected": {
+          "$ref": "#/components/messages/change-request.rejected.v1"
+        },
+        "changeRequestPublished": {
+          "$ref": "#/components/messages/change-request.published.v1"
+        },
+        "modelDrafted": {
+          "$ref": "#/components/messages/model.drafted.v1"
+        },
+        "modelPublished": {
+          "$ref": "#/components/messages/model.published.v1"
+        },
+        "ingestionBatchRegistered": {
+          "$ref": "#/components/messages/ingestion.batch-registered.v1"
+        },
+        "ingestionBatchClosed": {
+          "$ref": "#/components/messages/ingestion.batch-closed.v1"
+        }
+      }
+    }
+  },
+  "operations": {
+    "publishMdmEvents": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/mdm.events"
+      }
+    }
+  },
+  "components": {
+    "messages": {
+      "source-record.received.v1": {
+        "name": "source-record.received.v1",
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventId",
+            "eventType",
+            "tenantId",
+            "aggregateId",
+            "aggregateVersion",
+            "occurredAt",
+            "correlationId",
+            "causationId",
+            "payload"
+          ],
+          "properties": {
+            "eventId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "eventType": {
+              "const": "source-record.received.v1"
+            },
+            "tenantId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateVersion": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "occurredAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "correlationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "causationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "payload": {
+              "type": "object"
+            }
+          }
+        }
+      },
+      "source-record.rejected.v1": {
+        "name": "source-record.rejected.v1",
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventId",
+            "eventType",
+            "tenantId",
+            "aggregateId",
+            "aggregateVersion",
+            "occurredAt",
+            "correlationId",
+            "causationId",
+            "payload"
+          ],
+          "properties": {
+            "eventId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "eventType": {
+              "const": "source-record.rejected.v1"
+            },
+            "tenantId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateVersion": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "occurredAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "correlationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "causationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "payload": {
+              "type": "object"
+            }
+          }
+        }
+      },
+      "match-case.review-required.v1": {
+        "name": "match-case.review-required.v1",
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventId",
+            "eventType",
+            "tenantId",
+            "aggregateId",
+            "aggregateVersion",
+            "occurredAt",
+            "correlationId",
+            "causationId",
+            "payload"
+          ],
+          "properties": {
+            "eventId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "eventType": {
+              "const": "match-case.review-required.v1"
+            },
+            "tenantId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateVersion": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "occurredAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "correlationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "causationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "payload": {
+              "type": "object"
+            }
+          }
+        }
+      },
+      "match-case.resolved.v1": {
+        "name": "match-case.resolved.v1",
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventId",
+            "eventType",
+            "tenantId",
+            "aggregateId",
+            "aggregateVersion",
+            "occurredAt",
+            "correlationId",
+            "causationId",
+            "payload"
+          ],
+          "properties": {
+            "eventId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "eventType": {
+              "const": "match-case.resolved.v1"
+            },
+            "tenantId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateVersion": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "occurredAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "correlationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "causationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "payload": {
+              "type": "object"
+            }
+          }
+        }
+      },
+      "cannot-link.recorded.v1": {
+        "name": "cannot-link.recorded.v1",
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventId",
+            "eventType",
+            "tenantId",
+            "aggregateId",
+            "aggregateVersion",
+            "occurredAt",
+            "correlationId",
+            "causationId",
+            "payload"
+          ],
+          "properties": {
+            "eventId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "eventType": {
+              "const": "cannot-link.recorded.v1"
+            },
+            "tenantId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateVersion": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "occurredAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "correlationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "causationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "payload": {
+              "type": "object"
+            }
+          }
+        }
+      },
+      "entity.membership-added.v1": {
+        "name": "entity.membership-added.v1",
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventId",
+            "eventType",
+            "tenantId",
+            "aggregateId",
+            "aggregateVersion",
+            "occurredAt",
+            "correlationId",
+            "causationId",
+            "payload"
+          ],
+          "properties": {
+            "eventId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "eventType": {
+              "const": "entity.membership-added.v1"
+            },
+            "tenantId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateVersion": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "occurredAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "correlationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "causationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "payload": {
+              "type": "object"
+            }
+          }
+        }
+      },
+      "entity.membership-removed.v1": {
+        "name": "entity.membership-removed.v1",
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventId",
+            "eventType",
+            "tenantId",
+            "aggregateId",
+            "aggregateVersion",
+            "occurredAt",
+            "correlationId",
+            "causationId",
+            "payload"
+          ],
+          "properties": {
+            "eventId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "eventType": {
+              "const": "entity.membership-removed.v1"
+            },
+            "tenantId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateVersion": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "occurredAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "correlationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "causationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "payload": {
+              "type": "object"
+            }
+          }
+        }
+      },
+      "golden-record.calculated.v1": {
+        "name": "golden-record.calculated.v1",
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventId",
+            "eventType",
+            "tenantId",
+            "aggregateId",
+            "aggregateVersion",
+            "occurredAt",
+            "correlationId",
+            "causationId",
+            "payload"
+          ],
+          "properties": {
+            "eventId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "eventType": {
+              "const": "golden-record.calculated.v1"
+            },
+            "tenantId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateVersion": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "occurredAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "correlationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "causationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "payload": {
+              "type": "object"
+            }
+          }
+        }
+      },
+      "golden-record.quality-changed.v1": {
+        "name": "golden-record.quality-changed.v1",
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventId",
+            "eventType",
+            "tenantId",
+            "aggregateId",
+            "aggregateVersion",
+            "occurredAt",
+            "correlationId",
+            "causationId",
+            "payload"
+          ],
+          "properties": {
+            "eventId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "eventType": {
+              "const": "golden-record.quality-changed.v1"
+            },
+            "tenantId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateVersion": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "occurredAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "correlationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "causationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "payload": {
+              "type": "object"
+            }
+          }
+        }
+      },
+      "golden-record.published.v1": {
+        "name": "golden-record.published.v1",
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventId",
+            "eventType",
+            "tenantId",
+            "aggregateId",
+            "aggregateVersion",
+            "occurredAt",
+            "correlationId",
+            "causationId",
+            "payload"
+          ],
+          "properties": {
+            "eventId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "eventType": {
+              "const": "golden-record.published.v1"
+            },
+            "tenantId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateVersion": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "occurredAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "correlationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "causationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "payload": {
+              "type": "object"
+            }
+          }
+        }
+      },
+      "change-request.created.v1": {
+        "name": "change-request.created.v1",
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventId",
+            "eventType",
+            "tenantId",
+            "aggregateId",
+            "aggregateVersion",
+            "occurredAt",
+            "correlationId",
+            "causationId",
+            "payload"
+          ],
+          "properties": {
+            "eventId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "eventType": {
+              "const": "change-request.created.v1"
+            },
+            "tenantId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateVersion": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "occurredAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "correlationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "causationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "payload": {
+              "type": "object"
+            }
+          }
+        }
+      },
+      "change-request.submitted.v1": {
+        "name": "change-request.submitted.v1",
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventId",
+            "eventType",
+            "tenantId",
+            "aggregateId",
+            "aggregateVersion",
+            "occurredAt",
+            "correlationId",
+            "causationId",
+            "payload"
+          ],
+          "properties": {
+            "eventId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "eventType": {
+              "const": "change-request.submitted.v1"
+            },
+            "tenantId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateVersion": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "occurredAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "correlationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "causationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "payload": {
+              "type": "object"
+            }
+          }
+        }
+      },
+      "change-request.approved.v1": {
+        "name": "change-request.approved.v1",
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventId",
+            "eventType",
+            "tenantId",
+            "aggregateId",
+            "aggregateVersion",
+            "occurredAt",
+            "correlationId",
+            "causationId",
+            "payload"
+          ],
+          "properties": {
+            "eventId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "eventType": {
+              "const": "change-request.approved.v1"
+            },
+            "tenantId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateVersion": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "occurredAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "correlationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "causationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "payload": {
+              "type": "object"
+            }
+          }
+        }
+      },
+      "change-request.rejected.v1": {
+        "name": "change-request.rejected.v1",
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventId",
+            "eventType",
+            "tenantId",
+            "aggregateId",
+            "aggregateVersion",
+            "occurredAt",
+            "correlationId",
+            "causationId",
+            "payload"
+          ],
+          "properties": {
+            "eventId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "eventType": {
+              "const": "change-request.rejected.v1"
+            },
+            "tenantId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateVersion": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "occurredAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "correlationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "causationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "payload": {
+              "type": "object"
+            }
+          }
+        }
+      },
+      "change-request.published.v1": {
+        "name": "change-request.published.v1",
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventId",
+            "eventType",
+            "tenantId",
+            "aggregateId",
+            "aggregateVersion",
+            "occurredAt",
+            "correlationId",
+            "causationId",
+            "payload"
+          ],
+          "properties": {
+            "eventId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "eventType": {
+              "const": "change-request.published.v1"
+            },
+            "tenantId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateVersion": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "occurredAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "correlationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "causationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "payload": {
+              "type": "object"
+            }
+          }
+        }
+      },
+      "model.drafted.v1": {
+        "name": "model.drafted.v1",
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventId",
+            "eventType",
+            "tenantId",
+            "aggregateId",
+            "aggregateVersion",
+            "occurredAt",
+            "correlationId",
+            "causationId",
+            "payload"
+          ],
+          "properties": {
+            "eventId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "eventType": {
+              "const": "model.drafted.v1"
+            },
+            "tenantId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateVersion": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "occurredAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "correlationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "causationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "payload": {
+              "type": "object"
+            }
+          }
+        }
+      },
+      "model.published.v1": {
+        "name": "model.published.v1",
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventId",
+            "eventType",
+            "tenantId",
+            "aggregateId",
+            "aggregateVersion",
+            "occurredAt",
+            "correlationId",
+            "causationId",
+            "payload"
+          ],
+          "properties": {
+            "eventId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "eventType": {
+              "const": "model.published.v1"
+            },
+            "tenantId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateVersion": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "occurredAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "correlationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "causationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "payload": {
+              "type": "object"
+            }
+          }
+        }
+      },
+      "ingestion.batch-registered.v1": {
+        "name": "ingestion.batch-registered.v1",
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventId",
+            "eventType",
+            "tenantId",
+            "aggregateId",
+            "aggregateVersion",
+            "occurredAt",
+            "correlationId",
+            "causationId",
+            "payload"
+          ],
+          "properties": {
+            "eventId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "eventType": {
+              "const": "ingestion.batch-registered.v1"
+            },
+            "tenantId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateVersion": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "occurredAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "correlationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "causationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "payload": {
+              "type": "object"
+            }
+          }
+        }
+      },
+      "ingestion.batch-closed.v1": {
+        "name": "ingestion.batch-closed.v1",
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventId",
+            "eventType",
+            "tenantId",
+            "aggregateId",
+            "aggregateVersion",
+            "occurredAt",
+            "correlationId",
+            "causationId",
+            "payload"
+          ],
+          "properties": {
+            "eventId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "eventType": {
+              "const": "ingestion.batch-closed.v1"
+            },
+            "tenantId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateVersion": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "occurredAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "correlationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "causationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "payload": {
+              "type": "object"
+            }
+          }
+        }
+      }
+    }
+  }
+}

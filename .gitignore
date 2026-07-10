@@ -1,0 +1,12 @@
+.gradle/
+**/build/
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+*.local
+*.log
+.idea/
+.vscode/
+

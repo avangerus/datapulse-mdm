@@ -1,0 +1,134 @@
+package io.datapulse.controlplane.api;
+
+import io.datapulse.controlplane.internal.EntityModelParser;
+import java.math.BigDecimal;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+
+public record EntityModel(
+        String domain,
+        String entityType,
+        long version,
+        List<AttributeDef> attributes,
+        MatchingConfig matching,
+        Map<String, RuleRef> survivorship,
+        LifecycleConfig lifecycle
+) {
+    public EntityModel {
+        requireText(domain, "domain");
+        requireText(entityType, "entityType");
+        if (version < 1) throw new IllegalArgumentException("version starts at one");
+        attributes = List.copyOf(attributes);
+        if (attributes.isEmpty()) throw new IllegalArgumentException("attributes are required");
+        Objects.requireNonNull(matching, "matching");
+        survivorship = Map.copyOf(survivorship);
+        if (survivorship.isEmpty()) throw new IllegalArgumentException("survivorship rules are required");
+        Objects.requireNonNull(lifecycle, "lifecycle");
+    }
+
+    public static EntityModel parse(Map<String, Object> definition) {
+        return EntityModelParser.parse(definition);
+    }
+
+    public AttributeDef attribute(String name) {
+        return attributes.stream()
+                .filter(candidate -> candidate.name().equals(name))
+                .findFirst()
+                .orElseThrow(() -> new IllegalArgumentException("Unknown attribute: " + name));
+    }
+
+    public boolean hasAttribute(String name) {
+        return attributes.stream().anyMatch(candidate -> candidate.name().equals(name));
+    }
+
+    public record AttributeDef(
+            String name,
+            AttributeType type,
+            boolean required,
+            Classification classification,
+            boolean deprecated,
+            boolean searchable
+    ) {
+        public AttributeDef {
+            requireText(name, "attribute name");
+            Objects.requireNonNull(type, "attribute type");
+            Objects.requireNonNull(classification, "classification");
+        }
+    }
+
+    public enum AttributeType {
+        STRING, INTEGER, DECIMAL, BOOLEAN, DATE, INSTANT, OBJECT, COLLECTION, REFERENCE
+    }
+
+    public enum Classification {
+        PUBLIC, INTERNAL, CONFIDENTIAL, RESTRICTED
+    }
+
+    public record RuleRef(String id, long ruleVersion, String kind, BigDecimal weight) {
+        public RuleRef {
+            requireText(id, "rule id");
+            if (ruleVersion < 1) throw new IllegalArgumentException("rule version starts at one");
+            requireText(kind, "rule kind");
+            Objects.requireNonNull(weight, "weight");
+        }
+    }
+
+    public record MatchingConfig(
+            List<List<String>> blockingKeys,
+            List<RuleRef> features,
+            Decision decision
+    ) {
+        public MatchingConfig {
+            blockingKeys = blockingKeys.stream().map(List::copyOf).toList();
+            if (blockingKeys.isEmpty()) throw new IllegalArgumentException("blockingKeys are required");
+            features = List.copyOf(features);
+            if (features.isEmpty()) throw new IllegalArgumentException("features are required");
+            Objects.requireNonNull(decision, "decision");
+        }
+    }
+
+    public record Decision(BigDecimal autoMatchAt, BigDecimal reviewAt, Set<String> conflictFeatures) {
+        public Decision {
+            Objects.requireNonNull(autoMatchAt, "autoMatchAt");
+            Objects.requireNonNull(reviewAt, "reviewAt");
+            if (autoMatchAt.compareTo(reviewAt) <= 0) {
+                throw new IllegalArgumentException("autoMatchAt must exceed reviewAt");
+            }
+            conflictFeatures = Set.copyOf(conflictFeatures);
+        }
+    }
+
+    public record LifecycleConfig(String initialState, Set<String> states, List<TransitionDef> transitions) {
+        public LifecycleConfig {
+            requireText(initialState, "initialState");
+            states = Set.copyOf(states);
+            if (states.size() < 2) throw new IllegalArgumentException("at least two lifecycle states are required");
+            if (!states.contains(initialState)) throw new IllegalArgumentException("initialState must be a declared state");
+            transitions = List.copyOf(transitions);
+            if (transitions.isEmpty()) throw new IllegalArgumentException("transitions are required");
+            for (var transition : transitions) {
+                if (!states.contains(transition.from()) || !states.contains(transition.to())) {
+                    throw new IllegalArgumentException("transition states must be declared: " + transition.event());
+                }
+            }
+        }
+    }
+
+    public record TransitionDef(String event, String from, String to, List<String> guards, String approvalPolicy) {
+        public TransitionDef {
+            requireText(event, "event");
+            requireText(from, "from");
+            requireText(to, "to");
+            if (from.equals(to)) throw new IllegalArgumentException("transition must change state: " + event);
+            guards = List.copyOf(guards);
+            if (guards.isEmpty()) throw new IllegalArgumentException("guards are required: " + event);
+            requireText(approvalPolicy, "approvalPolicy");
+        }
+    }
+
+    private static void requireText(String value, String name) {
+        if (value == null || value.isBlank()) throw new IllegalArgumentException(name + " is required");
+    }
+}

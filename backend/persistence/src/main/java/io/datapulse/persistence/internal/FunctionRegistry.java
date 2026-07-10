@@ -1,0 +1,156 @@
+package io.datapulse.persistence.internal;
+
+import java.util.List;
+import java.util.Map;
+
+public final class FunctionRegistry {
+
+    public enum Kind { UUID, TEXT, BIGINT, NUMERIC, BOOLEAN, JSONB, UUID_ARRAY }
+
+    public record SqlParam(String name, Kind kind) {
+    }
+
+    public record FunctionBinding(String function, List<SqlParam> params) {
+        public String sql() {
+            var placeholders = String.join(", ", java.util.Collections.nCopies(params.size(), "?"));
+            return "SELECT " + function + "(" + placeholders + ")";
+        }
+    }
+
+    private static final List<SqlParam> CONTEXT_PREFIX = List.of(
+            new SqlParam("p_tenant_id", Kind.UUID),
+            new SqlParam("p_actor_id", Kind.TEXT),
+            new SqlParam("p_request_id", Kind.UUID),
+            new SqlParam("p_correlation_id", Kind.UUID),
+            new SqlParam("p_idempotency_key", Kind.UUID)
+    );
+
+    private static final Map<String, FunctionBinding> BINDINGS = Map.ofEntries(
+            Map.entry("append-source-record", binding("mdm_api.append_source_record",
+                    new SqlParam("p_source_system", Kind.TEXT),
+                    new SqlParam("p_source_entity_type", Kind.TEXT),
+                    new SqlParam("p_external_id", Kind.TEXT),
+                    new SqlParam("p_canonical_entity_type", Kind.TEXT),
+                    new SqlParam("p_schema_version", Kind.BIGINT),
+                    new SqlParam("p_original_payload", Kind.JSONB),
+                    new SqlParam("p_normalized_payload", Kind.JSONB),
+                    new SqlParam("p_checksum", Kind.TEXT),
+                    new SqlParam("p_reason", Kind.TEXT))),
+            Map.entry("append-source-record-batched", binding("mdm_api.append_source_record_batched",
+                    new SqlParam("p_batch_id", Kind.UUID),
+                    new SqlParam("p_source_system", Kind.TEXT),
+                    new SqlParam("p_source_entity_type", Kind.TEXT),
+                    new SqlParam("p_external_id", Kind.TEXT),
+                    new SqlParam("p_canonical_entity_type", Kind.TEXT),
+                    new SqlParam("p_schema_version", Kind.BIGINT),
+                    new SqlParam("p_original_payload", Kind.JSONB),
+                    new SqlParam("p_normalized_payload", Kind.JSONB),
+                    new SqlParam("p_checksum", Kind.TEXT),
+                    new SqlParam("p_reason", Kind.TEXT))),
+            Map.entry("reject-source-record", binding("mdm_api.reject_source_record",
+                    new SqlParam("p_batch_id", Kind.UUID),
+                    new SqlParam("p_source_system", Kind.TEXT),
+                    new SqlParam("p_source_entity_type", Kind.TEXT),
+                    new SqlParam("p_external_id", Kind.TEXT),
+                    new SqlParam("p_error_code", Kind.TEXT),
+                    new SqlParam("p_error_message", Kind.TEXT),
+                    new SqlParam("p_reason", Kind.TEXT))),
+            Map.entry("register-ingestion-batch", binding("mdm_api.register_ingestion_batch",
+                    new SqlParam("p_source_system", Kind.TEXT),
+                    new SqlParam("p_expected_count", Kind.BIGINT),
+                    new SqlParam("p_reason", Kind.TEXT))),
+            Map.entry("close-ingestion-batch", binding("mdm_api.close_ingestion_batch",
+                    new SqlParam("p_batch_id", Kind.UUID),
+                    new SqlParam("p_submitted_count", Kind.BIGINT),
+                    new SqlParam("p_accepted_count", Kind.BIGINT),
+                    new SqlParam("p_rejected_count", Kind.BIGINT),
+                    new SqlParam("p_status", Kind.TEXT),
+                    new SqlParam("p_reason", Kind.TEXT))),
+            Map.entry("create-model-version", binding("mdm_api.create_model_version",
+                    new SqlParam("p_model_id", Kind.TEXT),
+                    new SqlParam("p_definition", Kind.JSONB),
+                    new SqlParam("p_checksum", Kind.TEXT),
+                    new SqlParam("p_reason", Kind.TEXT))),
+            Map.entry("publish-model-version", binding("mdm_api.publish_model_version",
+                    new SqlParam("p_model_id", Kind.TEXT),
+                    new SqlParam("p_base_version", Kind.BIGINT),
+                    new SqlParam("p_reason", Kind.TEXT))),
+            Map.entry("add-membership", binding("mdm_api.add_membership",
+                    new SqlParam("p_entity_type", Kind.TEXT),
+                    new SqlParam("p_source_record_id", Kind.UUID),
+                    new SqlParam("p_target_master_entity_id", Kind.UUID),
+                    new SqlParam("p_membership_type", Kind.TEXT),
+                    new SqlParam("p_match_decision_id", Kind.UUID),
+                    new SqlParam("p_explanations", Kind.JSONB),
+                    new SqlParam("p_reason", Kind.TEXT))),
+            Map.entry("record-match-case", binding("mdm_api.record_match_case",
+                    new SqlParam("p_entity_type", Kind.TEXT),
+                    new SqlParam("p_left_source_record_id", Kind.UUID),
+                    new SqlParam("p_right_source_record_id", Kind.UUID),
+                    new SqlParam("p_decision", Kind.TEXT),
+                    new SqlParam("p_score", Kind.NUMERIC),
+                    new SqlParam("p_explanations", Kind.JSONB),
+                    new SqlParam("p_reason", Kind.TEXT))),
+            Map.entry("record-cannot-link", binding("mdm_api.record_cannot_link",
+                    new SqlParam("p_entity_type", Kind.TEXT),
+                    new SqlParam("p_left_source_record_id", Kind.UUID),
+                    new SqlParam("p_right_source_record_id", Kind.UUID),
+                    new SqlParam("p_reason", Kind.TEXT))),
+            Map.entry("calculate-golden-record", binding("mdm_api.calculate_golden_record",
+                    new SqlParam("p_master_entity_id", Kind.UUID),
+                    new SqlParam("p_schema_version", Kind.BIGINT),
+                    new SqlParam("p_payload", Kind.JSONB),
+                    new SqlParam("p_quality_score", Kind.NUMERIC),
+                    new SqlParam("p_lifecycle_state", Kind.TEXT),
+                    new SqlParam("p_provenance", Kind.JSONB),
+                    new SqlParam("p_reason", Kind.TEXT))),
+            Map.entry("publish-golden-record", binding("mdm_api.publish_golden_record",
+                    new SqlParam("p_master_entity_id", Kind.UUID),
+                    new SqlParam("p_base_version", Kind.BIGINT),
+                    new SqlParam("p_lifecycle_state", Kind.TEXT),
+                    new SqlParam("p_reason", Kind.TEXT))),
+            Map.entry("create-change-request", binding("mdm_api.create_change_request",
+                    new SqlParam("p_master_entity_id", Kind.UUID),
+                    new SqlParam("p_base_version", Kind.BIGINT),
+                    new SqlParam("p_patch", Kind.JSONB),
+                    new SqlParam("p_reason", Kind.TEXT))),
+            Map.entry("transition-change-request", binding("mdm_api.transition_change_request",
+                    new SqlParam("p_change_request_id", Kind.UUID),
+                    new SqlParam("p_action", Kind.TEXT),
+                    new SqlParam("p_reason", Kind.TEXT))),
+            Map.entry("publish-change-request", binding("mdm_api.publish_change_request",
+                    new SqlParam("p_change_request_id", Kind.UUID),
+                    new SqlParam("p_final_payload", Kind.JSONB),
+                    new SqlParam("p_provenance", Kind.JSONB),
+                    new SqlParam("p_quality_score", Kind.NUMERIC),
+                    new SqlParam("p_lifecycle_state", Kind.TEXT),
+                    new SqlParam("p_reason", Kind.TEXT))),
+            Map.entry("merge-match-case", binding("mdm_api.merge_match_case",
+                    new SqlParam("p_match_case_id", Kind.UUID),
+                    new SqlParam("p_target_master_entity_id", Kind.UUID),
+                    new SqlParam("p_reason", Kind.TEXT))),
+            Map.entry("reject-match-case", binding("mdm_api.reject_match_case",
+                    new SqlParam("p_match_case_id", Kind.UUID),
+                    new SqlParam("p_resolution", Kind.TEXT),
+                    new SqlParam("p_reason", Kind.TEXT))),
+            Map.entry("unmerge-entity", binding("mdm_api.unmerge_entity",
+                    new SqlParam("p_master_entity_id", Kind.UUID),
+                    new SqlParam("p_source_record_ids", Kind.UUID_ARRAY),
+                    new SqlParam("p_reason", Kind.TEXT)))
+    );
+
+    private FunctionRegistry() {
+    }
+
+    public static FunctionBinding forOperation(String operation) {
+        var binding = BINDINGS.get(operation);
+        if (binding == null) throw new IllegalArgumentException("No SQL binding for operation: " + operation);
+        return binding;
+    }
+
+    private static FunctionBinding binding(String function, SqlParam... specific) {
+        var params = new java.util.ArrayList<>(CONTEXT_PREFIX);
+        params.addAll(List.of(specific));
+        return new FunctionBinding(function, List.copyOf(params));
+    }
+}

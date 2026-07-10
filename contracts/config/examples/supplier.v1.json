@@ -1,0 +1,36 @@
+{
+  "apiVersion": "datapulse.io/v1",
+  "domain": "procurement",
+  "entityType": "supplier",
+  "version": 1,
+  "attributes": [
+    { "name": "legalName", "type": "string", "required": true, "classification": "internal", "searchable": true },
+    { "name": "taxId", "type": "string", "required": true, "classification": "confidential", "searchable": true },
+    { "name": "registrationNumber", "type": "string", "required": false, "classification": "confidential", "searchable": true },
+    { "name": "legalAddress", "type": "object", "required": false, "classification": "internal", "searchable": true }
+  ],
+  "matching": {
+    "blockingKeys": [["taxId"], ["registrationNumber"]],
+    "features": [
+      { "id": "taxIdExact", "version": 1, "kind": "exact", "weight": 100 },
+      { "id": "registrationNumberConflict", "version": 1, "kind": "conflict", "weight": -150 },
+      { "id": "legalNameSimilarity", "version": 1, "kind": "similarity", "weight": 25 }
+    ],
+    "decision": { "autoMatchAt": 100, "reviewAt": 65, "conflictFeatures": ["registrationNumberConflict"] }
+  },
+  "survivorship": {
+    "legalName": { "id": "legalNamePriority", "version": 1, "kind": "sourcePriority" },
+    "taxId": { "id": "taxIdPriority", "version": 1, "kind": "sourcePriority" }
+  },
+  "lifecycle": {
+    "initialState": "draft",
+    "states": ["draft", "review", "approved", "published", "rejected"],
+    "transitions": [
+      { "event": "submit", "from": "draft", "to": "review", "guards": ["qualityPassed"], "approvalPolicy": "supplierReview" },
+      { "event": "approve", "from": "review", "to": "approved", "guards": ["separationOfDuties"], "approvalPolicy": "supplierApproval" },
+      { "event": "publish", "from": "approved", "to": "published", "guards": ["noCriticalIssues"], "approvalPolicy": "supplierPublication" },
+      { "event": "reject", "from": "review", "to": "rejected", "guards": ["reasonRequired"], "approvalPolicy": "supplierReview" }
+    ]
+  }
+}
+

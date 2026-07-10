@@ -1,0 +1,13 @@
+{
+  "algorithm": "sha256",
+  "migrations": {
+    "database/migrations/V0001__foundation.sql": "b08cb48b17bd018fb65d91f07a33d9f72fd7d63b08d2da0ef4374e7e5a3387e4",
+    "database/migrations/V0002__append_source_record_api.sql": "38a4b647832e0027a2e85da69748324affc771ee08973bc3f1d8e79e79451b32",
+    "database/migrations/V0003__model_api.sql": "66020d5308d675800f0534fcf73634bffc39f37624c8980585e48552aeebbac9",
+    "database/migrations/V0004__matching_api.sql": "dc5cb2bb658dc76b73fb183fe4b14f5e5113ddd83f3788b1a3cd2b5c9675e515",
+    "database/migrations/V0005__golden_api.sql": "67f17cf6cd89f87edc7eeb5f88ee83113bb480b75f201f5e758b55ad7f72dd26",
+    "database/migrations/V0006__change_api.sql": "b26f078615370073f098447371bc689e9220fbbfa475ef51b62ae86196b16a25",
+    "database/migrations/V0007__stewardship_api.sql": "ba42bf797ac0888221c8a69ffcb9f2a83a0acc4cff366d6bd73e4cd794da6f70",
+    "database/migrations/V0008__ingestion_batch_api.sql": "26415ba94ee29b0fc614ceae2cbe1d07bbb20d82c425f73373d4126568236760"
+  }
+}

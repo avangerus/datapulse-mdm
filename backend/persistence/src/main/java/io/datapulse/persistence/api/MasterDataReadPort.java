@@ -1,0 +1,101 @@
+package io.datapulse.persistence.api;
+
+import io.datapulse.kernel.TenantId;
+import java.math.BigDecimal;
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+
+public interface MasterDataReadPort {
+
+    Optional<GoldenRecordView> latestGolden(TenantId tenantId, String entityType, UUID entityId);
+
+    Optional<GoldenRecordView> goldenVersion(TenantId tenantId, String entityType, UUID entityId, long version);
+
+    Page<EntitySummary> listEntities(TenantId tenantId, String entityType, EntityFilter filter, int pageSize, int offset);
+
+    List<VersionSummary> versions(TenantId tenantId, UUID entityId, int pageSize, int offset);
+
+    List<MembershipView> sources(TenantId tenantId, UUID entityId, boolean includeRemoved);
+
+    List<LineageEventView> lineage(TenantId tenantId, UUID entityId);
+
+    record EntityFilter(
+            Optional<String> query,
+            Optional<String> externalId,
+            Optional<String> sourceSystem,
+            Optional<String> lifecycleState
+    ) {
+    }
+
+    record GoldenRecordView(
+            UUID entityId,
+            String entityType,
+            long version,
+            long schemaVersion,
+            Map<String, Object> payload,
+            String lifecycleState,
+            BigDecimal qualityScore,
+            String status,
+            Instant calculatedAt,
+            List<ProvenanceView> provenance
+    ) {
+    }
+
+    record ProvenanceView(
+            String attributePath,
+            Object selectedValue,
+            UUID sourceRecordVersionId,
+            String selectionRuleId,
+            BigDecimal confidence,
+            boolean manualOverride,
+            Instant selectedAt
+    ) {
+    }
+
+    record EntitySummary(
+            UUID entityId,
+            String entityType,
+            long version,
+            String lifecycleState,
+            BigDecimal qualityScore,
+            Instant updatedAt,
+            String displayName
+    ) {
+    }
+
+    record VersionSummary(
+            long version,
+            String status,
+            String lifecycleState,
+            BigDecimal qualityScore,
+            Instant calculatedAt,
+            Instant publishedAt
+    ) {
+    }
+
+    record MembershipView(
+            UUID sourceRecordId,
+            String sourceSystem,
+            String sourceEntityType,
+            String externalId,
+            String membershipType,
+            Instant addedAt,
+            Instant removedAt
+    ) {
+    }
+
+    record LineageEventView(
+            Instant occurredAt,
+            String action,
+            String objectType,
+            UUID objectId,
+            String actor,
+            String reason,
+            Long newVersion,
+            Map<String, Object> details
+    ) {
+    }
+}

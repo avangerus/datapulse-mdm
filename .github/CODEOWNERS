@@ -1,0 +1,7 @@
+/architecture/ @datapulse/architecture
+/contracts/ @datapulse/architecture @datapulse/frontend @datapulse/backend
+/database/migrations/ @datapulse/database @datapulse/security
+/tools/quality-gate.mjs @datapulse/architecture @datapulse/security
+/.github/workflows/ @datapulse/security
+/deploy/ @datapulse/platform @datapulse/security
+

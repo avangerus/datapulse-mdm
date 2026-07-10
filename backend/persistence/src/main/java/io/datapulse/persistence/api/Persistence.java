@@ -1,0 +1,78 @@
+package io.datapulse.persistence.api;
+
+import io.datapulse.delivery.api.OutboxReadPort;
+import io.datapulse.persistence.internal.Db;
+import io.datapulse.persistence.internal.JdbcAtomicMutationStore;
+import io.datapulse.persistence.internal.JdbcChangeReadPort;
+import io.datapulse.persistence.internal.JdbcIngestionReadPort;
+import io.datapulse.persistence.internal.JdbcMasterDataReadPort;
+import io.datapulse.persistence.internal.JdbcModelReadPort;
+import io.datapulse.persistence.internal.JdbcOutboxPort;
+import io.datapulse.persistence.internal.JdbcStewardshipReadPort;
+import io.datapulse.persistence.internal.JdbcWorkerReadPort;
+
+public final class Persistence implements AutoCloseable {
+
+    private final Db db;
+    private final AtomicMutationStore mutations;
+    private final MasterDataReadPort masterData;
+    private final StewardshipReadPort stewardship;
+    private final ChangeReadPort changes;
+    private final ModelReadPort models;
+    private final IngestionReadPort ingestion;
+    private final WorkerReadPort worker;
+    private final OutboxReadPort outbox;
+
+    Persistence(Db db) {
+        this.db = db;
+        this.mutations = new JdbcAtomicMutationStore(db);
+        this.masterData = new JdbcMasterDataReadPort(db);
+        this.stewardship = new JdbcStewardshipReadPort(db);
+        this.changes = new JdbcChangeReadPort(db);
+        this.models = new JdbcModelReadPort(db);
+        this.ingestion = new JdbcIngestionReadPort(db);
+        this.worker = new JdbcWorkerReadPort(db);
+        this.outbox = new JdbcOutboxPort(db);
+    }
+
+    public AtomicMutationStore mutations() {
+        return mutations;
+    }
+
+    public MasterDataReadPort masterData() {
+        return masterData;
+    }
+
+    public StewardshipReadPort stewardship() {
+        return stewardship;
+    }
+
+    public ChangeReadPort changes() {
+        return changes;
+    }
+
+    public ModelReadPort models() {
+        return models;
+    }
+
+    public IngestionReadPort ingestion() {
+        return ingestion;
+    }
+
+    public WorkerReadPort worker() {
+        return worker;
+    }
+
+    public OutboxReadPort outbox() {
+        return outbox;
+    }
+
+    Db db() {
+        return db;
+    }
+
+    @Override
+    public void close() {
+        db.close();
+    }
+}

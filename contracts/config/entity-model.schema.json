@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://datapulse.local/schemas/entity-model.v1.json",
+  "title": "Published MDM entity model",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["apiVersion", "domain", "entityType", "version", "attributes", "matching", "survivorship", "lifecycle"],
+  "properties": {
+    "apiVersion": { "const": "datapulse.io/v1" },
+    "domain": { "$ref": "#/$defs/id" },
+    "entityType": { "$ref": "#/$defs/id" },
+    "version": { "type": "integer", "minimum": 1 },
+    "attributes": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "type", "required", "classification"],
+        "properties": {
+          "name": { "$ref": "#/$defs/id" },
+          "type": { "enum": ["string", "integer", "decimal", "boolean", "date", "instant", "object", "collection", "reference"] },
+          "required": { "type": "boolean" },
+          "classification": { "enum": ["public", "internal", "confidential", "restricted"] },
+          "deprecated": { "type": "boolean", "default": false },
+          "searchable": { "type": "boolean", "default": false }
+        }
+      }
+    },
+    "matching": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["blockingKeys", "features", "decision"],
+      "properties": {
+        "blockingKeys": { "type": "array", "minItems": 1, "items": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/id" } } },
+        "features": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/versionedRule" } },
+        "decision": {
+          "type": "object", "additionalProperties": false, "required": ["autoMatchAt", "reviewAt", "conflictFeatures"],
+          "properties": {
+            "autoMatchAt": { "type": "number" }, "reviewAt": { "type": "number" },
+            "conflictFeatures": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/id" } }
+          }
+        }
+      }
+    },
+    "survivorship": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": { "$ref": "#/$defs/versionedRule" }
+    },
+    "lifecycle": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["initialState", "states", "transitions"],
+      "properties": {
+        "initialState": { "$ref": "#/$defs/id" },
+        "states": { "type": "array", "minItems": 2, "uniqueItems": true, "items": { "$ref": "#/$defs/id" } },
+        "transitions": {
+          "type": "array", "minItems": 1,
+          "items": {
+            "type": "object", "additionalProperties": false,
+            "required": ["event", "from", "to", "guards", "approvalPolicy"],
+            "properties": {
+              "event": { "$ref": "#/$defs/id" }, "from": { "$ref": "#/$defs/id" }, "to": { "$ref": "#/$defs/id" },
+              "guards": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/id" } },
+              "approvalPolicy": { "$ref": "#/$defs/id" }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "id": { "type": "string", "pattern": "^[a-z][a-zA-Z0-9-]{1,62}$" },
+    "versionedRule": {
+      "type": "object", "additionalProperties": false, "required": ["id", "version", "kind"],
+      "properties": { "id": { "$ref": "#/$defs/id" }, "version": { "type": "integer", "minimum": 1 }, "kind": { "$ref": "#/$defs/id" }, "weight": { "type": "number" } }
+    }
+  }
+}
+

@@ -1,0 +1,86 @@
+name: mandatory-quality-gates
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quality-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  policy:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
+        with:
+          node-version: 24.18.0
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: node tools/quality-gate.mjs
+      - run: npm ci --ignore-scripts
+        working-directory: frontend
+      - run: npm audit --audit-level=high
+        working-directory: frontend
+      - run: npm run gate
+        working-directory: frontend
+
+  backend:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@0f481fcb613427c0f801b606911222b5b6f3083a
+        with:
+          distribution: temurin
+          java-version: "25"
+      - uses: gradle/actions/setup-gradle@4c125117fe7c5aed11272ec4213f602f012f89f2
+        with:
+          gradle-version: "9.2.1"
+          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+      - run: gradle --no-daemon clean build
+
+  database:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:18.4-alpine3.23
+        env:
+          POSTGRES_DB: datapulse
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d datapulse"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      PGPASSWORD: ci-only
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+      - name: Apply append-only migrations
+        run: for file in database/migrations/V*.sql; do psql -h localhost -U postgres -d datapulse -v ON_ERROR_STOP=1 -f "$file"; done
+      - name: Verify catalog invariants
+        run: psql -h localhost -U postgres -d datapulse -v ON_ERROR_STOP=1 -f database/verify-invariants.sql
+
+  containers:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+      - run: POSTGRES_PASSWORD=ci-only APP_DB_PASSWORD=ci-only OIDC_ISSUER_URI=https://identity.invalid docker compose -f deploy/compose.yaml config --quiet
+      - run: docker build --file deploy/backend.Dockerfile --tag datapulse/mdm:${{ github.sha }} .
+      - run: docker build --file deploy/frontend.Dockerfile --tag datapulse/stewardship-ui:${{ github.sha }} .

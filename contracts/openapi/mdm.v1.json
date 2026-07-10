@@ -1,0 +1,1141 @@
+{
+  "openapi": "3.1.1",
+  "info": {
+    "title": "DataPulse MDM API",
+    "version": "1.0.0"
+  },
+  "servers": [{ "url": "/api/v1" }],
+  "security": [{ "oidc": [] }],
+  "paths": {
+    "/source-records": {
+      "post": {
+        "operationId": "appendSourceRecord",
+        "security": [{ "oidc": ["mdm:ingest"] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/IdempotencyKey" },
+          { "$ref": "#/components/parameters/CorrelationId" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/AppendSourceRecord" } }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted exactly once for this idempotency key",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AcceptedCommand" } } }
+          },
+          "default": {
+            "description": "Problem",
+            "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+          }
+        }
+      }
+    },
+    "/source-records/bulk": {
+      "post": {
+        "operationId": "appendSourceRecordsBulk",
+        "security": [{ "oidc": ["mdm:ingest"] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/IdempotencyKey" },
+          { "$ref": "#/components/parameters/CorrelationId" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/AppendSourceRecordsBulk" } }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Bulk command accepted; per-record outcomes are reported on the batch",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AcceptedCommand" } } }
+          },
+          "default": {
+            "description": "Problem",
+            "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+          }
+        }
+      }
+    },
+    "/ingestion-batches": {
+      "post": {
+        "operationId": "createIngestionBatch",
+        "security": [{ "oidc": ["mdm:ingest"] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/IdempotencyKey" },
+          { "$ref": "#/components/parameters/CorrelationId" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/CreateIngestionBatch" } }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Ingestion batch registered",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AcceptedCommand" } } }
+          },
+          "default": {
+            "description": "Problem",
+            "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+          }
+        }
+      }
+    },
+    "/ingestion-batches/{batchId}": {
+      "get": {
+        "operationId": "getIngestionBatch",
+        "security": [{ "oidc": ["mdm:read"] }],
+        "parameters": [
+          { "name": "batchId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Ingestion batch state",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/IngestionBatch" } } }
+          },
+          "default": {
+            "description": "Problem",
+            "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+          }
+        }
+      }
+    },
+    "/entities/{entityType}": {
+      "get": {
+        "operationId": "listEntities",
+        "security": [{ "oidc": ["mdm:read"] }],
+        "parameters": [
+          { "name": "entityType", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Identifier" } },
+          { "name": "q", "in": "query", "required": false, "schema": { "type": "string", "maxLength": 255 } },
+          { "name": "externalId", "in": "query", "required": false, "schema": { "type": "string", "maxLength": 255 } },
+          { "name": "sourceSystem", "in": "query", "required": false, "schema": { "$ref": "#/components/schemas/Identifier" } },
+          { "name": "lifecycleState", "in": "query", "required": false, "schema": { "$ref": "#/components/schemas/Identifier" } },
+          { "$ref": "#/components/parameters/PageSize" },
+          { "$ref": "#/components/parameters/PageToken" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Page of golden record summaries",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/EntityPage" } } }
+          },
+          "default": {
+            "description": "Problem",
+            "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+          }
+        }
+      }
+    },
+    "/entities/{entityType}/{entityId}": {
+      "get": {
+        "operationId": "getGoldenRecord",
+        "security": [{ "oidc": ["mdm:read"] }],
+        "parameters": [
+          { "name": "entityType", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Identifier" } },
+          { "name": "entityId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Golden record with mandatory provenance",
+            "headers": { "ETag": { "schema": { "type": "string" } } },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/GoldenRecord" } } }
+          },
+          "default": {
+            "description": "Problem",
+            "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+          }
+        }
+      }
+    },
+    "/entities/{entityType}/{entityId}/versions": {
+      "get": {
+        "operationId": "listEntityVersions",
+        "security": [{ "oidc": ["mdm:read"] }],
+        "parameters": [
+          { "name": "entityType", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Identifier" } },
+          { "name": "entityId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } },
+          { "$ref": "#/components/parameters/PageSize" },
+          { "$ref": "#/components/parameters/PageToken" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Page of golden record version summaries",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/EntityVersionPage" } } }
+          },
+          "default": {
+            "description": "Problem",
+            "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+          }
+        }
+      }
+    },
+    "/entities/{entityType}/{entityId}/versions/{version}": {
+      "get": {
+        "operationId": "getEntityVersion",
+        "security": [{ "oidc": ["mdm:read"] }],
+        "parameters": [
+          { "name": "entityType", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Identifier" } },
+          { "name": "entityId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } },
+          { "name": "version", "in": "path", "required": true, "schema": { "type": "integer", "minimum": 1 } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Golden record at the requested version",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/GoldenRecord" } } }
+          },
+          "default": {
+            "description": "Problem",
+            "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+          }
+        }
+      }
+    },
+    "/entities/{entityType}/{entityId}/sources": {
+      "get": {
+        "operationId": "listEntitySources",
+        "security": [{ "oidc": ["mdm:read"] }],
+        "parameters": [
+          { "name": "entityType", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Identifier" } },
+          { "name": "entityId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } },
+          { "name": "includeRemoved", "in": "query", "required": false, "schema": { "type": "boolean", "default": false } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Source memberships of the master entity",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/EntityMembershipPage" } } }
+          },
+          "default": {
+            "description": "Problem",
+            "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+          }
+        }
+      }
+    },
+    "/entities/{entityType}/{entityId}/lineage": {
+      "get": {
+        "operationId": "getEntityLineage",
+        "security": [{ "oidc": ["mdm:read"] }],
+        "parameters": [
+          { "name": "entityType", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Identifier" } },
+          { "name": "entityId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Audit-backed lineage timeline of the master entity",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/EntityLineage" } } }
+          },
+          "default": {
+            "description": "Problem",
+            "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+          }
+        }
+      }
+    },
+    "/entities/{entityType}/{entityId}/unmerge": {
+      "post": {
+        "operationId": "unmergeEntity",
+        "security": [{ "oidc": ["mdm:steward"] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/IdempotencyKey" },
+          { "$ref": "#/components/parameters/CorrelationId" },
+          { "name": "entityType", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Identifier" } },
+          { "name": "entityId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/UnmergeEntity" } } }
+        },
+        "responses": {
+          "202": {
+            "description": "Unmerge accepted; affected golden records will be recalculated",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AcceptedCommand" } } }
+          },
+          "default": {
+            "description": "Problem",
+            "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+          }
+        }
+      }
+    },
+    "/entities/{entityId}/change-requests": {
+      "post": {
+        "operationId": "createChangeRequest",
+        "security": [{ "oidc": ["mdm:change"] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/IdempotencyKey" },
+          { "$ref": "#/components/parameters/CorrelationId" },
+          { "name": "entityId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json-patch+json": { "schema": { "$ref": "#/components/schemas/ChangeRequest" } } }
+        },
+        "responses": {
+          "202": {
+            "description": "Change request created",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AcceptedCommand" } } }
+          },
+          "default": {
+            "description": "Problem",
+            "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+          }
+        }
+      }
+    },
+    "/match-cases": {
+      "get": {
+        "operationId": "listMatchCases",
+        "security": [{ "oidc": ["mdm:read"] }],
+        "parameters": [
+          { "name": "entityType", "in": "query", "required": false, "schema": { "$ref": "#/components/schemas/Identifier" } },
+          { "name": "status", "in": "query", "required": false, "schema": { "$ref": "#/components/schemas/MatchCaseStatus" } },
+          { "name": "minScore", "in": "query", "required": false, "schema": { "type": "number" } },
+          { "$ref": "#/components/parameters/PageSize" },
+          { "$ref": "#/components/parameters/PageToken" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Page of match cases",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/MatchCasePage" } } }
+          },
+          "default": {
+            "description": "Problem",
+            "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+          }
+        }
+      }
+    },
+    "/match-cases/{matchCaseId}": {
+      "get": {
+        "operationId": "getMatchCase",
+        "security": [{ "oidc": ["mdm:read"] }],
+        "parameters": [
+          { "name": "matchCaseId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Match case with explanations and record previews",
+            "headers": { "ETag": { "schema": { "type": "string" } } },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/MatchCase" } } }
+          },
+          "default": {
+            "description": "Problem",
+            "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+          }
+        }
+      }
+    },
+    "/match-cases/{matchCaseId}/merge": {
+      "post": {
+        "operationId": "mergeMatchCase",
+        "security": [{ "oidc": ["mdm:steward"] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/IdempotencyKey" },
+          { "$ref": "#/components/parameters/CorrelationId" },
+          { "name": "matchCaseId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/MergeMatchCase" } } }
+        },
+        "responses": {
+          "202": {
+            "description": "Merge accepted; memberships and golden record will be updated",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AcceptedCommand" } } }
+          },
+          "default": {
+            "description": "Problem",
+            "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+          }
+        }
+      }
+    },
+    "/match-cases/{matchCaseId}/reject": {
+      "post": {
+        "operationId": "rejectMatchCase",
+        "security": [{ "oidc": ["mdm:steward"] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/IdempotencyKey" },
+          { "$ref": "#/components/parameters/CorrelationId" },
+          { "name": "matchCaseId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RejectMatchCase" } } }
+        },
+        "responses": {
+          "202": {
+            "description": "Rejection accepted",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AcceptedCommand" } } }
+          },
+          "default": {
+            "description": "Problem",
+            "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+          }
+        }
+      }
+    },
+    "/change-requests": {
+      "get": {
+        "operationId": "listChangeRequests",
+        "security": [{ "oidc": ["mdm:read"] }],
+        "parameters": [
+          { "name": "entityId", "in": "query", "required": false, "schema": { "$ref": "#/components/schemas/Uuid" } },
+          { "name": "status", "in": "query", "required": false, "schema": { "$ref": "#/components/schemas/ChangeRequestStatus" } },
+          { "$ref": "#/components/parameters/PageSize" },
+          { "$ref": "#/components/parameters/PageToken" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Page of change requests",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ChangeRequestPage" } } }
+          },
+          "default": {
+            "description": "Problem",
+            "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+          }
+        }
+      }
+    },
+    "/change-requests/{changeRequestId}": {
+      "get": {
+        "operationId": "getChangeRequest",
+        "security": [{ "oidc": ["mdm:read"] }],
+        "parameters": [
+          { "name": "changeRequestId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Change request detail",
+            "headers": { "ETag": { "schema": { "type": "string" } } },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ChangeRequestDetail" } } }
+          },
+          "default": {
+            "description": "Problem",
+            "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+          }
+        }
+      }
+    },
+    "/change-requests/{changeRequestId}/submit": {
+      "post": {
+        "operationId": "submitChangeRequest",
+        "security": [{ "oidc": ["mdm:change"] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/IdempotencyKey" },
+          { "$ref": "#/components/parameters/CorrelationId" },
+          { "name": "changeRequestId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } }
+        ],
+        "responses": {
+          "202": {
+            "description": "Change request submitted for review",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AcceptedCommand" } } }
+          },
+          "default": {
+            "description": "Problem",
+            "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+          }
+        }
+      }
+    },
+    "/change-requests/{changeRequestId}/approve": {
+      "post": {
+        "operationId": "approveChangeRequest",
+        "security": [{ "oidc": ["mdm:steward"] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/IdempotencyKey" },
+          { "$ref": "#/components/parameters/CorrelationId" },
+          { "name": "changeRequestId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ChangeRequestDecision" } } }
+        },
+        "responses": {
+          "202": {
+            "description": "Approval recorded; self-approval is rejected",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AcceptedCommand" } } }
+          },
+          "default": {
+            "description": "Problem",
+            "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+          }
+        }
+      }
+    },
+    "/change-requests/{changeRequestId}/reject": {
+      "post": {
+        "operationId": "rejectChangeRequest",
+        "security": [{ "oidc": ["mdm:steward"] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/IdempotencyKey" },
+          { "$ref": "#/components/parameters/CorrelationId" },
+          { "name": "changeRequestId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ChangeRequestDecision" } } }
+        },
+        "responses": {
+          "202": {
+            "description": "Rejection recorded",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AcceptedCommand" } } }
+          },
+          "default": {
+            "description": "Problem",
+            "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+          }
+        }
+      }
+    },
+    "/change-requests/{changeRequestId}/publish": {
+      "post": {
+        "operationId": "publishChangeRequest",
+        "security": [{ "oidc": ["mdm:steward"] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/IdempotencyKey" },
+          { "$ref": "#/components/parameters/CorrelationId" },
+          { "name": "changeRequestId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } }
+        ],
+        "responses": {
+          "202": {
+            "description": "Publish accepted if the base golden version is unchanged",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AcceptedCommand" } } }
+          },
+          "default": {
+            "description": "Problem",
+            "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+          }
+        }
+      }
+    },
+    "/models": {
+      "get": {
+        "operationId": "listModels",
+        "security": [{ "oidc": ["mdm:read"] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/PageSize" },
+          { "$ref": "#/components/parameters/PageToken" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Page of entity models",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ModelPage" } } }
+          },
+          "default": {
+            "description": "Problem",
+            "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+          }
+        }
+      },
+      "post": {
+        "operationId": "createModel",
+        "security": [{ "oidc": ["mdm:model"] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/IdempotencyKey" },
+          { "$ref": "#/components/parameters/CorrelationId" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ModelDraft" } } }
+        },
+        "responses": {
+          "202": {
+            "description": "Model draft version created",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AcceptedCommand" } } }
+          },
+          "default": {
+            "description": "Problem",
+            "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+          }
+        }
+      }
+    },
+    "/models/{modelId}/validate": {
+      "post": {
+        "operationId": "validateModel",
+        "security": [{ "oidc": ["mdm:model"] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/IdempotencyKey" },
+          { "$ref": "#/components/parameters/CorrelationId" },
+          { "name": "modelId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Identifier" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ValidateModel" } } }
+        },
+        "responses": {
+          "200": {
+            "description": "Validation result; no state is changed",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ModelValidationResult" } } }
+          },
+          "default": {
+            "description": "Problem",
+            "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+          }
+        }
+      }
+    },
+    "/models/{modelId}/publish": {
+      "post": {
+        "operationId": "publishModel",
+        "security": [{ "oidc": ["mdm:model"] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/IdempotencyKey" },
+          { "$ref": "#/components/parameters/CorrelationId" },
+          { "name": "modelId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Identifier" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PublishModel" } } }
+        },
+        "responses": {
+          "202": {
+            "description": "Model version published",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AcceptedCommand" } } }
+          },
+          "default": {
+            "description": "Problem",
+            "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+          }
+        }
+      }
+    },
+    "/models/{modelId}/versions": {
+      "get": {
+        "operationId": "listModelVersions",
+        "security": [{ "oidc": ["mdm:read"] }],
+        "parameters": [
+          { "name": "modelId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Identifier" } },
+          { "$ref": "#/components/parameters/PageSize" },
+          { "$ref": "#/components/parameters/PageToken" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Page of model versions",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ModelVersionPage" } } }
+          },
+          "default": {
+            "description": "Problem",
+            "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "oidc": {
+        "type": "openIdConnect",
+        "openIdConnectUrl": "https://identity.invalid/.well-known/openid-configuration"
+      }
+    },
+    "parameters": {
+      "IdempotencyKey": {
+        "name": "Idempotency-Key",
+        "in": "header",
+        "required": true,
+        "schema": { "type": "string", "format": "uuid" }
+      },
+      "CorrelationId": {
+        "name": "X-Correlation-Id",
+        "in": "header",
+        "required": true,
+        "schema": { "type": "string", "format": "uuid" }
+      },
+      "PageSize": {
+        "name": "pageSize",
+        "in": "query",
+        "required": false,
+        "schema": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 }
+      },
+      "PageToken": {
+        "name": "pageToken",
+        "in": "query",
+        "required": false,
+        "schema": { "type": "string", "maxLength": 512 }
+      }
+    },
+    "schemas": {
+      "Uuid": { "type": "string", "format": "uuid" },
+      "Identifier": { "type": "string", "pattern": "^[a-z][a-z0-9-]{1,62}$" },
+      "AppendSourceRecord": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["sourceSystem", "sourceEntityType", "externalId", "schemaVersion", "payload", "checksum"],
+        "properties": {
+          "sourceSystem": { "$ref": "#/components/schemas/Identifier" },
+          "sourceEntityType": { "$ref": "#/components/schemas/Identifier" },
+          "externalId": { "type": "string", "minLength": 1, "maxLength": 255 },
+          "schemaVersion": { "type": "integer", "minimum": 1 },
+          "payload": { "type": "object" },
+          "checksum": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+        }
+      },
+      "AppendSourceRecordsBulk": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["records"],
+        "properties": {
+          "batchId": { "$ref": "#/components/schemas/Uuid" },
+          "records": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 500,
+            "items": { "$ref": "#/components/schemas/AppendSourceRecord" }
+          }
+        }
+      },
+      "CreateIngestionBatch": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["sourceSystem"],
+        "properties": {
+          "sourceSystem": { "$ref": "#/components/schemas/Identifier" },
+          "expectedRecordCount": { "type": "integer", "minimum": 0 }
+        }
+      },
+      "IngestionBatch": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["batchId", "sourceSystem", "status", "submittedCount", "acceptedCount", "rejectedCount", "createdAt"],
+        "properties": {
+          "batchId": { "$ref": "#/components/schemas/Uuid" },
+          "sourceSystem": { "$ref": "#/components/schemas/Identifier" },
+          "status": { "enum": ["open", "closed", "failed"] },
+          "submittedCount": { "type": "integer", "minimum": 0 },
+          "acceptedCount": { "type": "integer", "minimum": 0 },
+          "rejectedCount": { "type": "integer", "minimum": 0 },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "closedAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "ChangeRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["baseVersion", "reason", "changes"],
+        "properties": {
+          "baseVersion": { "type": "integer", "minimum": 1 },
+          "reason": { "type": "string", "minLength": 3, "maxLength": 2000 },
+          "changes": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "$ref": "#/components/schemas/ChangeOperation" }
+          }
+        }
+      },
+      "ChangeOperation": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["op", "path"],
+        "properties": {
+          "op": { "enum": ["add", "remove", "replace", "test"] },
+          "path": { "type": "string", "pattern": "^/" },
+          "value": {}
+        }
+      },
+      "ChangeRequestStatus": { "enum": ["draft", "submitted", "approved", "rejected", "published"] },
+      "ChangeRequestSummary": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["changeRequestId", "entityId", "status", "baseVersion", "reason", "requestedBy", "createdAt"],
+        "properties": {
+          "changeRequestId": { "$ref": "#/components/schemas/Uuid" },
+          "entityId": { "$ref": "#/components/schemas/Uuid" },
+          "status": { "$ref": "#/components/schemas/ChangeRequestStatus" },
+          "baseVersion": { "type": "integer", "minimum": 1 },
+          "reason": { "type": "string" },
+          "requestedBy": { "type": "string" },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "decidedBy": { "type": "string" },
+          "decidedAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "ChangeRequestDetail": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["changeRequestId", "entityId", "status", "baseVersion", "reason", "requestedBy", "createdAt", "changes"],
+        "properties": {
+          "changeRequestId": { "$ref": "#/components/schemas/Uuid" },
+          "entityId": { "$ref": "#/components/schemas/Uuid" },
+          "status": { "$ref": "#/components/schemas/ChangeRequestStatus" },
+          "baseVersion": { "type": "integer", "minimum": 1 },
+          "reason": { "type": "string" },
+          "requestedBy": { "type": "string" },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "decidedBy": { "type": "string" },
+          "decidedAt": { "type": "string", "format": "date-time" },
+          "changes": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "$ref": "#/components/schemas/ChangeOperation" }
+          }
+        }
+      },
+      "ChangeRequestPage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["items"],
+        "properties": {
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/ChangeRequestSummary" } },
+          "nextPageToken": { "type": "string" }
+        }
+      },
+      "ChangeRequestDecision": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["reason"],
+        "properties": {
+          "reason": { "type": "string", "minLength": 3, "maxLength": 2000 }
+        }
+      },
+      "AcceptedCommand": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["commandId", "status"],
+        "properties": {
+          "commandId": { "$ref": "#/components/schemas/Uuid" },
+          "status": { "const": "accepted" }
+        }
+      },
+      "GoldenRecord": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["entityId", "entityType", "version", "schemaVersion", "payload", "provenance", "lifecycleState", "qualityScore"],
+        "properties": {
+          "entityId": { "$ref": "#/components/schemas/Uuid" },
+          "entityType": { "$ref": "#/components/schemas/Identifier" },
+          "version": { "type": "integer", "minimum": 1 },
+          "schemaVersion": { "type": "integer", "minimum": 1 },
+          "payload": { "type": "object" },
+          "lifecycleState": { "$ref": "#/components/schemas/Identifier" },
+          "qualityScore": { "type": "number", "minimum": 0, "maximum": 1 },
+          "provenance": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "$ref": "#/components/schemas/AttributeProvenance" }
+          }
+        }
+      },
+      "GoldenRecordSummary": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["entityId", "entityType", "version", "lifecycleState", "qualityScore", "updatedAt"],
+        "properties": {
+          "entityId": { "$ref": "#/components/schemas/Uuid" },
+          "entityType": { "$ref": "#/components/schemas/Identifier" },
+          "version": { "type": "integer", "minimum": 1 },
+          "lifecycleState": { "$ref": "#/components/schemas/Identifier" },
+          "qualityScore": { "type": "number", "minimum": 0, "maximum": 1 },
+          "updatedAt": { "type": "string", "format": "date-time" },
+          "displayName": { "type": "string" }
+        }
+      },
+      "EntityPage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["items"],
+        "properties": {
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/GoldenRecordSummary" } },
+          "nextPageToken": { "type": "string" }
+        }
+      },
+      "GoldenRecordVersionSummary": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["version", "status", "lifecycleState", "qualityScore", "calculatedAt"],
+        "properties": {
+          "version": { "type": "integer", "minimum": 1 },
+          "status": { "enum": ["calculated", "published"] },
+          "lifecycleState": { "$ref": "#/components/schemas/Identifier" },
+          "qualityScore": { "type": "number", "minimum": 0, "maximum": 1 },
+          "calculatedAt": { "type": "string", "format": "date-time" },
+          "publishedAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "EntityVersionPage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["items"],
+        "properties": {
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/GoldenRecordVersionSummary" } },
+          "nextPageToken": { "type": "string" }
+        }
+      },
+      "EntityMembership": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["sourceRecordId", "sourceSystem", "sourceEntityType", "externalId", "membershipType", "addedAt"],
+        "properties": {
+          "sourceRecordId": { "$ref": "#/components/schemas/Uuid" },
+          "sourceSystem": { "$ref": "#/components/schemas/Identifier" },
+          "sourceEntityType": { "$ref": "#/components/schemas/Identifier" },
+          "externalId": { "type": "string" },
+          "membershipType": { "enum": ["automatic", "manual", "trusted-link", "imported-link"] },
+          "addedAt": { "type": "string", "format": "date-time" },
+          "removedAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "EntityMembershipPage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["items"],
+        "properties": {
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/EntityMembership" } }
+        }
+      },
+      "LineageEvent": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["occurredAt", "action", "objectType", "objectId", "actor"],
+        "properties": {
+          "occurredAt": { "type": "string", "format": "date-time" },
+          "action": { "type": "string" },
+          "objectType": { "type": "string" },
+          "objectId": { "$ref": "#/components/schemas/Uuid" },
+          "actor": { "type": "string" },
+          "reason": { "type": "string" },
+          "newVersion": { "type": "integer" },
+          "details": { "type": "object" }
+        }
+      },
+      "EntityLineage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["entityId", "entityType", "timeline"],
+        "properties": {
+          "entityId": { "$ref": "#/components/schemas/Uuid" },
+          "entityType": { "$ref": "#/components/schemas/Identifier" },
+          "timeline": { "type": "array", "items": { "$ref": "#/components/schemas/LineageEvent" } }
+        }
+      },
+      "UnmergeEntity": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["sourceRecordIds", "reason"],
+        "properties": {
+          "sourceRecordIds": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "$ref": "#/components/schemas/Uuid" }
+          },
+          "reason": { "type": "string", "minLength": 3, "maxLength": 2000 }
+        }
+      },
+      "MatchCaseStatus": { "enum": ["open", "merged", "rejected", "superseded"] },
+      "MatchExplanation": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["ruleId", "feature", "value", "contribution"],
+        "properties": {
+          "ruleId": { "$ref": "#/components/schemas/Identifier" },
+          "feature": { "type": "string" },
+          "value": { "type": "number" },
+          "contribution": { "type": "number" }
+        }
+      },
+      "SourceRecordPreview": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["sourceRecordId", "sourceSystem", "sourceEntityType", "externalId", "payload"],
+        "properties": {
+          "sourceRecordId": { "$ref": "#/components/schemas/Uuid" },
+          "sourceSystem": { "$ref": "#/components/schemas/Identifier" },
+          "sourceEntityType": { "$ref": "#/components/schemas/Identifier" },
+          "externalId": { "type": "string" },
+          "payload": { "type": "object" }
+        }
+      },
+      "MatchCaseSummary": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["matchCaseId", "entityType", "status", "decision", "score", "createdAt"],
+        "properties": {
+          "matchCaseId": { "$ref": "#/components/schemas/Uuid" },
+          "entityType": { "$ref": "#/components/schemas/Identifier" },
+          "status": { "$ref": "#/components/schemas/MatchCaseStatus" },
+          "decision": { "enum": ["review-required", "conflict", "cannot-link"] },
+          "score": { "type": "number" },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "resolvedAt": { "type": "string", "format": "date-time" },
+          "resolvedBy": { "type": "string" }
+        }
+      },
+      "MatchCase": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["matchCaseId", "entityType", "status", "decision", "score", "createdAt", "left", "right", "explanations"],
+        "properties": {
+          "matchCaseId": { "$ref": "#/components/schemas/Uuid" },
+          "entityType": { "$ref": "#/components/schemas/Identifier" },
+          "status": { "$ref": "#/components/schemas/MatchCaseStatus" },
+          "decision": { "enum": ["review-required", "conflict", "cannot-link"] },
+          "score": { "type": "number" },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "resolvedAt": { "type": "string", "format": "date-time" },
+          "resolvedBy": { "type": "string" },
+          "left": { "$ref": "#/components/schemas/SourceRecordPreview" },
+          "right": { "$ref": "#/components/schemas/SourceRecordPreview" },
+          "explanations": { "type": "array", "items": { "$ref": "#/components/schemas/MatchExplanation" } }
+        }
+      },
+      "MatchCasePage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["items"],
+        "properties": {
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/MatchCaseSummary" } },
+          "nextPageToken": { "type": "string" }
+        }
+      },
+      "MergeMatchCase": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["reason"],
+        "properties": {
+          "reason": { "type": "string", "minLength": 3, "maxLength": 2000 },
+          "targetEntityId": { "$ref": "#/components/schemas/Uuid" }
+        }
+      },
+      "RejectMatchCase": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["reason", "resolution"],
+        "properties": {
+          "reason": { "type": "string", "minLength": 3, "maxLength": 2000 },
+          "resolution": { "enum": ["no-match", "cannot-link", "defer"] }
+        }
+      },
+      "ModelDraft": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["modelId", "definition"],
+        "properties": {
+          "modelId": { "$ref": "#/components/schemas/Identifier" },
+          "definition": { "type": "object" }
+        }
+      },
+      "ValidateModel": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["definition"],
+        "properties": {
+          "definition": { "type": "object" }
+        }
+      },
+      "PublishModel": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["baseVersion", "reason"],
+        "properties": {
+          "baseVersion": { "type": "integer", "minimum": 1 },
+          "reason": { "type": "string", "minLength": 3, "maxLength": 2000 }
+        }
+      },
+      "ModelValidationResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["valid", "errors"],
+        "properties": {
+          "valid": { "type": "boolean" },
+          "errors": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["path", "message"],
+              "properties": {
+                "path": { "type": "string" },
+                "message": { "type": "string" }
+              }
+            }
+          }
+        }
+      },
+      "ModelSummary": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["modelId", "latestVersion", "status"],
+        "properties": {
+          "modelId": { "$ref": "#/components/schemas/Identifier" },
+          "domain": { "$ref": "#/components/schemas/Identifier" },
+          "entityType": { "$ref": "#/components/schemas/Identifier" },
+          "latestVersion": { "type": "integer", "minimum": 1 },
+          "status": { "enum": ["draft", "published"] }
+        }
+      },
+      "ModelPage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["items"],
+        "properties": {
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/ModelSummary" } },
+          "nextPageToken": { "type": "string" }
+        }
+      },
+      "ModelVersionSummary": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["version", "status", "checksum", "createdAt"],
+        "properties": {
+          "version": { "type": "integer", "minimum": 1 },
+          "status": { "enum": ["draft", "published"] },
+          "checksum": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+          "createdAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "ModelVersionPage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["items"],
+        "properties": {
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/ModelVersionSummary" } },
+          "nextPageToken": { "type": "string" }
+        }
+      },
+      "AttributeAlternative": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["sourceRecordVersionId", "value"],
+        "properties": {
+          "sourceRecordVersionId": { "$ref": "#/components/schemas/Uuid" },
+          "value": {},
+          "confidence": { "type": "number", "minimum": 0, "maximum": 1 }
+        }
+      },
+      "AttributeProvenance": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["attributePath", "sourceRecordVersionId", "selectionRuleId", "confidence", "selectedAt"],
+        "properties": {
+          "attributePath": { "type": "string", "pattern": "^/" },
+          "sourceRecordVersionId": { "$ref": "#/components/schemas/Uuid" },
+          "selectionRuleId": { "$ref": "#/components/schemas/Identifier" },
+          "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
+          "manualOverride": { "type": "boolean", "default": false },
+          "selectedAt": { "type": "string", "format": "date-time" },
+          "selectedValue": {},
+          "alternatives": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/AttributeAlternative" }
+          }
+        }
+      },
+      "Problem": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["type", "title", "status", "requestId"],
+        "properties": {
+          "type": { "type": "string", "format": "uri" },
+          "title": { "type": "string" },
+          "status": { "type": "integer", "minimum": 400, "maximum": 599 },
+          "detail": { "type": "string" },
+          "requestId": { "$ref": "#/components/schemas/Uuid" }
+        }
+      }
+    }
+  }
+}

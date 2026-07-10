@@ -1,0 +1,79 @@
+{
+  "schemaVersion": 1,
+  "modules": {
+    "kernel": {
+      "path": "backend/kernel",
+      "javaModule": "io.datapulse.kernel",
+      "package": "io.datapulse.kernel",
+      "dependsOn": []
+    },
+    "control-plane": {
+      "path": "backend/control-plane",
+      "javaModule": "io.datapulse.controlplane",
+      "package": "io.datapulse.controlplane",
+      "dependsOn": ["kernel"]
+    },
+    "source-data": {
+      "path": "backend/source-data",
+      "javaModule": "io.datapulse.sourcedata",
+      "package": "io.datapulse.sourcedata",
+      "dependsOn": ["kernel", "control-plane"]
+    },
+    "identity": {
+      "path": "backend/identity",
+      "javaModule": "io.datapulse.identity",
+      "package": "io.datapulse.identity",
+      "dependsOn": ["kernel", "control-plane", "source-data"]
+    },
+    "master-data": {
+      "path": "backend/master-data",
+      "javaModule": "io.datapulse.masterdata",
+      "package": "io.datapulse.masterdata",
+      "dependsOn": ["kernel", "control-plane", "source-data", "identity"]
+    },
+    "governance": {
+      "path": "backend/governance",
+      "javaModule": "io.datapulse.governance",
+      "package": "io.datapulse.governance",
+      "dependsOn": ["kernel", "control-plane", "identity", "master-data"]
+    },
+    "delivery": {
+      "path": "backend/delivery",
+      "javaModule": "io.datapulse.delivery",
+      "package": "io.datapulse.delivery",
+      "dependsOn": ["kernel", "control-plane", "master-data"]
+    },
+    "persistence": {
+      "path": "backend/persistence",
+      "javaModule": "io.datapulse.persistence",
+      "package": "io.datapulse.persistence",
+      "dependsOn": ["kernel", "control-plane", "source-data", "identity", "master-data", "governance", "delivery"],
+      "capabilities": ["database"]
+    },
+    "integrations": {
+      "path": "backend/integrations",
+      "javaModule": "io.datapulse.integrations",
+      "package": "io.datapulse.integrations",
+      "dependsOn": ["kernel", "control-plane", "source-data", "master-data", "delivery"],
+      "capabilities": ["network"]
+    },
+    "application": {
+      "path": "backend/application",
+      "javaModule": "io.datapulse.application",
+      "package": "io.datapulse.application",
+      "dependsOn": ["kernel", "control-plane", "source-data", "identity", "master-data", "governance", "delivery", "persistence", "integrations"],
+      "capabilities": ["framework", "composition-root"]
+    }
+  },
+  "forbiddenOutsideCapability": {
+    "database": ["java.sql", "javax.sql", "org.jooq", "org.hibernate", "jakarta.persistence", "org.springframework.jdbc", "org.springframework.data.jpa"],
+    "network": ["java.net.http", "org.springframework.web.client", "org.springframework.web.reactive.function.client", "io.grpc"]
+  },
+  "globalForbidden": [
+    "Runtime.getRuntime().exec",
+    "ProcessBuilder(",
+    "ScriptEngineManager(",
+    "setAccessible(true)"
+  ]
+}
+
