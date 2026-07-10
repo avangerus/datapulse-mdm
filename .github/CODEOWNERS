@@ -2,6 +2,12 @@
 /contracts/ @datapulse/architecture @datapulse/frontend @datapulse/backend
 /database/migrations/ @datapulse/database @datapulse/security
 /tools/quality-gate.mjs @datapulse/architecture @datapulse/security
+/tools/full-gate.mjs @datapulse/architecture @datapulse/security
+/tools/render-contracts.mjs @datapulse/architecture @datapulse/security
+/gate.ps1 @datapulse/architecture @datapulse/security
+/.claude/ @datapulse/architecture @datapulse/security
 /.github/workflows/ @datapulse/security
+/.github/CODEOWNERS @datapulse/security
 /deploy/ @datapulse/platform @datapulse/security
+/database/verify-invariants.sql @datapulse/database @datapulse/security
 

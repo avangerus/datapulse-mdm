@@ -59,6 +59,27 @@ BEGIN
   IF to_regclass('mdm_data.validation_issue') IS NULL OR to_regclass('mdm_data.manual_override') IS NULL THEN
     RAISE EXCEPTION 'quality/override tables are missing';
   END IF;
+
+  -- V0012: concurrency locks, type guard, idempotency, provenance, least privilege
+  IF NOT (SELECT bool_or(prosrc LIKE '%''master'', p_target_master_entity_id%') FROM pg_proc WHERE proname = 'add_membership')
+     OR NOT (SELECT bool_or(prosrc LIKE '%target master entity type mismatch%') FROM pg_proc WHERE proname = 'add_membership') THEN
+    RAISE EXCEPTION 'add_membership is missing the target-master lock or type guard';
+  END IF;
+  IF NOT (SELECT bool_or(prosrc LIKE '%''master'', v_winner%') FROM pg_proc WHERE proname = 'merge_match_case') THEN
+    RAISE EXCEPTION 'merge_match_case is missing the winner-master lock';
+  END IF;
+  IF NOT (SELECT bool_or(prosrc LIKE '%non-existent golden version%') FROM pg_proc WHERE proname = 'record_lifecycle_approval') THEN
+    RAISE EXCEPTION 'record_lifecycle_approval is missing the golden-version existence check';
+  END IF;
+  IF NOT (SELECT bool_or(prosrc LIKE '%SELECT result_id INTO v_existing%') FROM pg_proc WHERE proname = 'calculate_golden_record' AND pronargs = 13) THEN
+    RAISE EXCEPTION 'atomic calculate_golden_record is missing the idempotency short-circuit';
+  END IF;
+  IF NOT (SELECT bool_or(prosrc LIKE '%SET golden_record_version_id = v_golden%') FROM pg_proc WHERE proname = 'publish_change_request' AND pronargs = 12) THEN
+    RAISE EXCEPTION 'atomic publish_change_request is missing the golden-version backfill';
+  END IF;
+  IF has_function_privilege('app_runtime', 'mdm_api.reconcile_validation_issues(uuid,text,uuid,uuid,uuid,uuid,jsonb,text)', 'EXECUTE') THEN
+    RAISE EXCEPTION 'superseded reconcile_validation_issues must not be executable by app_runtime';
+  END IF;
 END
 $verify$;
 

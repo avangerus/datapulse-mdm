@@ -5,9 +5,12 @@
 //  1. Stage 4 readiness probe uses TCP (`pg_isready -h 127.0.0.1`): the official
 //     postgres image's temporary initdb server answers on the unix socket only,
 //     so the socket probe races against the initdb restart under load.
-//  2. Concurrent runs are serialised with an exclusive lock directory — two
-//     simultaneous full-gate runs corrupt the shared gradle project lock and
-//     the bind-mounted frontend/node_modules.
+//  2. Concurrent runs are serialised with an exclusive lock directory that
+//     records the owner PID. A failing run now releases the lock: the error path
+//     sets process.exitCode (not process.exit), so the `finally` block and the
+//     `exit` handler both run. A lock left by a dead process is reclaimed once.
+//  3. A sixth stage runs the 16-step phase-1 E2E (tools/e2e-phase1.mjs) so the
+//     acceptance scenario is part of the same gate, not a manual afterthought.
 //
 // Note on `docker compose down -v` below: it removes ONLY the isolated
 // `datapulse-smoke_*` volume created by this script. It runs via spawnSync
@@ -15,7 +18,7 @@
 // interactive `docker compose down -v` does not and must not apply here.
 
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, readdirSync, rmdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -23,6 +26,7 @@ import { spawnSync } from "node:child_process";
 const root = resolve(import.meta.dirname, "..");
 const versions = JSON.parse(readFileSync(join(root, "versions.json"), "utf8"));
 const lockDirectory = join(tmpdir(), "datapulse-full-gate.lock");
+const lockPidFile = join(lockDirectory, "pid");
 
 function log(stage, message) {
   process.stdout.write(`\n[full-gate] ${stage}: ${message}\n`);
@@ -50,32 +54,54 @@ function sleep(milliseconds) {
   Atomics.wait(new Int32Array(buffer), 0, 0, milliseconds);
 }
 
-function acquireLock() {
+function processAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
-    mkdirSync(lockDirectory);
+    process.kill(pid, 0);
+    return true;
   } catch (error) {
-    if (error.code === "EEXIST") {
-      throw new Error(`another full-gate run is in progress (lock: ${lockDirectory}); wait for it or remove the stale lock`);
-    }
-    throw error;
+    return error.code === "EPERM"; // exists but owned by another user
   }
+}
+
+function acquireLock() {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      mkdirSync(lockDirectory);
+      writeFileSync(lockPidFile, String(process.pid));
+      return;
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+      let owner = NaN;
+      try { owner = Number(readFileSync(lockPidFile, "utf8").trim()); } catch { /* pid file may be mid-write */ }
+      if (!processAlive(owner)) {
+        // Stale lock from a process that died without releasing it: reclaim once.
+        try { rmSync(lockDirectory, { recursive: true, force: true }); } catch { /* raced with another reclaim */ }
+        continue;
+      }
+      throw new Error(`another full-gate run (pid ${owner}) is in progress; wait for it or remove ${lockDirectory}`);
+    }
+  }
+  throw new Error(`could not acquire full-gate lock at ${lockDirectory}`);
 }
 
 function releaseLock() {
   try {
-    rmdirSync(lockDirectory);
-  } catch {
-    // a missing lock directory is fine
-  }
+    if (existsSync(lockPidFile)) {
+      const owner = Number(readFileSync(lockPidFile, "utf8").trim());
+      if (owner !== process.pid) return; // never remove a lock we do not own
+    }
+    rmSync(lockDirectory, { recursive: true, force: true });
+  } catch { /* best-effort release */ }
 }
 
 function stagePolicy() {
-  log("1/5 policy", "running tools/quality-gate.mjs");
+  log("1/6 policy", "running tools/quality-gate.mjs");
   run(process.execPath, [join(root, "tools", "quality-gate.mjs")]);
 }
 
 function stageBackend() {
-  log("2/5 backend", "gradle build with tests in docker");
+  log("2/6 backend", "gradle build with tests in docker");
   run("docker", [
     "run", "--rm",
     "-v", `${root}:/workspace`,
@@ -87,7 +113,7 @@ function stageBackend() {
 }
 
 function stageFrontend() {
-  log("3/5 frontend", "npm ci + audit + typecheck + build in docker");
+  log("3/6 frontend", "npm ci + audit + typecheck + build in docker");
   run("docker", [
     "run", "--rm",
     "-v", `${join(root, "frontend")}:/workspace`,
@@ -99,7 +125,7 @@ function stageFrontend() {
 }
 
 function stageDatabase() {
-  log("4/5 database", "clean postgres: apply all migrations + verify invariants");
+  log("4/6 database", "clean postgres: apply all migrations + verify invariants");
   const container = `fullgate-db-${randomUUID().slice(0, 8)}`;
   try {
     run("docker", [
@@ -131,7 +157,7 @@ function stageDatabase() {
 }
 
 function stageComposeSmoke() {
-  log("5/5 compose", "build images, start stack, wait for health");
+  log("5/6 compose", "build images, start stack, wait for health");
   const project = "datapulse-smoke";
   const files = ["-f", join(root, "deploy", "compose.yaml"), "-f", join(root, "deploy", "compose.smoke.yaml")];
   const env = {
@@ -176,23 +202,33 @@ function stageComposeSmoke() {
   }
 }
 
+function stageE2E() {
+  log("6/6 e2e", "running the 16-step phase-1 acceptance scenario (tools/e2e-phase1.mjs)");
+  run(process.execPath, [join(root, "tools", "e2e-phase1.mjs")]);
+}
+
+let heldLock = false;
+process.on("exit", () => {
+  if (heldLock) releaseLock();
+});
+
 const startedAt = Date.now();
 try {
   acquireLock();
-} catch (error) {
-  process.stderr.write(`\nFULL GATE FAILED: ${error.message}\n`);
-  process.exit(1);
-}
-try {
+  heldLock = true;
   stagePolicy();
   stageBackend();
   stageFrontend();
   stageDatabase();
   stageComposeSmoke();
+  stageE2E();
   process.stdout.write(`\nALL QUALITY GATES PASSED (${Math.round((Date.now() - startedAt) / 1000)}s)\n`);
 } catch (error) {
   process.stderr.write(`\nFULL GATE FAILED: ${error.message}\n`);
-  process.exit(1);
+  process.exitCode = 1;
 } finally {
-  releaseLock();
+  if (heldLock) {
+    releaseLock();
+    heldLock = false;
+  }
 }

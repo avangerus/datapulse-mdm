@@ -46,6 +46,17 @@ public class LifecycleService {
         var model = models.publishedModel(context.tenantId(), entityType)
                 .orElseThrow(() -> new IllegalArgumentException("No published model for entity type: " + entityType));
         var transition = findTransition(model, event);
+        var golden = masterData.latestGolden(context.tenantId(), entityType, entityId)
+                .orElseThrow(() -> new TransitionRejectedException("Golden record does not exist for " + entityId));
+        if (golden.version() != baseVersion) {
+            throw new TransitionRejectedException(
+                    "Base version " + baseVersion + " is stale; the latest golden version is " + golden.version());
+        }
+        var currentState = golden.lifecycleState() == null ? model.lifecycle().initialState() : golden.lifecycleState();
+        if (!transition.from().equals(currentState)) {
+            throw new TransitionRejectedException(
+                    "Event '" + event + "' is not permitted from lifecycle state '" + currentState + "'");
+        }
         var policy = model.approvalPolicy(transition.approvalPolicy());
         var role = policy.requiredRoles().isEmpty()
                 ? actorRoles.stream().findFirst().orElse("data_steward")
@@ -79,7 +90,11 @@ public class LifecycleService {
 
         var stored = approvals.approvals(context.tenantId(), entityId, event, baseVersion);
         var policy = model.approvalPolicy(transition.approvalPolicy());
+        // Separation of duties: the actor executing the transition may not count
+        // as their own approver, and the data author may not approve their own
+        // change. A single actor therefore cannot both approve and transition.
         var qualifying = stored.stream()
+                .filter(approval -> !approval.approvedBy().equals(context.actorId()))
                 .filter(approval -> !approval.approvedBy().equals(requestedBy))
                 .filter(approval -> policy.requiredRoles().isEmpty() || policy.requiredRoles().contains(approval.approverRole()))
                 .toList();
@@ -102,7 +117,7 @@ public class LifecycleService {
             satisfiedGuards.add("qualityPassed");
             satisfiedGuards.add("noCriticalIssues");
         }
-        if (!context.actorId().equals(requestedBy)) {
+        if (!qualifying.isEmpty() && !context.actorId().equals(requestedBy)) {
             satisfiedGuards.add("separationOfDuties");
         }
 

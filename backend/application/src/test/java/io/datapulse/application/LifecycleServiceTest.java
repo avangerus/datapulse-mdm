@@ -208,8 +208,22 @@ final class LifecycleServiceTest {
     }
 
     @Test
+    void executorsOwnApprovalDoesNotSatisfyTheQuorum() {
+        var fixture = Fixture.create();
+        fixture.healthyGolden();
+        when(fixture.approvals().approvals(fixture.tenantId(), fixture.entityId(), "publish", 2))
+                .thenReturn(List.of(approvalBy("steward-1", "data_steward")));
+
+        var exception = assertThrows(TransitionRejectedException.class,
+                () -> fixture.service().transition(fixture.contextAs("steward-1"), UUID.randomUUID(), "supplier", fixture.entityId(), "publish", 2, "причина"));
+        assertEquals(true, exception.getMessage().contains("supplierPublication"));
+    }
+
+    @Test
     void approveRecordsAPersistentApprovalWithAPolicyRole() {
         var fixture = Fixture.create();
+        when(fixture.masterData().latestGolden(fixture.tenantId(), "supplier", fixture.entityId()))
+                .thenReturn(Optional.of(goldenView(fixture.entityId(), 2)));
         fixture.service().approve(fixture.contextAs("steward-2"), Set.of("data_steward"), UUID.randomUUID(),
                 "supplier", fixture.entityId(), "publish", 2, "проверено");
 
@@ -222,8 +236,20 @@ final class LifecycleServiceTest {
     @Test
     void approveWithoutARequiredRoleIsRejected() {
         var fixture = Fixture.create();
+        when(fixture.masterData().latestGolden(fixture.tenantId(), "supplier", fixture.entityId()))
+                .thenReturn(Optional.of(goldenView(fixture.entityId(), 2)));
         assertThrows(TransitionRejectedException.class,
                 () -> fixture.service().approve(fixture.contextAs("editor-1"), Set.of("data_editor"), UUID.randomUUID(),
                         "supplier", fixture.entityId(), "publish", 2, "хочу согласовать"));
+    }
+
+    @Test
+    void approveForANonExistentGoldenVersionIsRejected() {
+        var fixture = Fixture.create();
+        when(fixture.masterData().latestGolden(fixture.tenantId(), "supplier", fixture.entityId()))
+                .thenReturn(Optional.of(goldenView(fixture.entityId(), 2)));
+        assertThrows(TransitionRejectedException.class,
+                () -> fixture.service().approve(fixture.contextAs("steward-2"), Set.of("data_steward"), UUID.randomUUID(),
+                        "supplier", fixture.entityId(), "publish", 5, "будущая версия"));
     }
 }

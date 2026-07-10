@@ -33,7 +33,11 @@ public record EntityModel(
     }
 
     public ApprovalPolicy approvalPolicy(String policyId) {
-        return approvalPolicies.getOrDefault(policyId, ApprovalPolicy.DEFAULT);
+        var policy = approvalPolicies.get(policyId);
+        if (policy == null) {
+            throw new IllegalArgumentException("Approval policy is not declared: " + policyId);
+        }
+        return policy;
     }
 
     public static EntityModel parse(Map<String, Object> definition) {
@@ -127,8 +131,6 @@ public record EntityModel(
     }
 
     public record ApprovalPolicy(List<String> requiredRoles, int minApprovals) {
-        public static final ApprovalPolicy DEFAULT = new ApprovalPolicy(List.of(), 1);
-
         public ApprovalPolicy {
             requiredRoles = List.copyOf(requiredRoles);
             if (minApprovals < 1) throw new IllegalArgumentException("minApprovals starts at one");
