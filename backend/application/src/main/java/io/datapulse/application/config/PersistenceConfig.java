@@ -25,9 +25,16 @@ public class PersistenceConfig {
             @Value("${datapulse.db.url}") String url,
             @Value("${datapulse.db.user}") String user,
             @Value("${datapulse.db.password}") String password,
-            @Value("${datapulse.db.pool-size}") int poolSize
+            @Value("${datapulse.db.pool-size}") int poolSize,
+            @Value("${datapulse.db-worker.url}") String workerUrl,
+            @Value("${datapulse.db-worker.user}") String workerUser,
+            @Value("${datapulse.db-worker.password}") String workerPassword,
+            @Value("${datapulse.db-worker.pool-size}") int workerPoolSize
     ) {
-        return PersistenceFactory.create(url, user, password, poolSize);
+        // Two least-privilege pools: app_runtime for tenant-scoped commands, app_worker for
+        // the global cross-tenant pipeline claim/expire functions (V0014 REVOKEs those from
+        // app_runtime).
+        return PersistenceFactory.create(url, user, password, poolSize, workerUrl, workerUser, workerPassword, workerPoolSize);
     }
 
     @Bean

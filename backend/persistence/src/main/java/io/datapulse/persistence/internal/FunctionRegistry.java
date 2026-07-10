@@ -96,18 +96,14 @@ public final class FunctionRegistry {
                     new SqlParam("p_left_source_record_id", Kind.UUID),
                     new SqlParam("p_right_source_record_id", Kind.UUID),
                     new SqlParam("p_reason", Kind.TEXT))),
-            Map.entry("calculate-golden-record", binding("mdm_api.calculate_golden_record",
+            // The single lifecycle-transition entrypoint. The base calculate_golden_record and
+            // publish_golden_record are no longer reachable from the application (also REVOKEd
+            // from app_runtime in V0014); intermediate golden calculation goes through the
+            // atomic calculate-golden-record-with-issues wrapper used by the worker.
+            Map.entry("transition-lifecycle", binding("mdm_api.transition_lifecycle",
                     new SqlParam("p_master_entity_id", Kind.UUID),
-                    new SqlParam("p_schema_version", Kind.BIGINT),
-                    new SqlParam("p_payload", Kind.JSONB),
-                    new SqlParam("p_quality_score", Kind.NUMERIC),
-                    new SqlParam("p_lifecycle_state", Kind.TEXT),
-                    new SqlParam("p_provenance", Kind.JSONB),
-                    new SqlParam("p_reason", Kind.TEXT))),
-            Map.entry("publish-golden-record", binding("mdm_api.publish_golden_record",
-                    new SqlParam("p_master_entity_id", Kind.UUID),
+                    new SqlParam("p_event", Kind.TEXT),
                     new SqlParam("p_base_version", Kind.BIGINT),
-                    new SqlParam("p_lifecycle_state", Kind.TEXT),
                     new SqlParam("p_reason", Kind.TEXT))),
             Map.entry("create-change-request", binding("mdm_api.create_change_request",
                     new SqlParam("p_master_entity_id", Kind.UUID),

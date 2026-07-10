@@ -17,6 +17,7 @@ import io.datapulse.persistence.internal.JdbcWorkerReadPort;
 public final class Persistence implements AutoCloseable {
 
     private final Db db;
+    private final Db workerDb;
     private final AtomicMutationStore mutations;
     private final MasterDataReadPort masterData;
     private final StewardshipReadPort stewardship;
@@ -29,8 +30,9 @@ public final class Persistence implements AutoCloseable {
     private final OverrideReadPort overrides;
     private final ApprovalReadPort approvals;
 
-    Persistence(Db db) {
+    Persistence(Db db, Db workerDb) {
         this.db = db;
+        this.workerDb = workerDb;
         this.mutations = new JdbcAtomicMutationStore(db);
         this.masterData = new JdbcMasterDataReadPort(db);
         this.stewardship = new JdbcStewardshipReadPort(db);
@@ -38,9 +40,10 @@ public final class Persistence implements AutoCloseable {
         this.models = new JdbcModelReadPort(db);
         this.ingestion = new JdbcIngestionReadPort(db);
         this.worker = new JdbcWorkerReadPort(db);
-        this.outbox = new JdbcOutboxPort(db);
+        // Only the global cross-tenant worker calls (claim/expire) run on the app_worker pool.
+        this.outbox = new JdbcOutboxPort(db, workerDb);
         this.quality = new JdbcQualityReadPort(db);
-        this.overrides = new JdbcOverrideReadPort(db);
+        this.overrides = new JdbcOverrideReadPort(db, workerDb);
         this.approvals = new JdbcApprovalReadPort(db);
     }
 
@@ -94,6 +97,10 @@ public final class Persistence implements AutoCloseable {
 
     @Override
     public void close() {
-        db.close();
+        try {
+            db.close();
+        } finally {
+            workerDb.close();
+        }
     }
 }

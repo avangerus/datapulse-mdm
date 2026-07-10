@@ -76,10 +76,6 @@ final class LifecycleServiceTest {
         );
     }
 
-    private static ApprovalReadPort.ApprovalView approvalBy(String actor, String role) {
-        return new ApprovalReadPort.ApprovalView(UUID.randomUUID(), actor, role, "согласовано", Instant.parse("2026-07-09T10:00:00Z"));
-    }
-
     private record Fixture(
             MasterDataReadPort masterData,
             QualityReadPort quality,
@@ -107,113 +103,24 @@ final class LifecycleServiceTest {
         CommandContext contextAs(String actor) {
             return new CommandContext(tenantId, actor, UUID.randomUUID(), UUID.randomUUID(), Instant.now());
         }
-
-        void healthyGolden() {
-            when(masterData.latestGolden(tenantId, "supplier", entityId)).thenReturn(Optional.of(goldenView(entityId, 2)));
-            when(quality.hasBlockingIssues(tenantId, entityId)).thenReturn(false);
-            when(quality.lastQualityEvaluationAt(tenantId, entityId)).thenReturn(Optional.of(CALCULATED_AT.plusSeconds(1)));
-            // No persisted author by default (goldenInitiator returns Optional.empty()).
-        }
     }
 
     @Test
-    void publishesWhenGuardsPassAndStoredApprovalSatisfiesThePolicy() {
+    void transitionDelegatesToTheDatabaseTransitionEntrypoint() {
+        // The lifecycle FSM, quality guards, approval quorum and separation of duties are now
+        // enforced by mdm_api.transition_lifecycle in the database (single authority), and are
+        // covered end-to-end by the role-aware probes (tools/probes-v14.sql, probe-runner.mjs).
+        // The application simply issues the single command.
         var fixture = Fixture.create();
-        fixture.healthyGolden();
-        when(fixture.approvals().approvals(fixture.tenantId(), fixture.entityId(), "publish", 2))
-                .thenReturn(List.of(approvalBy("steward-2", "data_steward")));
 
         fixture.service().transition(fixture.contextAs("steward-1"), UUID.randomUUID(), "supplier", fixture.entityId(), "publish", 2, "причина");
 
         var captor = ArgumentCaptor.forClass(CommandGateway.Command.class);
         verify(fixture.gateway()).execute(captor.capture());
-        assertEquals("publish-golden-record", captor.getValue().operation());
+        assertEquals("transition-lifecycle", captor.getValue().operation());
+        assertEquals(fixture.entityId(), captor.getValue().payload().get("masterEntityId"));
+        assertEquals("publish", captor.getValue().payload().get("event"));
         assertEquals(2L, captor.getValue().payload().get("baseVersion"));
-    }
-
-    @Test
-    void missingStoredApprovalRejectsTheTransition() {
-        var fixture = Fixture.create();
-        fixture.healthyGolden();
-        when(fixture.approvals().approvals(fixture.tenantId(), fixture.entityId(), "publish", 2)).thenReturn(List.of());
-
-        var exception = assertThrows(TransitionRejectedException.class,
-                () -> fixture.service().transition(fixture.contextAs("steward-1"), UUID.randomUUID(), "supplier", fixture.entityId(), "publish", 2, "причина"));
-        assertEquals(true, exception.getMessage().contains("supplierPublication"));
-    }
-
-    @Test
-    void approvalWithWrongRoleDoesNotSatisfyThePolicy() {
-        var fixture = Fixture.create();
-        fixture.healthyGolden();
-        when(fixture.approvals().approvals(fixture.tenantId(), fixture.entityId(), "publish", 2))
-                .thenReturn(List.of(approvalBy("editor-2", "data_editor")));
-
-        assertThrows(TransitionRejectedException.class,
-                () -> fixture.service().transition(fixture.contextAs("steward-1"), UUID.randomUUID(), "supplier", fixture.entityId(), "publish", 2, "причина"));
-    }
-
-    @Test
-    void authorSelfApprovesButAnotherExecutesIsRejected() {
-        // Audit-4 SoD scenario: the real change author A approves their own change,
-        // a different steward B executes the transition. A's approval must not count.
-        var fixture = Fixture.create();
-        fixture.healthyGolden();
-        when(fixture.masterData().goldenInitiator(fixture.tenantId(), fixture.entityId(), 2))
-                .thenReturn(Optional.of("author-A"));
-        when(fixture.approvals().approvals(fixture.tenantId(), fixture.entityId(), "publish", 2))
-                .thenReturn(List.of(approvalBy("author-A", "data_steward")));
-
-        assertThrows(TransitionRejectedException.class,
-                () -> fixture.service().transition(fixture.contextAs("steward-B"), UUID.randomUUID(), "supplier", fixture.entityId(), "publish", 2, "причина"));
-    }
-
-    @Test
-    void staleQualityEvaluationFailsValidationPassedGuard() {
-        var fixture = Fixture.create();
-        fixture.healthyGolden();
-        when(fixture.quality().lastQualityEvaluationAt(fixture.tenantId(), fixture.entityId()))
-                .thenReturn(Optional.of(CALCULATED_AT.minusSeconds(60)));
-        when(fixture.approvals().approvals(fixture.tenantId(), fixture.entityId(), "publish", 2))
-                .thenReturn(List.of(approvalBy("steward-2", "data_steward")));
-
-        var exception = assertThrows(TransitionRejectedException.class,
-                () -> fixture.service().transition(fixture.contextAs("steward-1"), UUID.randomUUID(), "supplier", fixture.entityId(), "publish", 2, "причина"));
-        assertEquals(true, exception.getMessage().contains("validationPassed"));
-    }
-
-    @Test
-    void blockingQualityIssuesRejectTheTransition() {
-        var fixture = Fixture.create();
-        fixture.healthyGolden();
-        when(fixture.quality().hasBlockingIssues(fixture.tenantId(), fixture.entityId())).thenReturn(true);
-        when(fixture.approvals().approvals(fixture.tenantId(), fixture.entityId(), "publish", 2))
-                .thenReturn(List.of(approvalBy("steward-2", "data_steward")));
-
-        assertThrows(TransitionRejectedException.class,
-                () -> fixture.service().transition(fixture.contextAs("steward-1"), UUID.randomUUID(), "supplier", fixture.entityId(), "publish", 2, "причина"));
-    }
-
-    @Test
-    void staleBaseVersionRejectsTheTransition() {
-        var fixture = Fixture.create();
-        when(fixture.masterData().latestGolden(fixture.tenantId(), "supplier", fixture.entityId()))
-                .thenReturn(Optional.of(goldenView(fixture.entityId(), 3)));
-
-        assertThrows(TransitionRejectedException.class,
-                () -> fixture.service().transition(fixture.contextAs("steward-1"), UUID.randomUUID(), "supplier", fixture.entityId(), "publish", 2, "причина"));
-    }
-
-    @Test
-    void executorsOwnApprovalDoesNotSatisfyTheQuorum() {
-        var fixture = Fixture.create();
-        fixture.healthyGolden();
-        when(fixture.approvals().approvals(fixture.tenantId(), fixture.entityId(), "publish", 2))
-                .thenReturn(List.of(approvalBy("steward-1", "data_steward")));
-
-        var exception = assertThrows(TransitionRejectedException.class,
-                () -> fixture.service().transition(fixture.contextAs("steward-1"), UUID.randomUUID(), "supplier", fixture.entityId(), "publish", 2, "причина"));
-        assertEquals(true, exception.getMessage().contains("supplierPublication"));
     }
 
     @Test

@@ -27,6 +27,10 @@ const env = {
   ...process.env,
   POSTGRES_PASSWORD: `example_${randomUUID().replaceAll("-", "")}`,
   APP_DB_PASSWORD: `example_${randomUUID().replaceAll("-", "")}`,
+  // app_admin owns the out-of-band role-binding provisioning (V0014): app_runtime
+  // cannot write actor_role_binding, so lifecycle approvers must be granted their
+  // role through mdm_api.grant_actor_role under the app_admin login.
+  APP_ADMIN_DB_PASSWORD: `example_${randomUUID().replaceAll("-", "")}`,
   OIDC_ISSUER_URI: issuer,
   E2E_JWKS_DIR: jwksDir,
 };
@@ -109,6 +113,16 @@ async function poll(description, probe, timeoutMs = 90_000) {
 function dbQuery(sql) {
   return capture("docker", ["compose", "-p", project, ...files, "exec", "-T", "database",
     "psql", "-tA", "-U", "postgres", "-d", "datapulse", "-c", sql]).trim();
+}
+
+// Grant an actor a role through the real app_admin login (never app_runtime): this
+// exercises mdm_api.grant_actor_role, which is the only sanctioned writer of the
+// DB-authoritative actor_role_binding table the V0014 SoD checks consult.
+function adminGrantRole(subject, role) {
+  const dsn = `postgresql://app_admin:${env.APP_ADMIN_DB_PASSWORD}@127.0.0.1:5432/datapulse`;
+  return capture("docker", ["compose", "-p", project, ...files, "exec", "-T", "database",
+    "psql", "-tA", dsn, "-c",
+    `SELECT mdm_api.grant_actor_role('${tenantId}', 'role-provisioner', gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), '${subject}', '${role}', 'e2e role provisioning')`]).trim();
 }
 
 const canonical = (value) => {
@@ -228,9 +242,16 @@ async function main() {
   const withoutApproval = await api("POST", `/entities/supplier/${entity.entityId}/lifecycle`, stewardToken,
       { event: "publish", baseVersion: recalculated.body.version, reason: "публикация без согласований" });
   if (withoutApproval.status < 400) throw new Error("transition without a stored approval was not rejected");
+
+  adminGrantRole("steward-sergey", "data_steward");
+  const binding = dbQuery(
+      `SELECT count(*) FROM mdm_security.actor_role_binding WHERE tenant_id = '${tenantId}' AND actor_id = 'steward-sergey' AND role = 'data_steward'`);
+  if (Number(binding) !== 1) throw new Error("app_admin role binding was not provisioned");
+  step("role-binding", "app_admin выдал steward-sergey роль data_steward в actor_role_binding (app_runtime писать её не может)");
+
   await api("POST", `/entities/supplier/${entity.entityId}/approvals`, stewardToken,
       { event: "publish", baseVersion: recalculated.body.version, reason: "согласовано стюардом" }, 202);
-  step("approval", `переход без сохранённого approval отклонён (${withoutApproval.status}); декларативный approval (роль data_steward) записан`);
+  step("approval", `переход без сохранённого approval отклонён (${withoutApproval.status}); approval записан после проверки роли в actor_role_binding`);
 
   const blocked = await api("POST", `/entities/supplier/${entity.entityId}/lifecycle`, stewardToken,
       { event: "publish", baseVersion: recalculated.body.version, reason: "попытка публикации с дефектом" });

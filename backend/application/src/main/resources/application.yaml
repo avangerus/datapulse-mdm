@@ -30,6 +30,11 @@ datapulse:
     user: ${DB_USER:app_runtime}
     password: ${DB_PASSWORD}
     pool-size: ${DB_POOL_SIZE:8}
+  db-worker:
+    url: ${DB_WORKER_URL:${DB_URL}}
+    user: ${DB_WORKER_USER:app_worker}
+    password: ${DB_WORKER_PASSWORD}
+    pool-size: ${DB_WORKER_POOL_SIZE:4}
   security:
     tenant-claim: ${TENANT_CLAIM:tenant_id}
   pipeline:

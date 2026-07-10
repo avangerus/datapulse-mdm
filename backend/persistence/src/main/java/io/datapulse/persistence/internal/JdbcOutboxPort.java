@@ -33,16 +33,20 @@ public final class JdbcOutboxPort implements OutboxReadPort {
     );
 
     private final Db db;
+    private final Db workerDb;
 
-    public JdbcOutboxPort(Db db) {
+    public JdbcOutboxPort(Db db, Db workerDb) {
         this.db = db;
+        this.workerDb = workerDb;
     }
 
     @Override
     public List<EventEnvelope> claim(String consumer, int limit) {
         var eventTypes = EVENT_TYPES_BY_CONSUMER.get(consumer);
         if (eventTypes == null) throw new IllegalArgumentException("Unknown consumer: " + consumer);
-        return db.inTransaction(null, connection -> {
+        // The global, cross-tenant claim runs under the least-privilege app_worker pool;
+        // app_runtime is REVOKEd from claim_pipeline_events in V0014.
+        return workerDb.inTransaction(null, connection -> {
             var sql = "SELECT * FROM mdm_api.claim_pipeline_events(?, ?, ?)";
             try (var statement = connection.prepareStatement(sql)) {
                 statement.setString(1, consumer);

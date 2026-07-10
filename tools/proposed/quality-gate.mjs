@@ -1,5 +1,5 @@
 // PROPOSED replacement for tools/quality-gate.mjs (frozen; requires a manual,
-// out-of-band copy by a human alongside the other three proposed files).
+// out-of-band copy by a human alongside the other proposed files).
 //
 // Identical to the active gate EXCEPT gateHookIntegrity, which asserts the
 // ABSOLUTE $CLAUDE_PROJECT_DIR hook commands that proposed/settings.json installs
@@ -8,10 +8,22 @@
 // the e2e-phase1.mjs / migration-checksum.mjs / verify-invariants.sql protection
 // markers that proposed/pre-tool.mjs adds.
 //
-// The four proposed files are a SINGLE install unit: settings.json (absolute hook
-// commands), pre-tool.mjs (extended protection set), full-gate.mjs (atomic lock +
-// E2E stage) and this quality-gate.mjs (absolute-command HOOK_INTEGRITY). Copying
-// only a subset leaves HOOK_INTEGRITY red — that is the intended tripwire.
+// Audit-5 adds two more gates on top of that:
+//  - gateMandatoryStagesPresent (requirement 4): statically greps the installed
+//    tools/full-gate.mjs source and fails unless it actually spawns
+//    tools/e2e-phase1.mjs, tools/probe-runner.mjs and tools/probe-concurrency.mjs
+//    as real subprocess targets (inside a run/spawnSync/spawn/execFileSync call,
+//    not merely mentioned in a comment). This is a tripwire against a future
+//    silent removal of a mandatory stage.
+//  - gateHookIntegrity is extended (requirement 5) to also require protection
+//    markers for tools/probes-v14.sql, tools/probe-runner.mjs and
+//    tools/probe-concurrency.mjs in the installed pre-tool.mjs.
+//
+// The proposed files are a SINGLE install unit: settings.json (absolute hook
+// commands), pre-tool.mjs (extended protection set), full-gate.mjs (serialize-only
+// lock + probes stage + E2E stage) and this quality-gate.mjs (absolute-command
+// HOOK_INTEGRITY + mandatory-stage tripwire). Copying only a subset leaves
+// HOOK_INTEGRITY or MANDATORY_STAGES red — that is the intended tripwire.
 
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
@@ -246,9 +258,11 @@ function gateGit() {
 function gateHookIntegrity() {
   const preTool = read(".claude/hooks/pre-tool.mjs");
   // The proposed pre-tool.mjs extends the frozen set with the E2E scenario, the
-  // checksum tool and verify-invariants, so require those markers too.
+  // checksum tool, verify-invariants and (audit-5) the role-aware probes, so
+  // require those markers too.
   ["PROTECTED_PATHS", "tools/quality-gate.mjs", "tools/full-gate.mjs", "tools/render-contracts.mjs",
    "tools/e2e-phase1.mjs", "tools/migration-checksum.mjs", "database/verify-invariants.sql",
+   "tools/probes-v14.sql", "tools/probe-runner.mjs", "tools/probe-concurrency.mjs",
    ".claude/settings.json", ".claude/hooks/", "checksums.json"]
     .filter((marker) => !preTool.includes(marker))
     .forEach((marker) => fail("HOOK_INTEGRITY", `pre-tool.mjs is missing the protection marker: ${marker}`));
@@ -272,6 +286,32 @@ function gateHookIntegrity() {
   const stopHook = claude.hooks?.Stop?.[0]?.hooks?.[0] ?? {};
   if (!(stopHook.timeout >= 3600)) fail("HOOK_INTEGRITY", "Stop hook timeout must allow the full gate (>= 3600)");
   if (!failures.some((entry) => entry.startsWith("HOOK_INTEGRITY:"))) ok("HOOK_INTEGRITY");
+}
+
+// Audit-5, requirement 4: prove the mandatory gate really invokes E2E and the
+// role-aware probes as real subprocess targets, not just in a comment or a
+// string that's never passed to a spawn call. This is a structural tripwire:
+// if a future edit deletes the stageProbes()/stageE2E() call (or the spawn
+// inside it), this gate goes red immediately instead of the removal silently
+// shipping.
+function spawnsAsSubprocess(source, filename) {
+  const escaped = filename.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  // The filename must appear within the same `;`-terminated statement as a
+  // call to one of Node's subprocess-spawn entry points.
+  const pattern = new RegExp(`\\b(?:run|spawnSync|spawn|execFileSync|execFile|exec)\\s*\\([^;]*${escaped}[^;]*;`, "s");
+  return pattern.test(source);
+}
+
+function gateMandatoryStagesPresent() {
+  const fullGate = read("tools/full-gate.mjs");
+  const requiredSpawnTargets = ["tools/e2e-phase1.mjs", "tools/probe-runner.mjs", "tools/probe-concurrency.mjs"];
+  for (const target of requiredSpawnTargets) {
+    const filename = target.split("/").pop();
+    if (!spawnsAsSubprocess(fullGate, filename)) {
+      fail("MANDATORY_STAGES", `tools/full-gate.mjs does not spawn ${target} as a real subprocess target`);
+    }
+  }
+  if (!failures.some((entry) => entry.startsWith("MANDATORY_STAGES:"))) ok("MANDATORY_STAGES");
 }
 
 function gateSecretsAndPins() {
@@ -323,6 +363,7 @@ gateSecretsAndPins();
 gateAutomation();
 gateGit();
 gateHookIntegrity();
+gateMandatoryStagesPresent();
 
 for (const gate of pass) console.log(`PASS ${gate}`);
 if (failures.length) {

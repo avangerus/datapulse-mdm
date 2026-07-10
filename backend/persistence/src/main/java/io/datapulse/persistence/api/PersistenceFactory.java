@@ -7,7 +7,18 @@ public final class PersistenceFactory {
     private PersistenceFactory() {
     }
 
-    public static Persistence create(String url, String user, String password, int poolSize) {
-        return new Persistence(new Db(url, user, password, poolSize));
+    public static Persistence create(
+            String url, String user, String password, int poolSize,
+            String workerUrl, String workerUser, String workerPassword, int workerPoolSize) {
+        Db db = null;
+        try {
+            db = new Db(url, user, password, poolSize);
+            return new Persistence(db, new Db(workerUrl, workerUser, workerPassword, workerPoolSize));
+        } catch (RuntimeException failure) {
+            if (db != null) {
+                db.close();
+            }
+            throw failure;
+        }
     }
 }

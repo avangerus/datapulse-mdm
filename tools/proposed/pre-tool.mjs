@@ -8,15 +8,35 @@
 //
 // Frozen P0 set (Edit/Write denied; Bash write/exec denied): the Claude hooks and
 // settings, the quality/full gate, the E2E scenario, verify-invariants, the
-// checksum tool, the generated contracts and the CI gate. checksums.json is
-// append-only, proven by simulating the edit and diffing the parsed entries.
+// checksum tool, the audit-5 role-aware probes, the generated contracts and the
+// CI gate. checksums.json is append-only, proven by simulating the edit and
+// diffing the parsed entries.
+//
+// Audit-5 hardening on top of the prior proposed version:
+//  - Canonical path resolution: every candidate path is resolved with
+//    fs.realpathSync when it exists (defeats a symlink/junction/`..` pointed at
+//    a protected file) and case-folded on win32 (NTFS/ReFS are case-insensitive,
+//    so `Tools\\Full-Gate.MJS` must not dodge the check).
+//  - A relative path argument is checked against the protected set resolved from
+//    BOTH the repo root and the hook's reported cwd, so neither basis alone can
+//    be used to slip a relative path past the check.
+//  - The Bash allowlist no longer special-cases ANY read-only form (cat, type,
+//    head, tail, grep, rg, git diff/status/log/show, ...) for a command that
+//    names a protected artifact: reading a protected file must go through the
+//    Read tool. Only the EXEC form for the gate tools themselves survives
+//    (quality-gate/full-gate/render-contracts/migration-checksum/probe-runner/
+//    probe-concurrency), because the gate must still be runnable.
+//  - tools/probes-v14.sql, tools/probe-runner.mjs and tools/probe-concurrency.mjs
+//    are added to the protected set (Edit/Write) and to PROTECTED_NAME_PATTERN
+//    (Bash), which routes any command mentioning them through the same
+//    allowlist-or-deny logic that already protects the other gate tools.
 //
 // Honest limit (unfixable inside a textual hook): a command that never names the
 // protected path (runtime string building, a self-written helper script) still
 // bypasses it. Durable enforcement needs managed permissions / a protected branch
 // with required CI + CODEOWNERS. Backups of frozen files must live OUTSIDE the repo.
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 
 let raw = "";
@@ -32,6 +52,7 @@ const tool = input.tool_name ?? "";
 const toolInput = input.tool_input ?? {};
 const HOOK_ROOT = resolve(import.meta.dirname, "..", "..");
 const cwd = input.cwd ?? process.cwd();
+const IS_WINDOWS = process.platform === "win32";
 
 function deny(reason) {
   process.stdout.write(JSON.stringify({
@@ -52,6 +73,9 @@ const PROTECTED_PATHS = [
   "tools/render-contracts.mjs",
   "tools/migration-checksum.mjs",
   "tools/e2e-phase1.mjs",
+  "tools/probes-v14.sql",
+  "tools/probe-runner.mjs",
+  "tools/probe-concurrency.mjs",
   "database/verify-invariants.sql",
   ".github/workflows/quality-gates.yml",
   ".claude/settings.json",
@@ -60,15 +84,54 @@ const PROTECTED_PATHS = [
 ];
 const PROTECTED_DIR_PREFIXES = [".claude/hooks/", "frontend/src/generated/"];
 const CHECKSUMS_PATH = "database/migrations/checksums.json";
-const PROTECTED_NAME_PATTERN = /(?:quality-gate\.mjs|full-gate\.mjs|render-contracts\.mjs|migration-checksum\.mjs|e2e-phase1\.mjs|pre-tool\.mjs|stop-gate\.mjs|verify-invariants\.sql|quality-gates\.yml|settings\.json|checksums\.json)|\.claude[\\/]|frontend[\\/]src[\\/]generated/i;
+const PROTECTED_NAME_PATTERN = /(?:quality-gate\.mjs|full-gate\.mjs|render-contracts\.mjs|migration-checksum\.mjs|e2e-phase1\.mjs|probe-runner\.mjs|probe-concurrency\.mjs|probes-v14\.sql|pre-tool\.mjs|stop-gate\.mjs|verify-invariants\.sql|quality-gates\.yml|settings\.json|checksums\.json)|\.claude[\\/]|frontend[\\/]src[\\/]generated/i;
 
 // Normalise to forward slashes AFTER resolve() — on win32 resolve() emits
 // backslashes, which would defeat the forward-slash path checks below.
 const norm = (p) => p.replaceAll("\\", "/");
-const absOf = (value) => norm(resolve(cwd, String(value)));
-const protectedAbs = PROTECTED_PATHS.map((p) => norm(resolve(HOOK_ROOT, p)));
-const protectedPrefixAbs = PROTECTED_DIR_PREFIXES.map((p) => norm(resolve(HOOK_ROOT, p)));
-const checksumsAbs = norm(resolve(HOOK_ROOT, CHECKSUMS_PATH));
+
+// Canonicalise one absolute path: resolve symlinks/junctions/`..` when the
+// target exists (fs.realpathSync), then case-fold on win32 so a same-file
+// path that only differs in case cannot dodge the protected-path check. If
+// the path (or an ancestor) doesn't exist yet — e.g. a Write creating a new
+// file — fall back to the syntactically resolved path; that's still the most
+// conservative value we can compare against.
+function canonicalize(absPath) {
+  let resolved = absPath;
+  try {
+    resolved = realpathSync(absPath);
+  } catch {
+    // does not exist (yet) — resolve()'s output is the best available
+  }
+  let out = norm(resolved);
+  if (IS_WINDOWS) out = out.toLowerCase();
+  return out;
+}
+
+// A relative path argument is ambiguous: it could be meant relative to the
+// repo root or relative to whatever cwd the tool call carries. Resolve BOTH
+// and canonicalise both, so neither basis alone can be used to slip a
+// relative path past the protected-path check.
+function canonicalCandidates(rawPath) {
+  const value = String(rawPath ?? "");
+  const bases = value === "" ? [HOOK_ROOT] : [HOOK_ROOT, cwd];
+  const absoluteForms = new Set(bases.map((base) => resolve(base, value)));
+  return [...absoluteForms].map(canonicalize);
+}
+
+const protectedAbs = PROTECTED_PATHS.map((p) => canonicalize(resolve(HOOK_ROOT, p)));
+const protectedPrefixAbs = PROTECTED_DIR_PREFIXES.map((p) => canonicalize(resolve(HOOK_ROOT, p)));
+const checksumsAbs = canonicalize(resolve(HOOK_ROOT, CHECKSUMS_PATH));
+
+function isProtectedPath(rawPath) {
+  return canonicalCandidates(rawPath).some((candidate) =>
+    protectedAbs.includes(candidate) ||
+    protectedPrefixAbs.some((prefix) => candidate === prefix || candidate.startsWith(`${prefix}/`)));
+}
+
+function isChecksumsFile(rawPath) {
+  return canonicalCandidates(rawPath).includes(checksumsAbs);
+}
 
 function migrationPairs(parsed) {
   const map = new Map();
@@ -80,15 +143,15 @@ function migrationPairs(parsed) {
 }
 
 if (tool === "Edit" || tool === "Write") {
-  const abs = absOf(toolInput.file_path ?? "");
-  if (abs === checksumsAbs) {
+  const rawFilePath = toolInput.file_path ?? "";
+  if (isChecksumsFile(rawFilePath)) {
     if (tool === "Write") {
       deny("checksums.json is append-only; use Edit that preserves every existing migration entry.");
     }
     const oldString = String(toolInput.old_string ?? "");
     const newString = String(toolInput.new_string ?? "");
     let before = "";
-    try { before = readFileSync(abs, "utf8"); } catch { deny("checksums.json is unreadable; refusing the edit."); }
+    try { before = readFileSync(resolve(cwd, String(rawFilePath)), "utf8"); } catch { deny("checksums.json is unreadable; refusing the edit."); }
     // Simulate the edit and prove no existing (migration -> hash) pair changed.
     const index = before.indexOf(oldString);
     const after = index < 0 ? before : before.slice(0, index) + newString + before.slice(index + oldString.length);
@@ -105,11 +168,14 @@ if (tool === "Edit" || tool === "Write") {
         deny(`Edit would alter or drop the checksum entry for ${key}; migration checksums are append-only.`);
       }
     }
-  } else if (protectedAbs.includes(abs) || protectedPrefixAbs.some((prefix) => abs.startsWith(prefix))) {
-    deny(`${toolInput.file_path} is a frozen poka-yoke artifact; changes require an out-of-band human edit.`);
+  } else if (isProtectedPath(rawFilePath)) {
+    deny(`${rawFilePath} is a frozen poka-yoke artifact; changes require an out-of-band human edit.`);
   }
-  if (/database\/migrations\/V\d{4}__.+\.sql$/.test(abs) && existsSync(abs)) {
-    deny("Applied migrations are immutable; create the next numbered migration.");
+  if (canonicalCandidates(rawFilePath).some((candidate) => /\/database\/migrations\/v\d{4}__.+\.sql$/i.test(candidate))) {
+    const existsAtAnyCandidate = [HOOK_ROOT, cwd].some((base) => existsSync(resolve(base, String(rawFilePath))));
+    if (existsAtAnyCandidate) {
+      deny("Applied migrations are immutable; create the next numbered migration.");
+    }
   }
 }
 
@@ -150,13 +216,17 @@ if (tool === "Bash") {
     if (/[<>]\(/.test(command)) {
       deny("Process substitution is not allowed on a command that references a frozen artifact.");
     }
+    // Reading a protected/frozen artifact must go through the Read tool, not
+    // Bash: no cat/type/head/tail/grep/git-diff/etc. allowlist survives here.
+    // The ONLY surviving form is executing one of the gate's own tools by its
+    // exact node invocation, which the gate itself (and a human) must still
+    // be able to run.
     const ALLOWED = [
-      /^node\s+(?:\.\/)?tools[\\/](?:quality-gate|full-gate|render-contracts|migration-checksum)\.mjs(?:\s+[\w.\\/:"-]+)*\s*$/i,
-      /^(?:cat|type|head|tail|grep|rg|wc|ls|dir|stat|sha256sum|git\s+diff|git\s+status|git\s+log|git\s+show)\b[^;&|><`$\r\n]*$/i,
+      /^node\s+(?:\.\/)?tools[\\/](?:quality-gate|full-gate|render-contracts|migration-checksum|probe-runner|probe-concurrency)\.mjs(?:\s+[\w.\\/:"-]+)*\s*$/i,
     ];
     const singleCommand = !/[;&|\r\n]|\$\(|`|[<>]\(/.test(command.replace(/\|\|/g, ";"));
     if (!(singleCommand && ALLOWED.some((rule) => rule.test(command.trim())))) {
-      deny("Command references a frozen poka-yoke artifact and is not an allowlisted single-line read/execute form; failing closed.");
+      deny("Command references a frozen poka-yoke artifact and is not the allowlisted single-line gate-tool execution form; reading protected files must use the Read tool. Failing closed.");
     }
   }
 }

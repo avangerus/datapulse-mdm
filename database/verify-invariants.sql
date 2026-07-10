@@ -88,16 +88,21 @@ BEGIN
             FROM pg_proc WHERE proname = 'publish_model_version') THEN
     RAISE EXCEPTION 'publish_model_version must reject transitions referencing an undeclared approval policy';
   END IF;
-  IF NOT (SELECT bool_or(prosrc LIKE '%idempotency key reused with different request%'
+  -- V0014 centralised the hash-reuse rejection in begin_idempotent, so the atomic
+  -- wrappers now assert idempotency by routing through begin/finish_idempotent while
+  -- keeping their own domain guards.
+  IF NOT (SELECT bool_or(prosrc LIKE '%begin_idempotent%'
+                     AND prosrc LIKE '%finish_idempotent%'
                      AND prosrc LIKE '%is not declared by the model%')
             FROM pg_proc WHERE proname = 'calculate_golden_record' AND pronargs = 13) THEN
-    RAISE EXCEPTION 'atomic calculate_golden_record must hash-verify idempotency and validate lifecycle_state';
+    RAISE EXCEPTION 'atomic calculate_golden_record must route idempotency through begin/finish_idempotent and validate lifecycle_state';
   END IF;
-  IF NOT (SELECT bool_or(prosrc LIKE '%idempotency key reused with different request%'
+  IF NOT (SELECT bool_or(prosrc LIKE '%begin_idempotent%'
+                     AND prosrc LIKE '%finish_idempotent%'
                      AND prosrc LIKE '%SET golden_record_version_id = v_golden%'
                      AND prosrc LIKE '%validation_run_id = v_run%')
             FROM pg_proc WHERE proname = 'publish_change_request' AND pronargs = 12) THEN
-    RAISE EXCEPTION 'atomic publish_change_request must hash-verify idempotency and bind only the run''s issues to the new golden version';
+    RAISE EXCEPTION 'atomic publish_change_request must route idempotency through begin/finish_idempotent and bind only the run''s issues to the new golden version';
   END IF;
   IF to_regclass('mdm_audit.golden_version_origin') IS NULL THEN
     RAISE EXCEPTION 'golden_version_origin lineage table is missing';
@@ -133,6 +138,92 @@ BEGIN
   END IF;
   IF has_function_privilege('app_runtime', 'mdm_api.reconcile_validation_issues(uuid,text,uuid,uuid,uuid,uuid,jsonb,text)', 'EXECUTE') THEN
     RAISE EXCEPTION 'superseded reconcile_validation_issues must not be executable by app_runtime';
+  END IF;
+
+  -- V0014: least-privilege runtime, lock-first universal idempotency,
+  -- DB-authoritative SoD, single fail-closed lifecycle entrypoint.
+  IF NOT EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'begin_idempotent' AND pronamespace = 'mdm_api'::regnamespace)
+     OR NOT EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'finish_idempotent' AND pronamespace = 'mdm_api'::regnamespace) THEN
+    RAISE EXCEPTION 'lock-first idempotency helpers begin_idempotent/finish_idempotent are missing';
+  END IF;
+  -- begin_idempotent must take the advisory lock BEFORE reading the receipt (lock-first)
+  -- and reject a key replayed with a different request.
+  IF NOT (SELECT bool_or(
+             position('pg_advisory_xact_lock' IN prosrc) > 0
+             AND position('pg_advisory_xact_lock' IN prosrc) < position('command_receipt' IN prosrc)
+             AND prosrc LIKE '%idempotency key reused with different request%')
+            FROM pg_proc WHERE proname = 'begin_idempotent') THEN
+    RAISE EXCEPTION 'begin_idempotent must acquire the advisory lock before reading the receipt and reject a reused key';
+  END IF;
+  -- register_ingestion_batch must route through the helper (behavioural proof that its
+  -- hash excludes the request id lives in the role-aware probes).
+  IF NOT (SELECT bool_or(prosrc LIKE '%begin_idempotent%' AND prosrc LIKE '%finish_idempotent%')
+            FROM pg_proc WHERE proname = 'register_ingestion_batch') THEN
+    RAISE EXCEPTION 'register_ingestion_batch must route idempotency through begin/finish_idempotent';
+  END IF;
+  -- transition_lifecycle is the single lifecycle authority: fail-closed model/lifecycle,
+  -- exact declared transition from the current state, quorum, fail-closed unknown
+  -- initiator, and DB-authoritative role binding.
+  IF NOT (SELECT bool_or(prosrc LIKE '%actor_role_binding%'
+                     AND prosrc LIKE '%has no recorded initiator%'
+                     AND prosrc LIKE '%qualifying approval%'
+                     AND prosrc LIKE '%is not a declared transition%'
+                     AND prosrc LIKE '%is not permitted from lifecycle state%')
+            FROM pg_proc WHERE proname = 'transition_lifecycle') THEN
+    RAISE EXCEPTION 'transition_lifecycle must enforce the declared transition, current state, quorum, fail-closed initiator and actor_role_binding';
+  END IF;
+  -- record_lifecycle_approval must verify the approver against the binding and fail
+  -- closed on an unknown initiator.
+  IF NOT (SELECT bool_or(prosrc LIKE '%actor_role_binding%'
+                     AND prosrc LIKE '%has no recorded initiator%')
+            FROM pg_proc WHERE proname = 'record_lifecycle_approval') THEN
+    RAISE EXCEPTION 'record_lifecycle_approval must verify actor_role_binding and fail closed on an unknown initiator';
+  END IF;
+  -- actor_role_binding is DB-authoritative and app_runtime cannot write it.
+  IF to_regclass('mdm_security.actor_role_binding') IS NULL THEN
+    RAISE EXCEPTION 'actor_role_binding table is missing';
+  END IF;
+  IF has_table_privilege('app_runtime', 'mdm_security.actor_role_binding', 'INSERT')
+     OR has_table_privilege('app_runtime', 'mdm_security.actor_role_binding', 'UPDATE')
+     OR has_table_privilege('app_runtime', 'mdm_security.actor_role_binding', 'DELETE') THEN
+    RAISE EXCEPTION 'app_runtime must not be able to write actor_role_binding directly';
+  END IF;
+  -- The role-binding admin API is executable only by app_admin, never by app_runtime.
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app_admin') THEN
+    RAISE EXCEPTION 'app_admin role is missing';
+  END IF;
+  IF NOT has_function_privilege('app_admin', 'mdm_api.grant_actor_role(uuid,text,uuid,uuid,uuid,text,text,text)', 'EXECUTE') THEN
+    RAISE EXCEPTION 'app_admin must be able to grant actor roles';
+  END IF;
+  IF has_function_privilege('app_runtime', 'mdm_api.grant_actor_role(uuid,text,uuid,uuid,uuid,text,text,text)', 'EXECUTE')
+     OR has_function_privilege('app_runtime', 'mdm_api.revoke_actor_role(uuid,text,uuid,uuid,uuid,text,text,text)', 'EXECUTE') THEN
+    RAISE EXCEPTION 'app_runtime must not be able to grant or revoke actor roles';
+  END IF;
+  -- Runtime bypass removed: app_runtime cannot execute the base golden functions,
+  -- the single lifecycle entrypoint, or the global worker functions.
+  IF has_function_privilege('app_runtime', 'mdm_api.calculate_golden_record(uuid,text,uuid,uuid,uuid,uuid,bigint,jsonb,numeric,text,jsonb,text)', 'EXECUTE') THEN
+    RAISE EXCEPTION 'base calculate_golden_record must not be executable by app_runtime';
+  END IF;
+  IF has_function_privilege('app_runtime', 'mdm_api.publish_golden_record(uuid,text,uuid,uuid,uuid,uuid,bigint,text,text)', 'EXECUTE') THEN
+    RAISE EXCEPTION 'base publish_golden_record must not be executable by app_runtime';
+  END IF;
+  IF has_function_privilege('app_runtime', 'mdm_api.claim_pipeline_events(text,text[],integer)', 'EXECUTE') THEN
+    RAISE EXCEPTION 'global claim_pipeline_events must not be executable by app_runtime';
+  END IF;
+  IF has_function_privilege('app_runtime', 'mdm_api.expire_manual_overrides(integer)', 'EXECUTE') THEN
+    RAISE EXCEPTION 'global expire_manual_overrides must not be executable by app_runtime';
+  END IF;
+  IF NOT has_function_privilege('app_runtime', 'mdm_api.transition_lifecycle(uuid,text,uuid,uuid,uuid,uuid,text,bigint,text)', 'EXECUTE') THEN
+    RAISE EXCEPTION 'app_runtime must be able to execute the single transition_lifecycle entrypoint';
+  END IF;
+  -- Server-side consumer->eventTypes policy forbids an arbitrary mapping.
+  IF to_regclass('mdm_delivery.consumer_event_policy') IS NULL THEN
+    RAISE EXCEPTION 'consumer_event_policy table is missing';
+  END IF;
+  IF NOT (SELECT bool_or(prosrc LIKE '%consumer_event_policy%'
+                     AND prosrc LIKE '%is not permitted to claim%')
+            FROM pg_proc WHERE proname = 'claim_pipeline_events') THEN
+    RAISE EXCEPTION 'claim_pipeline_events must enforce the server-side consumer_event_policy';
   END IF;
 END
 $verify$;

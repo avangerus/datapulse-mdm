@@ -10,14 +10,18 @@ import java.util.UUID;
 public final class JdbcOverrideReadPort implements OverrideReadPort {
 
     private final Db db;
+    private final Db workerDb;
 
-    public JdbcOverrideReadPort(Db db) {
+    public JdbcOverrideReadPort(Db db, Db workerDb) {
         this.db = db;
+        this.workerDb = workerDb;
     }
 
     @Override
     public int expireOverdueOverrides(int limit) {
-        return db.inTransaction(null, connection -> {
+        // Global, cross-tenant maintenance runs under the least-privilege app_worker pool;
+        // app_runtime is REVOKEd from expire_manual_overrides in V0014.
+        return workerDb.inTransaction(null, connection -> {
             try (var statement = connection.prepareStatement("SELECT mdm_api.expire_manual_overrides(?)")) {
                 statement.setInt(1, limit);
                 try (var resultSet = statement.executeQuery()) {
