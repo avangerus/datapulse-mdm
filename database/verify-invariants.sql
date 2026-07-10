@@ -35,6 +35,22 @@ BEGIN
      WHERE n.nspname || '.' || c.relname = required.name AND NOT t.tgisinternal
    );
   IF violation IS NOT NULL THEN RAISE EXCEPTION 'append-only triggers missing: %', violation; END IF;
+
+  IF position('cannot-link exists across' IN pg_get_functiondef('mdm_api.merge_match_case'::regproc)) = 0
+     OR position('conflicting values for unique attribute' IN pg_get_functiondef('mdm_api.merge_match_case'::regproc)) = 0
+     OR position('cluster size exceeds max' IN pg_get_functiondef('mdm_api.merge_match_case'::regproc)) = 0
+     OR position('entity type mismatch' IN pg_get_functiondef('mdm_api.merge_match_case'::regproc)) = 0 THEN
+    RAISE EXCEPTION 'merge_match_case is missing mandatory cluster guards';
+  END IF;
+  IF position('validation_issue' IN pg_get_functiondef('mdm_api.publish_golden_record'::regproc)) = 0 THEN
+    RAISE EXCEPTION 'publish_golden_record is missing the blocking-issue gate';
+  END IF;
+  IF position('does not match the master entity type' IN pg_get_functiondef('mdm_api.unmerge_entity'::regproc)) = 0 THEN
+    RAISE EXCEPTION 'unmerge_entity is missing the entity-type guard';
+  END IF;
+  IF to_regclass('mdm_data.validation_issue') IS NULL OR to_regclass('mdm_data.manual_override') IS NULL THEN
+    RAISE EXCEPTION 'quality/override tables are missing';
+  END IF;
 END
 $verify$;
 

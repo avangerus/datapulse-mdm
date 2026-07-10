@@ -195,3 +195,42 @@ export type ModelPage = Readonly<{
   items: readonly ModelSummary[];
   nextPageToken?: string;
 }>;
+
+export type QualityIssueSeverity = "info" | "warning" | "error" | "critical";
+
+export type QualityIssueStatus = "open" | "acknowledged" | "waived" | "fixed" | "obsolete";
+
+export type QualityIssue = Readonly<{
+  issueId: Uuid;
+  entityId: Uuid;
+  ruleId: string;
+  attributePath?: string;
+  severity: QualityIssueSeverity;
+  message: string;
+  actualValue?: unknown;
+  status: QualityIssueStatus;
+  assignedTo?: string;
+  resolvedBy?: string;
+  resolutionReason?: string;
+  createdAt: string;
+  resolvedAt?: string;
+}>;
+
+export type QualityIssuePage = Readonly<{
+  items: readonly QualityIssue[];
+}>;
+
+export type ManualOverrideView = Readonly<{
+  overrideId: Uuid;
+  entityId: Uuid;
+  attributePath: string;
+  value: unknown;
+  lockedBy: string;
+  reason: string;
+  lockedAt: string;
+  validUntil?: string;
+}>;
+
+export type ManualOverridePage = Readonly<{
+  items: readonly ManualOverrideView[];
+}>;

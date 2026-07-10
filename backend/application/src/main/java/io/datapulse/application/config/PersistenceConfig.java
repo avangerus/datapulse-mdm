@@ -6,8 +6,10 @@ import io.datapulse.persistence.api.ChangeReadPort;
 import io.datapulse.persistence.api.IngestionReadPort;
 import io.datapulse.persistence.api.MasterDataReadPort;
 import io.datapulse.persistence.api.ModelReadPort;
+import io.datapulse.persistence.api.OverrideReadPort;
 import io.datapulse.persistence.api.Persistence;
 import io.datapulse.persistence.api.PersistenceFactory;
+import io.datapulse.persistence.api.QualityReadPort;
 import io.datapulse.persistence.api.StewardshipReadPort;
 import io.datapulse.persistence.api.WorkerReadPort;
 import org.springframework.beans.factory.annotation.Value;
@@ -65,5 +67,15 @@ public class PersistenceConfig {
     @Bean
     OutboxReadPort outboxReadPort(Persistence persistence) {
         return persistence.outbox();
+    }
+
+    @Bean
+    QualityReadPort qualityReadPort(Persistence persistence) {
+        return persistence.quality();
+    }
+
+    @Bean
+    OverrideReadPort overrideReadPort(Persistence persistence) {
+        return persistence.overrides();
     }
 }

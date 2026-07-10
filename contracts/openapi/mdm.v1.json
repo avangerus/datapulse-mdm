@@ -234,6 +234,147 @@
         }
       }
     },
+    "/entities/{entityType}/{entityId}/lifecycle": {
+      "post": {
+        "operationId": "transitionEntityLifecycle",
+        "security": [{ "oidc": ["mdm:steward"] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/IdempotencyKey" },
+          { "$ref": "#/components/parameters/CorrelationId" },
+          { "name": "entityType", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Identifier" } },
+          { "name": "entityId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/LifecycleTransition" } } }
+        },
+        "responses": {
+          "202": {
+            "description": "Declarative lifecycle transition accepted (guards, approvals and separation of duties enforced)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AcceptedCommand" } } }
+          },
+          "default": {
+            "description": "Problem",
+            "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+          }
+        }
+      }
+    },
+    "/entities/{entityType}/{entityId}/quality-issues": {
+      "get": {
+        "operationId": "listQualityIssues",
+        "security": [{ "oidc": ["mdm:read"] }],
+        "parameters": [
+          { "name": "entityType", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Identifier" } },
+          { "name": "entityId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } },
+          { "name": "status", "in": "query", "required": false, "schema": { "$ref": "#/components/schemas/QualityIssueStatus" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Validation issues of the master entity",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/QualityIssuePage" } } }
+          },
+          "default": {
+            "description": "Problem",
+            "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+          }
+        }
+      }
+    },
+    "/quality-issues/{issueId}/resolve": {
+      "post": {
+        "operationId": "resolveQualityIssue",
+        "security": [{ "oidc": ["mdm:steward"] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/IdempotencyKey" },
+          { "$ref": "#/components/parameters/CorrelationId" },
+          { "name": "issueId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ResolveQualityIssue" } } }
+        },
+        "responses": {
+          "202": {
+            "description": "Issue resolution recorded",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AcceptedCommand" } } }
+          },
+          "default": {
+            "description": "Problem",
+            "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+          }
+        }
+      }
+    },
+    "/entities/{entityType}/{entityId}/overrides": {
+      "get": {
+        "operationId": "listManualOverrides",
+        "security": [{ "oidc": ["mdm:read"] }],
+        "parameters": [
+          { "name": "entityType", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Identifier" } },
+          { "name": "entityId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Active manual overrides of the master entity",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ManualOverridePage" } } }
+          },
+          "default": {
+            "description": "Problem",
+            "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+          }
+        }
+      },
+      "post": {
+        "operationId": "setManualOverride",
+        "security": [{ "oidc": ["mdm:steward"] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/IdempotencyKey" },
+          { "$ref": "#/components/parameters/CorrelationId" },
+          { "name": "entityType", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Identifier" } },
+          { "name": "entityId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SetManualOverride" } } }
+        },
+        "responses": {
+          "202": {
+            "description": "Manual override recorded as a versioned lock",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AcceptedCommand" } } }
+          },
+          "default": {
+            "description": "Problem",
+            "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+          }
+        }
+      }
+    },
+    "/overrides/{overrideId}/release": {
+      "post": {
+        "operationId": "releaseManualOverride",
+        "security": [{ "oidc": ["mdm:steward"] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/IdempotencyKey" },
+          { "$ref": "#/components/parameters/CorrelationId" },
+          { "name": "overrideId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ReleaseManualOverride" } } }
+        },
+        "responses": {
+          "202": {
+            "description": "Manual override released",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AcceptedCommand" } } }
+          },
+          "default": {
+            "description": "Problem",
+            "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+          }
+        }
+      }
+    },
     "/entities/{entityType}/{entityId}/unmerge": {
       "post": {
         "operationId": "unmergeEntity",
@@ -1094,6 +1235,96 @@
         "properties": {
           "items": { "type": "array", "items": { "$ref": "#/components/schemas/ModelVersionSummary" } },
           "nextPageToken": { "type": "string" }
+        }
+      },
+      "LifecycleTransition": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["event", "baseVersion", "reason"],
+        "properties": {
+          "event": { "$ref": "#/components/schemas/Identifier" },
+          "baseVersion": { "type": "integer", "minimum": 1 },
+          "reason": { "type": "string", "minLength": 3, "maxLength": 2000 }
+        }
+      },
+      "QualityIssueStatus": { "enum": ["open", "acknowledged", "waived", "fixed", "obsolete"] },
+      "QualityIssue": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["issueId", "entityId", "ruleId", "severity", "message", "status", "createdAt"],
+        "properties": {
+          "issueId": { "$ref": "#/components/schemas/Uuid" },
+          "entityId": { "$ref": "#/components/schemas/Uuid" },
+          "ruleId": { "$ref": "#/components/schemas/Identifier" },
+          "attributePath": { "type": "string", "pattern": "^/" },
+          "severity": { "enum": ["info", "warning", "error", "critical"] },
+          "message": { "type": "string" },
+          "actualValue": {},
+          "status": { "$ref": "#/components/schemas/QualityIssueStatus" },
+          "assignedTo": { "type": "string" },
+          "resolvedBy": { "type": "string" },
+          "resolutionReason": { "type": "string" },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "resolvedAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "QualityIssuePage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["items"],
+        "properties": {
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/QualityIssue" } }
+        }
+      },
+      "ResolveQualityIssue": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["status", "reason"],
+        "properties": {
+          "status": { "enum": ["acknowledged", "waived", "fixed"] },
+          "reason": { "type": "string", "minLength": 3, "maxLength": 2000 }
+        }
+      },
+      "ManualOverrideView": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["overrideId", "entityId", "attributePath", "value", "lockedBy", "reason", "lockedAt"],
+        "properties": {
+          "overrideId": { "$ref": "#/components/schemas/Uuid" },
+          "entityId": { "$ref": "#/components/schemas/Uuid" },
+          "attributePath": { "type": "string", "pattern": "^/" },
+          "value": {},
+          "lockedBy": { "type": "string" },
+          "reason": { "type": "string" },
+          "lockedAt": { "type": "string", "format": "date-time" },
+          "validUntil": { "type": "string", "format": "date-time" }
+        }
+      },
+      "ManualOverridePage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["items"],
+        "properties": {
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/ManualOverrideView" } }
+        }
+      },
+      "SetManualOverride": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["attributePath", "value", "reason"],
+        "properties": {
+          "attributePath": { "type": "string", "pattern": "^/" },
+          "value": {},
+          "validUntil": { "type": "string", "format": "date-time" },
+          "reason": { "type": "string", "minLength": 3, "maxLength": 2000 }
+        }
+      },
+      "ReleaseManualOverride": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["reason"],
+        "properties": {
+          "reason": { "type": "string", "minLength": 3, "maxLength": 2000 }
         }
       },
       "AttributeAlternative": {

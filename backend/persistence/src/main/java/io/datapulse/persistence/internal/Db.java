@@ -46,6 +46,15 @@ public final class Db implements AutoCloseable {
     public <T> T inTransaction(TenantId tenantId, SqlWork<T> work) {
         var connection = borrow();
         try {
+            return executeTransaction(connection, tenantId, work);
+        } finally {
+            release(connection);
+        }
+    }
+
+    public static <T> T executeTransaction(Connection connection, TenantId tenantId, SqlWork<T> work) {
+        var committed = false;
+        try {
             connection.setAutoCommit(false);
             if (tenantId != null) {
                 try (var statement = connection.prepareStatement("SELECT set_config('datapulse.tenant_id', ?, true)")) {
@@ -55,12 +64,14 @@ public final class Db implements AutoCloseable {
             }
             var result = work.apply(connection);
             connection.commit();
+            committed = true;
             return result;
         } catch (SQLException exception) {
-            rollbackQuietly(connection);
             throw wrap("Transaction failed", exception);
         } finally {
-            release(connection);
+            if (!committed) {
+                rollbackQuietly(connection);
+            }
         }
     }
 
@@ -90,7 +101,10 @@ public final class Db implements AutoCloseable {
 
     private void release(Connection connection) {
         try {
-            connection.setAutoCommit(true);
+            if (!connection.getAutoCommit()) {
+                connection.rollback();
+                connection.setAutoCommit(true);
+            }
         } catch (SQLException exception) {
             closeQuietly(connection);
             return;

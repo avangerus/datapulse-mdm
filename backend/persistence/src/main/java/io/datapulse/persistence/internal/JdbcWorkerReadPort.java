@@ -24,7 +24,7 @@ public final class JdbcWorkerReadPort implements WorkerReadPort {
     public Optional<SourceVersionRow> latestSourceVersion(TenantId tenantId, UUID sourceRecordId) {
         return db.inTransaction(tenantId, connection -> {
             var sql = """
-                    SELECT srv.id, sr.source_system, sr.canonical_entity_type, srv.version, srv.schema_version, srv.received_at, srv.normalized_payload
+                    SELECT srv.id, sr.source_system, sr.canonical_entity_type, srv.version, srv.schema_version, srv.received_at, srv.original_payload, srv.normalized_payload
                       FROM mdm_data.source_record_version srv
                       JOIN mdm_data.source_record sr ON sr.tenant_id = srv.tenant_id AND sr.id = srv.source_record_id
                      WHERE srv.source_record_id = ?
@@ -45,7 +45,7 @@ public final class JdbcWorkerReadPort implements WorkerReadPort {
     public Optional<SourceVersionRow> sourceVersionById(TenantId tenantId, UUID sourceRecordVersionId) {
         return db.inTransaction(tenantId, connection -> {
             var sql = """
-                    SELECT srv.id, srv.source_record_id, sr.source_system, sr.canonical_entity_type, srv.version, srv.schema_version, srv.received_at, srv.normalized_payload
+                    SELECT srv.id, srv.source_record_id, sr.source_system, sr.canonical_entity_type, srv.version, srv.schema_version, srv.received_at, srv.original_payload, srv.normalized_payload
                       FROM mdm_data.source_record_version srv
                       JOIN mdm_data.source_record sr ON sr.tenant_id = srv.tenant_id AND sr.id = srv.source_record_id
                      WHERE srv.id = ?
@@ -182,12 +182,13 @@ public final class JdbcWorkerReadPort implements WorkerReadPort {
                 resultSet.getLong("version"),
                 resultSet.getLong("schema_version"),
                 resultSet.getObject("received_at", OffsetDateTime.class).toInstant(),
+                JsonCodec.parseObject(resultSet.getString("original_payload")),
                 JsonCodec.parseObject(resultSet.getString("normalized_payload"))
         );
     }
 
     private static MemberRow readLatestMember(Connection connection, UUID sourceRecordId, String sourceSystem) throws SQLException {
-        var sql = "SELECT id, received_at, normalized_payload FROM mdm_data.source_record_version WHERE source_record_id = ? ORDER BY version DESC LIMIT 1";
+        var sql = "SELECT id, received_at, original_payload, normalized_payload FROM mdm_data.source_record_version WHERE source_record_id = ? ORDER BY version DESC LIMIT 1";
         try (var statement = connection.prepareStatement(sql)) {
             statement.setObject(1, sourceRecordId);
             try (var resultSet = statement.executeQuery()) {
@@ -197,6 +198,7 @@ public final class JdbcWorkerReadPort implements WorkerReadPort {
                         resultSet.getObject("id", UUID.class),
                         sourceSystem,
                         resultSet.getObject("received_at", OffsetDateTime.class).toInstant(),
+                        JsonCodec.parseObject(resultSet.getString("original_payload")),
                         JsonCodec.parseObject(resultSet.getString("normalized_payload"))
                 );
             }

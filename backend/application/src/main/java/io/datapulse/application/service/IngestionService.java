@@ -31,6 +31,11 @@ public class IngestionService {
             Map<String, Object> payload,
             String checksum
     ) {
+        var canonicalChecksum = Digests.sha256Hex(CanonicalJson.write(payload));
+        if (!canonicalChecksum.equals(checksum)) {
+            throw new IllegalArgumentException(
+                    "checksum mismatch: client sent " + checksum + " but the canonical payload hashes to " + canonicalChecksum);
+        }
         var canonicalEntityType = sourceEntityType;
         var model = models.publishedModel(context.tenantId(), canonicalEntityType);
         var normalizedPayload = model

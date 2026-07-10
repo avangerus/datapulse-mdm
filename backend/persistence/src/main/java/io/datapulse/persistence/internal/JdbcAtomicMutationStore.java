@@ -99,6 +99,7 @@ public final class JdbcAtomicMutationStore implements AtomicMutationStore {
             case NUMERIC -> statement.setBigDecimal(index, value instanceof BigDecimal decimal ? decimal : new BigDecimal(value.toString()));
             case BOOLEAN -> statement.setBoolean(index, (Boolean) value);
             case JSONB -> statement.setObject(index, JsonCodec.write(value), Types.OTHER);
+            case TIMESTAMPTZ -> statement.setObject(index, java.time.OffsetDateTime.parse(String.valueOf(value)));
             case UUID_ARRAY -> {
                 var list = (List<?>) value;
                 var uuids = list.stream().map(JdbcAtomicMutationStore::asUuid).toArray(UUID[]::new);

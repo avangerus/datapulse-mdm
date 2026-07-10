@@ -197,7 +197,7 @@ public class ChangeController {
 
     public record ChangeOperationRequest(
             @NotBlank @Pattern(regexp = "^(add|remove|replace|test)$") String op,
-            @NotBlank @Pattern(regexp = "^/") String path,
+            @NotBlank @Pattern(regexp = "/.*") String path,
             Object value
     ) {
     }

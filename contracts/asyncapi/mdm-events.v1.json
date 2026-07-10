@@ -65,6 +65,18 @@
         },
         "ingestionBatchClosed": {
           "$ref": "#/components/messages/ingestion.batch-closed.v1"
+        },
+        "qualityIssueRecorded": {
+          "$ref": "#/components/messages/quality-issue.recorded.v1"
+        },
+        "qualityIssueResolved": {
+          "$ref": "#/components/messages/quality-issue.resolved.v1"
+        },
+        "manualOverrideSet": {
+          "$ref": "#/components/messages/manual-override.set.v1"
+        },
+        "manualOverrideReleased": {
+          "$ref": "#/components/messages/manual-override.released.v1"
         }
       }
     }
@@ -1074,6 +1086,222 @@
             },
             "eventType": {
               "const": "ingestion.batch-closed.v1"
+            },
+            "tenantId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateVersion": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "occurredAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "correlationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "causationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "payload": {
+              "type": "object"
+            }
+          }
+        }
+      },
+      "quality-issue.recorded.v1": {
+        "name": "quality-issue.recorded.v1",
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventId",
+            "eventType",
+            "tenantId",
+            "aggregateId",
+            "aggregateVersion",
+            "occurredAt",
+            "correlationId",
+            "causationId",
+            "payload"
+          ],
+          "properties": {
+            "eventId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "eventType": {
+              "const": "quality-issue.recorded.v1"
+            },
+            "tenantId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateVersion": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "occurredAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "correlationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "causationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "payload": {
+              "type": "object"
+            }
+          }
+        }
+      },
+      "quality-issue.resolved.v1": {
+        "name": "quality-issue.resolved.v1",
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventId",
+            "eventType",
+            "tenantId",
+            "aggregateId",
+            "aggregateVersion",
+            "occurredAt",
+            "correlationId",
+            "causationId",
+            "payload"
+          ],
+          "properties": {
+            "eventId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "eventType": {
+              "const": "quality-issue.resolved.v1"
+            },
+            "tenantId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateVersion": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "occurredAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "correlationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "causationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "payload": {
+              "type": "object"
+            }
+          }
+        }
+      },
+      "manual-override.set.v1": {
+        "name": "manual-override.set.v1",
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventId",
+            "eventType",
+            "tenantId",
+            "aggregateId",
+            "aggregateVersion",
+            "occurredAt",
+            "correlationId",
+            "causationId",
+            "payload"
+          ],
+          "properties": {
+            "eventId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "eventType": {
+              "const": "manual-override.set.v1"
+            },
+            "tenantId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateVersion": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "occurredAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "correlationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "causationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "payload": {
+              "type": "object"
+            }
+          }
+        }
+      },
+      "manual-override.released.v1": {
+        "name": "manual-override.released.v1",
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventId",
+            "eventType",
+            "tenantId",
+            "aggregateId",
+            "aggregateVersion",
+            "occurredAt",
+            "correlationId",
+            "causationId",
+            "payload"
+          ],
+          "properties": {
+            "eventId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "eventType": {
+              "const": "manual-override.released.v1"
             },
             "tenantId": {
               "type": "string",

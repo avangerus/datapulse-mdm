@@ -8,6 +8,8 @@ import io.datapulse.persistence.internal.JdbcIngestionReadPort;
 import io.datapulse.persistence.internal.JdbcMasterDataReadPort;
 import io.datapulse.persistence.internal.JdbcModelReadPort;
 import io.datapulse.persistence.internal.JdbcOutboxPort;
+import io.datapulse.persistence.internal.JdbcOverrideReadPort;
+import io.datapulse.persistence.internal.JdbcQualityReadPort;
 import io.datapulse.persistence.internal.JdbcStewardshipReadPort;
 import io.datapulse.persistence.internal.JdbcWorkerReadPort;
 
@@ -22,6 +24,8 @@ public final class Persistence implements AutoCloseable {
     private final IngestionReadPort ingestion;
     private final WorkerReadPort worker;
     private final OutboxReadPort outbox;
+    private final QualityReadPort quality;
+    private final OverrideReadPort overrides;
 
     Persistence(Db db) {
         this.db = db;
@@ -33,6 +37,8 @@ public final class Persistence implements AutoCloseable {
         this.ingestion = new JdbcIngestionReadPort(db);
         this.worker = new JdbcWorkerReadPort(db);
         this.outbox = new JdbcOutboxPort(db);
+        this.quality = new JdbcQualityReadPort(db);
+        this.overrides = new JdbcOverrideReadPort(db);
     }
 
     public AtomicMutationStore mutations() {
@@ -65,6 +71,14 @@ public final class Persistence implements AutoCloseable {
 
     public OutboxReadPort outbox() {
         return outbox;
+    }
+
+    public QualityReadPort quality() {
+        return quality;
+    }
+
+    public OverrideReadPort overrides() {
+        return overrides;
     }
 
     Db db() {

@@ -5,7 +5,7 @@ import java.util.Map;
 
 public final class FunctionRegistry {
 
-    public enum Kind { UUID, TEXT, BIGINT, NUMERIC, BOOLEAN, JSONB, UUID_ARRAY }
+    public enum Kind { UUID, TEXT, BIGINT, NUMERIC, BOOLEAN, JSONB, UUID_ARRAY, TIMESTAMPTZ }
 
     public record SqlParam(String name, Kind kind) {
     }
@@ -136,6 +136,23 @@ public final class FunctionRegistry {
             Map.entry("unmerge-entity", binding("mdm_api.unmerge_entity",
                     new SqlParam("p_master_entity_id", Kind.UUID),
                     new SqlParam("p_source_record_ids", Kind.UUID_ARRAY),
+                    new SqlParam("p_reason", Kind.TEXT))),
+            Map.entry("reconcile-validation-issues", binding("mdm_api.reconcile_validation_issues",
+                    new SqlParam("p_master_entity_id", Kind.UUID),
+                    new SqlParam("p_issues", Kind.JSONB),
+                    new SqlParam("p_reason", Kind.TEXT))),
+            Map.entry("resolve-validation-issue", binding("mdm_api.resolve_validation_issue",
+                    new SqlParam("p_issue_id", Kind.UUID),
+                    new SqlParam("p_new_status", Kind.TEXT),
+                    new SqlParam("p_reason", Kind.TEXT))),
+            Map.entry("set-manual-override", binding("mdm_api.set_manual_override",
+                    new SqlParam("p_master_entity_id", Kind.UUID),
+                    new SqlParam("p_attribute_path", Kind.TEXT),
+                    new SqlParam("p_value", Kind.JSONB),
+                    new SqlParam("p_valid_until", Kind.TIMESTAMPTZ),
+                    new SqlParam("p_reason", Kind.TEXT))),
+            Map.entry("release-manual-override", binding("mdm_api.release_manual_override",
+                    new SqlParam("p_override_id", Kind.UUID),
                     new SqlParam("p_reason", Kind.TEXT)))
     );
 

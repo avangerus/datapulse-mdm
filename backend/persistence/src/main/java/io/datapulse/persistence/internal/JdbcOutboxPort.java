@@ -15,7 +15,13 @@ public final class JdbcOutboxPort implements OutboxReadPort {
 
     private static final Map<String, List<String>> EVENT_TYPES_BY_CONSUMER = Map.of(
             ConsumerNames.MATCHING, List.of("source-record.received.v1"),
-            ConsumerNames.GOLDEN, List.of("entity.membership-added.v1", "entity.membership-removed.v1", "change-request.published.v1"),
+            ConsumerNames.GOLDEN, List.of(
+                    "entity.membership-added.v1",
+                    "entity.membership-removed.v1",
+                    "source-record.received.v1",
+                    "manual-override.set.v1",
+                    "manual-override.released.v1",
+                    "change-request.published.v1"),
             ConsumerNames.PUBLICATION, List.of(
                     "golden-record.published.v1",
                     "golden-record.calculated.v1",
@@ -59,6 +65,22 @@ public final class JdbcOutboxPort implements OutboxReadPort {
                         ));
                     }
                     return result;
+                }
+            }
+        });
+    }
+
+    @Override
+    public int failedAttemptCount(TenantId tenantId, UUID eventId, String consumer) {
+        return db.inTransaction(tenantId, connection -> {
+            var sql = "SELECT count(*) AS failures FROM mdm_delivery.delivery_attempt"
+                    + " WHERE event_id = ? AND consumer = ? AND status = 'retryable-failure'";
+            try (var statement = connection.prepareStatement(sql)) {
+                statement.setObject(1, eventId);
+                statement.setString(2, consumer);
+                try (var resultSet = statement.executeQuery()) {
+                    resultSet.next();
+                    return resultSet.getInt("failures");
                 }
             }
         });

@@ -37,6 +37,11 @@ public class ProblemDetailsHandler {
         return problem(HttpStatus.UNPROCESSABLE_CONTENT, "JSON patch cannot be applied", exception.getMessage());
     }
 
+    @ExceptionHandler(io.datapulse.application.service.QualityBlockedException.class)
+    ProblemDetail qualityBlocked(io.datapulse.application.service.QualityBlockedException exception) {
+        return problem(HttpStatus.UNPROCESSABLE_CONTENT, "Blocked by data quality issues", exception.getMessage());
+    }
+
     @ExceptionHandler(ModelFormatException.class)
     ProblemDetail model(ModelFormatException exception) {
         return problem(HttpStatus.UNPROCESSABLE_CONTENT, "Invalid entity model", exception.getMessage());

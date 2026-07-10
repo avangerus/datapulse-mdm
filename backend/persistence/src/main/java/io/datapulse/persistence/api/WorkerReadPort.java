@@ -31,6 +31,7 @@ public interface WorkerReadPort {
             long version,
             long schemaVersion,
             Instant receivedAt,
+            Map<String, Object> originalPayload,
             Map<String, Object> normalizedPayload
     ) {
     }
@@ -48,6 +49,7 @@ public interface WorkerReadPort {
             UUID sourceRecordVersionId,
             String sourceSystem,
             Instant receivedAt,
+            Map<String, Object> originalPayload,
             Map<String, Object> normalizedPayload
     ) {
     }

@@ -25,6 +25,7 @@ public final class EntityModelParser {
         var matching = parseMatching(object(definition, "matching"));
         var survivorship = parseSurvivorship(object(definition, "survivorship"));
         var lifecycle = parseLifecycle(object(definition, "lifecycle"));
+        var quality = parseQuality(definition.get("quality"));
         try {
             return new EntityModel(
                     text(definition, "domain"),
@@ -33,11 +34,38 @@ public final class EntityModelParser {
                     attributes,
                     matching,
                     survivorship,
-                    lifecycle
+                    lifecycle,
+                    quality
             );
         } catch (IllegalArgumentException exception) {
             throw new ModelFormatException("/", exception.getMessage());
         }
+    }
+
+    private static List<EntityModel.QualityRule> parseQuality(Object section) {
+        if (section == null) return List.of();
+        var rules = new ArrayList<EntityModel.QualityRule>();
+        for (var item : asList(section, "/quality")) {
+            var rule = asObject(item, "/quality");
+            var attributes = new ArrayList<String>();
+            if (rule.get("attribute") != null) attributes.add(asText(rule.get("attribute"), "/quality/attribute"));
+            for (var name : asList(rule.getOrDefault("attributes", List.of()), "/quality/attributes")) {
+                attributes.add(asText(name, "/quality/attributes"));
+            }
+            try {
+                rules.add(new EntityModel.QualityRule(
+                        text(rule, "id"),
+                        enumValue(EntityModel.Severity.class, text(rule, "severity"), "/quality/severity"),
+                        text(rule, "kind"),
+                        attributes,
+                        rule.get("pattern") == null ? null : asText(rule.get("pattern"), "/quality/pattern"),
+                        rule.get("message") == null ? null : asText(rule.get("message"), "/quality/message")
+                ));
+            } catch (IllegalArgumentException exception) {
+                throw new ModelFormatException("/quality", exception.getMessage());
+            }
+        }
+        return rules;
     }
 
     private static List<EntityModel.AttributeDef> parseAttributes(List<Object> items) {
@@ -82,7 +110,8 @@ public final class EntityModelParser {
                             decimal(decision, "autoMatchAt"),
                             decimal(decision, "reviewAt"),
                             conflictFeatures
-                    )
+                    ),
+                    matching.containsKey("maxClusterSize") ? (int) integer(matching, "maxClusterSize") : 25
             );
         } catch (IllegalArgumentException exception) {
             throw new ModelFormatException("/matching", exception.getMessage());

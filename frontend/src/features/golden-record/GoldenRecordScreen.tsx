@@ -10,6 +10,9 @@ import { AttributeTable } from "./AttributeTable";
 import { SourcesPanel } from "./SourcesPanel";
 import { HistoryPanel } from "./HistoryPanel";
 import { ChangeRequestForm } from "./ChangeRequestForm";
+import { QualityPanel } from "./QualityPanel";
+import { OverridesPanel } from "./OverridesPanel";
+import { LifecycleActions } from "./LifecycleActions";
 
 export type GoldenRecordScreenProps = Readonly<{ route: Route }>;
 
@@ -122,6 +125,26 @@ function GoldenRecordScreenBody(props: BodyProps) {
                   goldenQuery.reload();
                   requestsQuery.reload();
                 }}
+              />
+
+              <QualityPanel
+                entityType={props.entityType}
+                entityId={props.entityId}
+                onChanged={goldenQuery.reload}
+              />
+
+              <OverridesPanel
+                entityType={props.entityType}
+                entityId={props.entityId}
+                onChanged={goldenQuery.reload}
+              />
+
+              <LifecycleActions
+                entityType={props.entityType}
+                entityId={props.entityId}
+                currentVersion={golden.version}
+                lifecycleState={golden.lifecycleState}
+                onChanged={goldenQuery.reload}
               />
             </>
           );

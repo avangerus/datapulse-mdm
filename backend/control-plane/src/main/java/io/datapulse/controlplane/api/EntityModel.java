@@ -14,7 +14,8 @@ public record EntityModel(
         List<AttributeDef> attributes,
         MatchingConfig matching,
         Map<String, RuleRef> survivorship,
-        LifecycleConfig lifecycle
+        LifecycleConfig lifecycle,
+        List<QualityRule> quality
 ) {
     public EntityModel {
         requireText(domain, "domain");
@@ -26,6 +27,7 @@ public record EntityModel(
         survivorship = Map.copyOf(survivorship);
         if (survivorship.isEmpty()) throw new IllegalArgumentException("survivorship rules are required");
         Objects.requireNonNull(lifecycle, "lifecycle");
+        quality = List.copyOf(quality);
     }
 
     public static EntityModel parse(Map<String, Object> definition) {
@@ -78,7 +80,8 @@ public record EntityModel(
     public record MatchingConfig(
             List<List<String>> blockingKeys,
             List<RuleRef> features,
-            Decision decision
+            Decision decision,
+            int maxClusterSize
     ) {
         public MatchingConfig {
             blockingKeys = blockingKeys.stream().map(List::copyOf).toList();
@@ -86,7 +89,35 @@ public record EntityModel(
             features = List.copyOf(features);
             if (features.isEmpty()) throw new IllegalArgumentException("features are required");
             Objects.requireNonNull(decision, "decision");
+            if (maxClusterSize < 2) throw new IllegalArgumentException("maxClusterSize must allow at least a pair");
         }
+    }
+
+    public record QualityRule(
+            String id,
+            Severity severity,
+            String kind,
+            List<String> attributes,
+            String pattern,
+            String message
+    ) {
+        public QualityRule {
+            requireText(id, "quality rule id");
+            Objects.requireNonNull(severity, "severity");
+            requireText(kind, "quality rule kind");
+            attributes = List.copyOf(attributes);
+            if (attributes.isEmpty() && !"membershipTypeConsistent".equals(kind)) {
+                throw new IllegalArgumentException("quality rule must reference attributes: " + id);
+            }
+        }
+
+        public boolean blocking() {
+            return severity == Severity.ERROR || severity == Severity.CRITICAL;
+        }
+    }
+
+    public enum Severity {
+        INFO, WARNING, ERROR, CRITICAL
     }
 
     public record Decision(BigDecimal autoMatchAt, BigDecimal reviewAt, Set<String> conflictFeatures) {

@@ -1,0 +1,27 @@
+services:
+  web:
+    ports: !override
+      - "127.0.0.1:0:8080"
+
+  application:
+    environment:
+      PIPELINE_POLL_INTERVAL_MS: "1000"
+
+  oidc-stub:
+    image: node:24.18.0-alpine3.23
+    command: ["node", "/stub/oidc-stub.mjs"]
+    environment:
+      PORT: "8081"
+      ISSUER: "http://oidc-stub:8081"
+      JWKS_PATH: "/data/jwks.json"
+    volumes:
+      - ../tools/oidc-stub.mjs:/stub/oidc-stub.mjs:ro
+      - ${E2E_JWKS_DIR:?E2E_JWKS_DIR is required}:/data:ro
+    user: "1000:1000"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks: [backend]
+    restart: unless-stopped
