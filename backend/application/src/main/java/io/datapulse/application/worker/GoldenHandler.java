@@ -87,6 +87,11 @@ public class GoldenHandler {
         var draft = SurvivorshipEngine.assemble(model, new EntityId(masterEntityId), model.version(), facts, activeOverrides, now);
         var quality = QualityScorer.score(model, draft);
         var baseVersion = worker.latestGoldenVersion(tenantId, masterEntityId).orElse(0L);
+        var clusterFacts = new QualityEngine.ClusterFacts(
+                members.stream().map(WorkerReadPort.MemberRow::normalizedPayload).toList(),
+                memberTypes.size() <= 1
+        );
+        var issues = QualityEngine.evaluate(model, draft.payload(), clusterFacts);
 
         var calculatePayload = new HashMap<String, Object>();
         calculatePayload.put("masterEntityId", masterEntityId);
@@ -95,10 +100,11 @@ public class GoldenHandler {
         calculatePayload.put("qualityScore", quality);
         calculatePayload.put("lifecycleState", model.lifecycle().initialState());
         calculatePayload.put("provenance", provenanceJson(draft.provenance().values()));
+        calculatePayload.put("issues", issuesJson(issues));
         calculatePayload.put("reason", "survivorship recalculation");
         gateway.execute(new CommandGateway.Command(
                 WorkerCommandContexts.contextFor(event, ConsumerNames.GOLDEN),
-                "calculate-golden-record",
+                "calculate-golden-record-with-issues",
                 "master-entity",
                 masterEntityId,
                 "golden-record.calculated.v1",
@@ -106,27 +112,6 @@ public class GoldenHandler {
                 baseVersion,
                 "survivorship recalculation",
                 calculatePayload
-        ));
-
-        var clusterFacts = new QualityEngine.ClusterFacts(
-                members.stream().map(WorkerReadPort.MemberRow::normalizedPayload).toList(),
-                memberTypes.size() <= 1
-        );
-        var issues = QualityEngine.evaluate(model, draft.payload(), clusterFacts);
-        var issuesPayload = new HashMap<String, Object>();
-        issuesPayload.put("masterEntityId", masterEntityId);
-        issuesPayload.put("issues", issuesJson(issues));
-        issuesPayload.put("reason", "quality evaluation after recalculation");
-        gateway.execute(new CommandGateway.Command(
-                WorkerCommandContexts.contextFor(event, ConsumerNames.GOLDEN),
-                "reconcile-validation-issues",
-                "master-entity",
-                masterEntityId,
-                "quality-issue.recorded.v1",
-                WorkerCommandContexts.deterministicKey(event, "reconcile-validation-issues"),
-                0,
-                "quality evaluation after recalculation",
-                issuesPayload
         ));
     }
 

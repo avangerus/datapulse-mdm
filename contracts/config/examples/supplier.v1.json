@@ -19,6 +19,11 @@
     "maxClusterSize": 25,
     "decision": { "autoMatchAt": 100, "reviewAt": 65, "conflictFeatures": ["registrationNumberConflict"] }
   },
+  "approvalPolicies": {
+    "supplierReview": { "requiredRoles": ["data_steward", "data_editor"], "minApprovals": 1 },
+    "supplierApproval": { "requiredRoles": ["data_steward"], "minApprovals": 1 },
+    "supplierPublication": { "requiredRoles": ["data_steward"], "minApprovals": 1 }
+  },
   "quality": [
     { "id": "legalNameRequired", "severity": "error", "kind": "required", "attribute": "legalName", "message": "Юридическое имя обязательно" },
     { "id": "taxIdRequired", "severity": "critical", "kind": "required", "attribute": "taxId", "message": "ИНН обязателен" },

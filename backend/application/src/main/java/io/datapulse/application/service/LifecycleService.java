@@ -1,16 +1,19 @@
 package io.datapulse.application.service;
 
+import io.datapulse.controlplane.api.EntityModel;
 import io.datapulse.governance.api.LifecycleStateMachine;
 import io.datapulse.governance.api.TransitionCommand;
 import io.datapulse.governance.api.TransitionRejectedException;
 import io.datapulse.kernel.CommandContext;
 import io.datapulse.kernel.ExpectedVersion;
+import io.datapulse.persistence.api.ApprovalReadPort;
 import io.datapulse.persistence.api.MasterDataReadPort;
 import io.datapulse.persistence.api.QualityReadPort;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import org.springframework.stereotype.Service;
 
@@ -21,14 +24,44 @@ public class LifecycleService {
 
     private final MasterDataReadPort masterData;
     private final QualityReadPort quality;
+    private final ApprovalReadPort approvals;
     private final ModelService models;
     private final CommandGateway gateway;
 
-    public LifecycleService(MasterDataReadPort masterData, QualityReadPort quality, ModelService models, CommandGateway gateway) {
+    public LifecycleService(
+            MasterDataReadPort masterData,
+            QualityReadPort quality,
+            ApprovalReadPort approvals,
+            ModelService models,
+            CommandGateway gateway
+    ) {
         this.masterData = masterData;
         this.quality = quality;
+        this.approvals = approvals;
         this.models = models;
         this.gateway = gateway;
+    }
+
+    public UUID approve(CommandContext context, Set<String> actorRoles, UUID idempotencyKey, String entityType, UUID entityId, String event, long baseVersion, String reason) {
+        var model = models.publishedModel(context.tenantId(), entityType)
+                .orElseThrow(() -> new IllegalArgumentException("No published model for entity type: " + entityType));
+        var transition = findTransition(model, event);
+        var policy = model.approvalPolicy(transition.approvalPolicy());
+        var role = policy.requiredRoles().isEmpty()
+                ? actorRoles.stream().findFirst().orElse("data_steward")
+                : policy.requiredRoles().stream().filter(actorRoles::contains).findFirst()
+                        .orElseThrow(() -> new TransitionRejectedException(
+                                "Approval policy '" + transition.approvalPolicy() + "' requires one of the roles: "
+                                        + String.join(", ", policy.requiredRoles())));
+        var payload = new HashMap<String, Object>();
+        payload.put("masterEntityId", entityId);
+        payload.put("event", event);
+        payload.put("baseVersion", baseVersion);
+        payload.put("approverRole", role);
+        payload.put("reason", reason);
+        return gateway.execute(new CommandGateway.Command(
+                context, "record-lifecycle-approval", "master-entity", entityId,
+                "lifecycle-approval.recorded.v1", idempotencyKey, baseVersion, reason, payload));
     }
 
     public UUID transition(CommandContext context, UUID idempotencyKey, String entityType, UUID entityId, String event, long baseVersion, String reason) {
@@ -40,18 +73,35 @@ public class LifecycleService {
         }
         var model = models.publishedModel(context.tenantId(), entityType)
                 .orElseThrow(() -> new IllegalArgumentException("No published model for entity type: " + entityType));
+        var transition = findTransition(model, event);
         var currentState = golden.lifecycleState() == null ? model.lifecycle().initialState() : golden.lifecycleState();
+        var requestedBy = lastCalculationActor(context, entityId);
+
+        var stored = approvals.approvals(context.tenantId(), entityId, event, baseVersion);
+        var policy = model.approvalPolicy(transition.approvalPolicy());
+        var qualifying = stored.stream()
+                .filter(approval -> !approval.approvedBy().equals(requestedBy))
+                .filter(approval -> policy.requiredRoles().isEmpty() || policy.requiredRoles().contains(approval.approverRole()))
+                .toList();
+        if (qualifying.size() < policy.minApprovals()) {
+            throw new TransitionRejectedException(
+                    "Approval policy '" + transition.approvalPolicy() + "' requires " + policy.minApprovals()
+                            + " approval(s)" + (policy.requiredRoles().isEmpty() ? "" : " with roles " + String.join(", ", policy.requiredRoles()))
+                            + "; recorded qualifying approvals: " + qualifying.size());
+        }
 
         var satisfiedGuards = new HashSet<String>();
-        satisfiedGuards.add("validationPassed");
         if (reason != null && !reason.isBlank()) {
             satisfiedGuards.add("reasonRequired");
+        }
+        var lastEvaluation = quality.lastQualityEvaluationAt(context.tenantId(), entityId);
+        if (lastEvaluation.isPresent() && !lastEvaluation.get().isBefore(golden.calculatedAt())) {
+            satisfiedGuards.add("validationPassed");
         }
         if (!quality.hasBlockingIssues(context.tenantId(), entityId)) {
             satisfiedGuards.add("qualityPassed");
             satisfiedGuards.add("noCriticalIssues");
         }
-        var requestedBy = lastCalculationActor(context, entityId);
         if (!context.actorId().equals(requestedBy)) {
             satisfiedGuards.add("separationOfDuties");
         }
@@ -64,7 +114,9 @@ public class LifecycleService {
                 context,
                 new ExpectedVersion(baseVersion),
                 satisfiedGuards,
-                List.of(new TransitionCommand.Approval(context.actorId(), "data_steward"))
+                stored.stream()
+                        .map(approval -> new TransitionCommand.Approval(approval.approvedBy(), approval.approverRole()))
+                        .toList()
         );
         var authorized = LifecycleStateMachine.authorize(model.lifecycle(), command);
 
@@ -89,6 +141,13 @@ public class LifecycleService {
         return gateway.execute(new CommandGateway.Command(
                 context, "calculate-golden-record", "master-entity", entityId,
                 "golden-record.calculated.v1", idempotencyKey, baseVersion, reason, payload));
+    }
+
+    private static EntityModel.TransitionDef findTransition(EntityModel model, String event) {
+        return model.lifecycle().transitions().stream()
+                .filter(candidate -> candidate.event().equals(event))
+                .findFirst()
+                .orElseThrow(() -> new TransitionRejectedException("No transition is declared for event '" + event + "'"));
     }
 
     private String lastCalculationActor(CommandContext context, UUID entityId) {

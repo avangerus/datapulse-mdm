@@ -260,6 +260,32 @@
         }
       }
     },
+    "/entities/{entityType}/{entityId}/approvals": {
+      "post": {
+        "operationId": "approveEntityLifecycle",
+        "security": [{ "oidc": ["mdm:steward"] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/IdempotencyKey" },
+          { "$ref": "#/components/parameters/CorrelationId" },
+          { "name": "entityType", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Identifier" } },
+          { "name": "entityId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/LifecycleApproval" } } }
+        },
+        "responses": {
+          "202": {
+            "description": "Approval persisted for the declarative approval policy of the transition",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AcceptedCommand" } } }
+          },
+          "default": {
+            "description": "Problem",
+            "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+          }
+        }
+      }
+    },
     "/entities/{entityType}/{entityId}/quality-issues": {
       "get": {
         "operationId": "listQualityIssues",
@@ -1238,6 +1264,16 @@
         }
       },
       "LifecycleTransition": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["event", "baseVersion", "reason"],
+        "properties": {
+          "event": { "$ref": "#/components/schemas/Identifier" },
+          "baseVersion": { "type": "integer", "minimum": 1 },
+          "reason": { "type": "string", "minLength": 3, "maxLength": 2000 }
+        }
+      },
+      "LifecycleApproval": {
         "type": "object",
         "additionalProperties": false,
         "required": ["event", "baseVersion", "reason"],

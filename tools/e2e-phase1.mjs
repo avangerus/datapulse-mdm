@@ -151,11 +151,14 @@ const supplierModel = {
     { id: "legalNameRequired", severity: "error", kind: "required", attribute: "legalName", message: "Юридическое имя обязательно" },
     { id: "taxIdFormat", severity: "error", kind: "pattern", attribute: "taxId", pattern: "^[0-9]{10}$", message: "ИНН: 10 цифр" },
   ],
+  approvalPolicies: {
+    supplierPublication: { requiredRoles: ["data_steward"], minApprovals: 1 },
+  },
   lifecycle: {
     initialState: "draft",
     states: ["draft", "published"],
     transitions: [
-      { event: "publish", from: "draft", to: "published", guards: ["noCriticalIssues", "reasonRequired"], approvalPolicy: "supplierPublication" },
+      { event: "publish", from: "draft", to: "published", guards: ["noCriticalIssues", "reasonRequired", "validationPassed"], approvalPolicy: "supplierPublication" },
     ],
   },
 };
@@ -221,6 +224,13 @@ async function main() {
   const recalculated = await api("GET", `/entities/supplier/${entity.entityId}`, stewardToken);
   if (recalculated.body.version <= entity.version) throw new Error("golden record was not recalculated after v2");
   step("recalc+issue", `golden пересчитан до v${recalculated.body.version}, открыт blocking issue ${issue.ruleId} (${issue.severity})`);
+
+  const withoutApproval = await api("POST", `/entities/supplier/${entity.entityId}/lifecycle`, stewardToken,
+      { event: "publish", baseVersion: recalculated.body.version, reason: "публикация без согласований" });
+  if (withoutApproval.status < 400) throw new Error("transition without a stored approval was not rejected");
+  await api("POST", `/entities/supplier/${entity.entityId}/approvals`, stewardToken,
+      { event: "publish", baseVersion: recalculated.body.version, reason: "согласовано стюардом" }, 202);
+  step("approval", `переход без сохранённого approval отклонён (${withoutApproval.status}); декларативный approval (роль data_steward) записан`);
 
   const blocked = await api("POST", `/entities/supplier/${entity.entityId}/lifecycle`, stewardToken,
       { event: "publish", baseVersion: recalculated.body.version, reason: "попытка публикации с дефектом" });

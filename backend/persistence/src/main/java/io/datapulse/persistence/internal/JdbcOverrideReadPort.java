@@ -16,6 +16,19 @@ public final class JdbcOverrideReadPort implements OverrideReadPort {
     }
 
     @Override
+    public int expireOverdueOverrides(int limit) {
+        return db.inTransaction(null, connection -> {
+            try (var statement = connection.prepareStatement("SELECT mdm_api.expire_manual_overrides(?)")) {
+                statement.setInt(1, limit);
+                try (var resultSet = statement.executeQuery()) {
+                    resultSet.next();
+                    return resultSet.getInt(1);
+                }
+            }
+        });
+    }
+
+    @Override
     public List<OverrideView> activeOverrides(TenantId tenantId, UUID masterEntityId) {
         return db.inTransaction(tenantId, connection -> {
             var sql = "SELECT id, master_entity_id, attribute_path, value, locked_by, reason, locked_at, valid_until"

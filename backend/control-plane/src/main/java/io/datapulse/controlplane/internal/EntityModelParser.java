@@ -26,6 +26,7 @@ public final class EntityModelParser {
         var survivorship = parseSurvivorship(object(definition, "survivorship"));
         var lifecycle = parseLifecycle(object(definition, "lifecycle"));
         var quality = parseQuality(definition.get("quality"));
+        var approvalPolicies = parseApprovalPolicies(definition.get("approvalPolicies"));
         try {
             return new EntityModel(
                     text(definition, "domain"),
@@ -35,11 +36,33 @@ public final class EntityModelParser {
                     matching,
                     survivorship,
                     lifecycle,
-                    quality
+                    quality,
+                    approvalPolicies
             );
         } catch (IllegalArgumentException exception) {
             throw new ModelFormatException("/", exception.getMessage());
         }
+    }
+
+    private static Map<String, EntityModel.ApprovalPolicy> parseApprovalPolicies(Object section) {
+        if (section == null) return Map.of();
+        var policies = new LinkedHashMap<String, EntityModel.ApprovalPolicy>();
+        for (var entry : asObject(section, "/approvalPolicies").entrySet()) {
+            var policy = asObject(entry.getValue(), "/approvalPolicies/" + entry.getKey());
+            var roles = new ArrayList<String>();
+            for (var role : asList(required(policy, "requiredRoles"), "/approvalPolicies/" + entry.getKey())) {
+                roles.add(asText(role, "/approvalPolicies/" + entry.getKey()));
+            }
+            try {
+                policies.put(entry.getKey(), new EntityModel.ApprovalPolicy(
+                        roles,
+                        policy.containsKey("minApprovals") ? (int) integer(policy, "minApprovals") : 1
+                ));
+            } catch (IllegalArgumentException exception) {
+                throw new ModelFormatException("/approvalPolicies/" + entry.getKey(), exception.getMessage());
+            }
+        }
+        return policies;
     }
 
     private static List<EntityModel.QualityRule> parseQuality(Object section) {

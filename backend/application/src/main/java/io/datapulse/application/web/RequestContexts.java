@@ -31,6 +31,27 @@ public class RequestContexts {
         }
     }
 
+    public java.util.Set<String> rolesOf(Jwt jwt) {
+        var roles = new java.util.LinkedHashSet<String>();
+        var claimed = jwt.getClaimAsStringList("roles");
+        if (claimed != null) {
+            roles.addAll(claimed);
+        }
+        var scope = jwt.getClaimAsString("scope");
+        if (scope != null) {
+            for (var token : scope.split(" ")) {
+                switch (token) {
+                    case "mdm:steward" -> roles.add("data_steward");
+                    case "mdm:change" -> roles.add("data_editor");
+                    case "mdm:model" -> roles.add("model_designer");
+                    case "mdm:ingest" -> roles.add("integration_service");
+                    default -> { }
+                }
+            }
+        }
+        return roles;
+    }
+
     public CommandContext commandContext(Jwt jwt, UUID correlationId) {
         return new CommandContext(
                 tenantOf(jwt),

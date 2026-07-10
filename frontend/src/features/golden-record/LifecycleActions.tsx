@@ -24,8 +24,23 @@ export function LifecycleActions(props: LifecycleActionsProps) {
     }),
   );
 
+  const approval = useApiMutation(() =>
+    invoke<AcceptedCommand>("approveEntityLifecycle", mutationContext(), {
+      params: { entityType: props.entityType, entityId: props.entityId },
+      body: { event, baseVersion: props.currentVersion, reason },
+    }),
+  );
+
   async function handleSubmit() {
     const ok = await mutation.execute();
+    if (ok) {
+      setReason("");
+      props.onChanged?.();
+    }
+  }
+
+  async function handleApprove() {
+    const ok = await approval.execute();
     if (ok) {
       setReason("");
       props.onChanged?.();
@@ -48,10 +63,14 @@ export function LifecycleActions(props: LifecycleActionsProps) {
         <textarea value={reason} rows={2} onChange={(ev) => setReason(ev.target.value)} />
       </Field>
       <div className="dp-actions">
+        <button className="dp-button secondary" disabled={!canSubmit} onClick={handleApprove}>
+          Согласовать
+        </button>
         <button className="dp-button" disabled={!canSubmit} onClick={handleSubmit}>
           Выполнить переход
         </button>
       </div>
+      <MutationStatus state={approval.state} doneMessage="Согласование записано" />
       <MutationStatus state={mutation.state} doneMessage="Переход принят" />
     </Panel>
   );

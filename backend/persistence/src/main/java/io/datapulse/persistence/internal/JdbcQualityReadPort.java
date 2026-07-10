@@ -54,6 +54,22 @@ public final class JdbcQualityReadPort implements QualityReadPort {
     }
 
     @Override
+    public Optional<java.time.Instant> lastQualityEvaluationAt(TenantId tenantId, UUID masterEntityId) {
+        return db.inTransaction(tenantId, connection -> {
+            var sql = "SELECT max(occurred_at) AS evaluated_at FROM mdm_audit.audit_event"
+                    + " WHERE action = 'quality.reconciled' AND object_id = ?";
+            try (var statement = connection.prepareStatement(sql)) {
+                statement.setObject(1, masterEntityId);
+                try (var resultSet = statement.executeQuery()) {
+                    resultSet.next();
+                    var value = resultSet.getObject("evaluated_at", OffsetDateTime.class);
+                    return value == null ? Optional.<java.time.Instant>empty() : Optional.of(value.toInstant());
+                }
+            }
+        });
+    }
+
+    @Override
     public boolean hasBlockingIssues(TenantId tenantId, UUID masterEntityId) {
         return db.inTransaction(tenantId, connection -> {
             var sql = "SELECT 1 FROM mdm_data.validation_issue WHERE master_entity_id = ?"

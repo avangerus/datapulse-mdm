@@ -9,6 +9,8 @@ public interface OverrideReadPort {
 
     List<OverrideView> activeOverrides(TenantId tenantId, UUID masterEntityId);
 
+    int expireOverdueOverrides(int limit);
+
     record OverrideView(
             UUID overrideId,
             UUID masterEntityId,

@@ -111,19 +111,13 @@ final class GoldenHandlerTest {
         new GoldenHandler(worker, overrides, models, gateway, List.of("erp")).handle(event);
 
         var captor = ArgumentCaptor.forClass(CommandGateway.Command.class);
-        verify(gateway, times(2)).execute(captor.capture());
-        var commands = captor.getAllValues();
-        var operations = commands.stream().map(CommandGateway.Command::operation).toList();
+        verify(gateway, times(1)).execute(captor.capture());
+        var calculateCommand = captor.getValue();
 
-        assertEquals(2, operations.size());
-        assertTrue(operations.contains("calculate-golden-record"));
-        assertTrue(operations.contains("reconcile-validation-issues"));
-        assertFalse(operations.contains("publish-golden-record"));
+        assertEquals("calculate-golden-record-with-issues", calculateCommand.operation());
+        assertFalse("publish-golden-record".equals(calculateCommand.operation()));
+        assertTrue(calculateCommand.payload().containsKey("issues"), "issues must ride in the same atomic command");
 
-        var calculateCommand = commands.stream()
-                .filter(command -> "calculate-golden-record".equals(command.operation()))
-                .findFirst()
-                .orElseThrow();
         @SuppressWarnings("unchecked")
         var calculatedPayload = (Map<String, Object>) calculateCommand.payload().get("payload");
         assertEquals("ООО Альфа", calculatedPayload.get("legalName"));
@@ -174,9 +168,8 @@ final class GoldenHandlerTest {
         new GoldenHandler(worker, overrides, models, gateway, List.of("erp")).handle(event);
 
         var captor = ArgumentCaptor.forClass(CommandGateway.Command.class);
-        verify(gateway, times(2)).execute(captor.capture());
-        var operations = captor.getAllValues().stream().map(CommandGateway.Command::operation).toList();
-        assertTrue(operations.contains("calculate-golden-record"));
+        verify(gateway, times(1)).execute(captor.capture());
+        assertEquals("calculate-golden-record-with-issues", captor.getValue().operation());
     }
 
     @Test

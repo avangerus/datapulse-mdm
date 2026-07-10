@@ -10,6 +10,7 @@
     "database/migrations/V0007__stewardship_api.sql": "ba42bf797ac0888221c8a69ffcb9f2a83a0acc4cff366d6bd73e4cd794da6f70",
     "database/migrations/V0008__ingestion_batch_api.sql": "26415ba94ee29b0fc614ceae2cbe1d07bbb20d82c425f73373d4126568236760",
     "database/migrations/V0009__quality_overrides.sql": "40f9e4868c98a9575bdf4171864d5993ffc67c2c70721c76bd764ea8c9c43980",
-    "database/migrations/V0010__cluster_guards.sql": "e773ee521ad3442c95035ee4cc026a1fa21bc54fedc59b6f8cf29d663b9822a9"
+    "database/migrations/V0010__cluster_guards.sql": "e773ee521ad3442c95035ee4cc026a1fa21bc54fedc59b6f8cf29d663b9822a9",
+    "database/migrations/V0011__approvals_atomic_quality.sql": "3e139998fe542b3e0609f19d020b6dfdd3ffc34ddeab9d5242b8ad1ce3f60d91"
   }
 }

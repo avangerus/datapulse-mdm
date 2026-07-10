@@ -151,16 +151,10 @@ final class ChangeRequestPublishTest {
         fixture.service().publish(fixture.context(), UUID.randomUUID(), fixture.changeRequestId(), "утверждено куратором");
 
         var captor = ArgumentCaptor.forClass(CommandGateway.Command.class);
-        verify(fixture.gateway(), times(2)).execute(captor.capture());
-        var commands = captor.getAllValues();
-        var operations = commands.stream().map(CommandGateway.Command::operation).toList();
-        assertTrue(operations.contains("reconcile-validation-issues"));
-        assertTrue(operations.contains("publish-change-request"));
-
-        var publishCommand = commands.stream()
-                .filter(command -> "publish-change-request".equals(command.operation()))
-                .findFirst()
-                .orElseThrow();
+        verify(fixture.gateway(), times(1)).execute(captor.capture());
+        var publishCommand = captor.getValue();
+        assertEquals("publish-change-request-with-issues", publishCommand.operation());
+        assertTrue(publishCommand.payload().containsKey("issues"));
 
         @SuppressWarnings("unchecked")
         var finalPayload = (Map<String, Object>) publishCommand.payload().get("finalPayload");
@@ -186,8 +180,6 @@ final class ChangeRequestPublishTest {
         assertThrows(QualityBlockedException.class,
                 () -> fixture.service().publish(fixture.context(), UUID.randomUUID(), fixture.changeRequestId(), "утверждено куратором"));
 
-        var captor = ArgumentCaptor.forClass(CommandGateway.Command.class);
-        verify(fixture.gateway()).execute(captor.capture());
-        assertEquals("reconcile-validation-issues", captor.getValue().operation());
+        verify(fixture.gateway(), org.mockito.Mockito.never()).execute(org.mockito.ArgumentMatchers.any());
     }
 }

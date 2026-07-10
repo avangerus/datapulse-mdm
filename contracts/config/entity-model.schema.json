@@ -45,6 +45,18 @@
         }
       }
     },
+    "approvalPolicies": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["requiredRoles"],
+        "properties": {
+          "requiredRoles": { "type": "array", "minItems": 1, "items": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{1,62}$" } },
+          "minApprovals": { "type": "integer", "minimum": 1 }
+        }
+      }
+    },
     "quality": {
       "type": "array",
       "items": {

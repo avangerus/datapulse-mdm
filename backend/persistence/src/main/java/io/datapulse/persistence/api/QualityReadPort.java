@@ -12,6 +12,8 @@ public interface QualityReadPort {
 
     boolean hasBlockingIssues(TenantId tenantId, UUID masterEntityId);
 
+    Optional<Instant> lastQualityEvaluationAt(TenantId tenantId, UUID masterEntityId);
+
     record IssueView(
             UUID issueId,
             UUID masterEntityId,

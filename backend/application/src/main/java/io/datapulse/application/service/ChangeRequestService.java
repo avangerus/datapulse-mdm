@@ -82,7 +82,6 @@ public class ChangeRequestService {
                 memberTypes.size() <= 1
         );
         var issues = QualityEngine.evaluate(model, finalPayload, clusterFacts);
-        reconcileIssues(context, request.masterEntityId(), issues);
         if (QualityEngine.hasBlockingIssues(model, issues)) {
             var summary = issues.stream()
                     .map(issue -> issue.ruleId() + (issue.attributePath() == null ? "" : " " + issue.attributePath()))
@@ -104,13 +103,14 @@ public class ChangeRequestService {
         payload.put("provenance", rebuilt.entries());
         payload.put("qualityScore", qualityScore);
         payload.put("lifecycleState", "published");
+        payload.put("issues", issuesJson(issues));
         payload.put("reason", reason);
         return gateway.execute(new CommandGateway.Command(
-                context, "publish-change-request", "change-request", changeRequestId,
+                context, "publish-change-request-with-issues", "change-request", changeRequestId,
                 "change-request.published.v1", idempotencyKey, request.baseVersion(), reason, payload));
     }
 
-    private void reconcileIssues(CommandContext context, UUID masterEntityId, List<QualityEngine.Issue> issues) {
+    private static List<Map<String, Object>> issuesJson(List<QualityEngine.Issue> issues) {
         var issuesJson = new ArrayList<Map<String, Object>>(issues.size());
         for (var issue : issues) {
             var entry = new HashMap<String, Object>();
@@ -125,14 +125,7 @@ public class ChangeRequestService {
             }
             issuesJson.add(entry);
         }
-        var payload = new HashMap<String, Object>();
-        payload.put("masterEntityId", masterEntityId);
-        payload.put("issues", issuesJson);
-        payload.put("reason", "quality re-validation before change request publication");
-        gateway.execute(new CommandGateway.Command(
-                context, "reconcile-validation-issues", "master-entity", masterEntityId,
-                "quality-issue.recorded.v1", UUID.randomUUID(), 0,
-                "quality re-validation before change request publication", payload));
+        return issuesJson;
     }
 
     private String entityTypeOf(CommandContext context, UUID masterEntityId) {

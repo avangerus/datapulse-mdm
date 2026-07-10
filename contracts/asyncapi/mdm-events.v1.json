@@ -77,6 +77,9 @@
         },
         "manualOverrideReleased": {
           "$ref": "#/components/messages/manual-override.released.v1"
+        },
+        "lifecycleApprovalRecorded": {
+          "$ref": "#/components/messages/lifecycle-approval.recorded.v1"
         }
       }
     }
@@ -1302,6 +1305,60 @@
             },
             "eventType": {
               "const": "manual-override.released.v1"
+            },
+            "tenantId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "aggregateVersion": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "occurredAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "correlationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "causationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "payload": {
+              "type": "object"
+            }
+          }
+        }
+      },
+      "lifecycle-approval.recorded.v1": {
+        "name": "lifecycle-approval.recorded.v1",
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventId",
+            "eventType",
+            "tenantId",
+            "aggregateId",
+            "aggregateVersion",
+            "occurredAt",
+            "correlationId",
+            "causationId",
+            "payload"
+          ],
+          "properties": {
+            "eventId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "eventType": {
+              "const": "lifecycle-approval.recorded.v1"
             },
             "tenantId": {
               "type": "string",

@@ -15,7 +15,8 @@ public record EntityModel(
         MatchingConfig matching,
         Map<String, RuleRef> survivorship,
         LifecycleConfig lifecycle,
-        List<QualityRule> quality
+        List<QualityRule> quality,
+        Map<String, ApprovalPolicy> approvalPolicies
 ) {
     public EntityModel {
         requireText(domain, "domain");
@@ -28,6 +29,11 @@ public record EntityModel(
         if (survivorship.isEmpty()) throw new IllegalArgumentException("survivorship rules are required");
         Objects.requireNonNull(lifecycle, "lifecycle");
         quality = List.copyOf(quality);
+        approvalPolicies = Map.copyOf(approvalPolicies);
+    }
+
+    public ApprovalPolicy approvalPolicy(String policyId) {
+        return approvalPolicies.getOrDefault(policyId, ApprovalPolicy.DEFAULT);
     }
 
     public static EntityModel parse(Map<String, Object> definition) {
@@ -118,6 +124,15 @@ public record EntityModel(
 
     public enum Severity {
         INFO, WARNING, ERROR, CRITICAL
+    }
+
+    public record ApprovalPolicy(List<String> requiredRoles, int minApprovals) {
+        public static final ApprovalPolicy DEFAULT = new ApprovalPolicy(List.of(), 1);
+
+        public ApprovalPolicy {
+            requiredRoles = List.copyOf(requiredRoles);
+            if (minApprovals < 1) throw new IllegalArgumentException("minApprovals starts at one");
+        }
     }
 
     public record Decision(BigDecimal autoMatchAt, BigDecimal reviewAt, Set<String> conflictFeatures) {

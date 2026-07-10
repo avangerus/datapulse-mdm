@@ -5,6 +5,7 @@ import io.datapulse.persistence.api.AtomicMutationStore;
 import io.datapulse.persistence.api.ChangeReadPort;
 import io.datapulse.persistence.api.IngestionReadPort;
 import io.datapulse.persistence.api.MasterDataReadPort;
+import io.datapulse.persistence.api.ApprovalReadPort;
 import io.datapulse.persistence.api.ModelReadPort;
 import io.datapulse.persistence.api.OverrideReadPort;
 import io.datapulse.persistence.api.Persistence;
@@ -77,5 +78,10 @@ public class PersistenceConfig {
     @Bean
     OverrideReadPort overrideReadPort(Persistence persistence) {
         return persistence.overrides();
+    }
+
+    @Bean
+    ApprovalReadPort approvalReadPort(Persistence persistence) {
+        return persistence.approvals();
     }
 }

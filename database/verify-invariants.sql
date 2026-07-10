@@ -36,11 +36,19 @@ BEGIN
    );
   IF violation IS NOT NULL THEN RAISE EXCEPTION 'append-only triggers missing: %', violation; END IF;
 
-  IF position('cannot-link exists across' IN pg_get_functiondef('mdm_api.merge_match_case'::regproc)) = 0
-     OR position('conflicting values for unique attribute' IN pg_get_functiondef('mdm_api.merge_match_case'::regproc)) = 0
-     OR position('cluster size exceeds max' IN pg_get_functiondef('mdm_api.merge_match_case'::regproc)) = 0
+  IF position('conflicting values for unique attribute' IN pg_get_functiondef('mdm_api.assert_cluster_guards'::regproc)) = 0
+     OR position('cluster size exceeds max' IN pg_get_functiondef('mdm_api.assert_cluster_guards'::regproc)) = 0
+     OR position('cannot-link exists across' IN pg_get_functiondef('mdm_api.assert_cluster_guards'::regproc)) = 0
+     OR position('entity type mismatch' IN pg_get_functiondef('mdm_api.assert_cluster_guards'::regproc)) = 0 THEN
+    RAISE EXCEPTION 'assert_cluster_guards is missing mandatory cluster checks';
+  END IF;
+  IF position('assert_cluster_guards' IN pg_get_functiondef('mdm_api.merge_match_case'::regproc)) = 0
+     OR position('cannot-link exists across' IN pg_get_functiondef('mdm_api.merge_match_case'::regproc)) = 0
      OR position('entity type mismatch' IN pg_get_functiondef('mdm_api.merge_match_case'::regproc)) = 0 THEN
     RAISE EXCEPTION 'merge_match_case is missing mandatory cluster guards';
+  END IF;
+  IF position('assert_cluster_guards' IN pg_get_functiondef('mdm_api.add_membership'::regproc)) = 0 THEN
+    RAISE EXCEPTION 'add_membership is missing cluster guards';
   END IF;
   IF position('validation_issue' IN pg_get_functiondef('mdm_api.publish_golden_record'::regproc)) = 0 THEN
     RAISE EXCEPTION 'publish_golden_record is missing the blocking-issue gate';

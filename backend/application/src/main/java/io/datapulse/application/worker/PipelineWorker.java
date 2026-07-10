@@ -3,6 +3,7 @@ package io.datapulse.application.worker;
 import io.datapulse.delivery.api.ConsumerNames;
 import io.datapulse.delivery.api.EventEnvelope;
 import io.datapulse.delivery.api.OutboxReadPort;
+import io.datapulse.persistence.api.OverrideReadPort;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -17,6 +18,7 @@ public class PipelineWorker {
     private static final Logger log = LoggerFactory.getLogger(PipelineWorker.class);
 
     private final OutboxReadPort outbox;
+    private final OverrideReadPort overrides;
     private final MatchingHandler matching;
     private final GoldenHandler golden;
     private final PublicationHandler publication;
@@ -24,12 +26,14 @@ public class PipelineWorker {
 
     public PipelineWorker(
             OutboxReadPort outbox,
+            OverrideReadPort overrides,
             MatchingHandler matching,
             GoldenHandler golden,
             PublicationHandler publication,
             @Value("${datapulse.pipeline.batch-size}") int batchSize
     ) {
         this.outbox = outbox;
+        this.overrides = overrides;
         this.matching = matching;
         this.golden = golden;
         this.publication = publication;
@@ -38,9 +42,21 @@ public class PipelineWorker {
 
     @Scheduled(fixedDelayString = "${datapulse.pipeline.poll-interval-ms}")
     public void poll() {
+        expireOverrides();
         drain(ConsumerNames.MATCHING, matching::handle);
         drain(ConsumerNames.GOLDEN, golden::handle);
         drainPublication();
+    }
+
+    private void expireOverrides() {
+        try {
+            var expired = overrides.expireOverdueOverrides(batchSize);
+            if (expired > 0) {
+                log.info("expired {} manual overrides past validUntil", expired);
+            }
+        } catch (RuntimeException exception) {
+            log.warn("manual override expiry sweep failed: {}", exception.getMessage());
+        }
     }
 
     private void drain(String consumer, java.util.function.Consumer<EventEnvelope> handler) {

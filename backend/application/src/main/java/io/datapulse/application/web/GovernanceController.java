@@ -70,6 +70,23 @@ public class GovernanceController {
         return ResponseEntity.accepted().body(new AcceptedCommand(commandId, "accepted"));
     }
 
+    @PostMapping("/entities/{entityType}/{entityId}/approvals")
+    @PreAuthorize("hasAuthority('SCOPE_mdm:steward')")
+    public ResponseEntity<AcceptedCommand> approveEntityLifecycle(
+            @AuthenticationPrincipal Jwt jwt,
+            @RequestHeader("Idempotency-Key") UUID idempotencyKey,
+            @RequestHeader("X-Correlation-Id") UUID correlationId,
+            @PathVariable String entityType,
+            @PathVariable UUID entityId,
+            @Valid @RequestBody LifecycleTransitionRequest request
+    ) {
+        var context = requestContexts.commandContext(jwt, correlationId);
+        var commandId = lifecycleService.approve(
+                context, requestContexts.rolesOf(jwt), idempotencyKey, entityType, entityId,
+                request.event(), request.baseVersion(), request.reason());
+        return ResponseEntity.accepted().body(new AcceptedCommand(commandId, "accepted"));
+    }
+
     @GetMapping("/entities/{entityType}/{entityId}/quality-issues")
     @PreAuthorize("hasAuthority('SCOPE_mdm:read')")
     public QualityIssuePageResponse listQualityIssues(
