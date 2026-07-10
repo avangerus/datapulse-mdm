@@ -32,6 +32,7 @@ public final class ModelValidation {
         checkConflictFeatures(model, issues);
         checkSurvivorship(model, issues);
         checkLifecycle(model, issues);
+        checkApprovalPolicies(model, issues);
         return List.copyOf(issues);
     }
 
@@ -87,6 +88,16 @@ public final class ModelValidation {
         for (var attributeName : model.survivorship().keySet()) {
             if (!model.hasAttribute(attributeName)) {
                 issues.add(new Issue("/survivorship", "unknown attribute: " + attributeName));
+            }
+        }
+    }
+
+    private static void checkApprovalPolicies(EntityModel model, List<Issue> issues) {
+        var declared = model.approvalPolicies().keySet();
+        for (var transition : model.lifecycle().transitions()) {
+            if (!declared.contains(transition.approvalPolicy())) {
+                issues.add(new Issue("/lifecycle/transitions",
+                        "transition '" + transition.event() + "' references undeclared approval policy: " + transition.approvalPolicy()));
             }
         }
     }

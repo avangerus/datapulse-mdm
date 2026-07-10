@@ -1,21 +1,40 @@
 # Предлагаемые замены замороженных poka-yoke артефактов
 
 Файлы `tools/quality-gate.mjs`, `tools/full-gate.mjs`, `tools/render-contracts.mjs`,
+`tools/migration-checksum.mjs`, `tools/e2e-phase1.mjs`, `database/verify-invariants.sql`,
 `.claude/settings.json` и `.claude/hooks/**` заморожены pre-tool-хуком: агент не может
 изменить их сам (в том числе через Bash). Замена выполняется только человеком.
 
-## Как применить
+## Как применить — ОДНА операция из ЧЕТЫРЁХ файлов
+
+Установка атомарна: `settings.json`, `pre-tool.mjs`, `full-gate.mjs` и `quality-gate.mjs`
+копируются вместе. Копирование только части оставляет гейт `HOOK_INTEGRITY` красным —
+это намеренный tripwire (см. ниже).
 
 Вручную, вне Claude Code (или из терминала, не управляемого хуками):
 
 ```
-copy tools\proposed\full-gate.mjs tools\full-gate.mjs
-copy tools\proposed\pre-tool.mjs  .claude\hooks\pre-tool.mjs
-copy tools\proposed\settings.json .claude\settings.json
+copy tools\proposed\settings.json    .claude\settings.json
+copy tools\proposed\pre-tool.mjs     .claude\hooks\pre-tool.mjs
+copy tools\proposed\full-gate.mjs    tools\full-gate.mjs
+copy tools\proposed\quality-gate.mjs tools\quality-gate.mjs
 ```
 
-Затем `node tools/quality-gate.mjs` — гейт HOOK_INTEGRITY должен остаться зелёным
-(маркеры сохранены во всех версиях).
+Затем `node tools/quality-gate.mjs` — все 13 гейтов, включая `HOOK_INTEGRITY`, должны
+остаться зелёными (проверено копированием набора в отдельный checkout: 12/13, красный
+только `GIT` из-за отсутствия `.git` в scratch-каталоге).
+
+### Почему нужен именно ЧЕТвёртый файл (`quality-gate.mjs`)
+
+Активный `tools/quality-gate.mjs` зашивает **относительную** строку Stop-хука
+(`"node .claude/hooks/stop-gate.mjs"`). Как только устанавливается `settings.json` с
+**абсолютными** `$CLAUDE_PROJECT_DIR`-командами, старый gate падает на `HOOK_INTEGRITY`.
+Предлагаемый `quality-gate.mjs` сверяет именно абсолютные Pre/Post/Stop-команды
+(`node "$CLAUDE_PROJECT_DIR/.claude/hooks/pre-tool.mjs"`,
+`node "$CLAUDE_PROJECT_DIR/tools/quality-gate.mjs"`,
+`node "$CLAUDE_PROJECT_DIR/.claude/hooks/stop-gate.mjs"`, timeout ≥ 3600) и требует
+маркеры защиты `e2e-phase1.mjs` / `migration-checksum.mjs` / `verify-invariants.sql`
+в `pre-tool.mjs`. Поэтому 4 файла — единый неделимый набор.
 
 ## Что меняют предложенные версии
 
@@ -33,18 +52,32 @@ copy tools\proposed\settings.json .claude\settings.json
    включён в тот же gate, а не выполняется отдельно вручную.
 
 ### pre-tool.mjs
-Bash-команды, упоминающие защищённый артефакт, проверяются **allowlist'ом**. Закрыты
-продемонстрированные аудитом 3 обходы первой редакции:
+Корень репозитория берётся из `import.meta.dirname` (а не из cwd процесса), поэтому
+`Edit`/`Write` с `cwd=frontend` больше не обходит проверки миграций/frozen-артефактов.
+Расширен frozen-набор: добавлены `tools/e2e-phase1.mjs`, `tools/migration-checksum.mjs`,
+`database/verify-invariants.sql`. Bash-команды, упоминающие защищённый артефакт,
+проверяются **allowlist'ом**. Закрыты продемонстрированные аудитами 3–4 обходы:
 - многострочная команда, где второй процесс на новой строке ехал на разрешённой первой
   (`git log\npython -c ...`) — при защищённом имени любая новая строка = fail-closed;
-- `git --output=` / `git -o` / `rg --pre` / `--pre-glob` — write/exec-флаги отклоняются
-  даже внутри read-формы;
+- `git diff --out=` / `--output=` / `-o` / `-O`, `git diff --ext-diff`,
+  `git show --textconv`, `rg --pre` / `--pre-glob` — write/exec-флаги, превращающие
+  read-only инструмент в писателя/исполнителя, отклоняются даже внутри read-формы;
+- process substitution `<(...)` / `>(...)` — даже после allowlisted `cat`/`git`/`rg` —
+  запускает скрытый процесс и блокируется;
 - запись **существующей** миграции интерпретатором (`python -c`, `perl -e`, `ruby -e`,
-  `node -e`), а также `tee`/`dd`/`cp`/`mv` на путь миграции — заблокированы (не только
-  редирект и `sed -i`); передача пути миграции как аргумента read-скрипту
-  (`migration-checksum.mjs`) остаётся разрешённой;
-- Edit `checksums.json`, затрагивающий любой существующий хэш или ключ миграции (даже
-  частичной подстрокой), отклоняется, если полная пара не сохранена дословно.
+  `node -e`, `pwsh`), PowerShell `[IO.File]::WriteAllText/WriteAllLines/AppendAllText`,
+  а также `tee`/`dd`/`cp`/`mv` на путь миграции — заблокированы; передача пути миграции
+  как аргумента единственному read-скрипту (`migration-checksum.mjs`) остаётся разрешённой;
+- Edit `checksums.json` симулируется: `old→new` применяется к содержимому на диске,
+  `JSON.parse` before/after, и любое изменение/удаление существующей пары
+  `миграция→hash` (даже частичной подстрокой) отклоняется; `Write` запрещён вовсе.
+
+### quality-gate.mjs
+Копия активного gate, отличается только `gateHookIntegrity`: сверяет **абсолютные**
+`$CLAUDE_PROJECT_DIR`-команды всех трёх хуков (совпадают с `settings.json`) и требует
+маркеры защиты `e2e-phase1.mjs` / `migration-checksum.mjs` / `verify-invariants.sql`
+в `pre-tool.mjs`. Без него активный gate падал бы на `HOOK_INTEGRITY` после установки
+абсолютного `settings.json` (активный зашивает относительную Stop-строку).
 
 ### settings.json
 Команды всех трёх хуков используют `$CLAUDE_PROJECT_DIR`-абсолютные пути

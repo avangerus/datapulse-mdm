@@ -20,8 +20,6 @@ import org.springframework.stereotype.Service;
 @Service
 public class LifecycleService {
 
-    private static final String CALCULATION_ACTION = "golden-record.calculated";
-
     private final MasterDataReadPort masterData;
     private final QualityReadPort quality;
     private final ApprovalReadPort approvals;
@@ -86,7 +84,11 @@ public class LifecycleService {
                 .orElseThrow(() -> new IllegalArgumentException("No published model for entity type: " + entityType));
         var transition = findTransition(model, event);
         var currentState = golden.lifecycleState() == null ? model.lifecycle().initialState() : golden.lifecycleState();
-        var requestedBy = lastCalculationActor(context, entityId);
+        // Real change author, persisted at calculation/publish time (CR requester or
+        // source submitter). The sentinel is only a fallback for versions written
+        // before origin tracking; it matches no real actor, so it never satisfies
+        // nor blocks separation of duties on its own.
+        var requestedBy = masterData.goldenInitiator(context.tenantId(), entityId, baseVersion).orElse("unknown-initiator");
 
         var stored = approvals.approvals(context.tenantId(), entityId, event, baseVersion);
         var policy = model.approvalPolicy(transition.approvalPolicy());
@@ -163,14 +165,6 @@ public class LifecycleService {
                 .filter(candidate -> candidate.event().equals(event))
                 .findFirst()
                 .orElseThrow(() -> new TransitionRejectedException("No transition is declared for event '" + event + "'"));
-    }
-
-    private String lastCalculationActor(CommandContext context, UUID entityId) {
-        return masterData.lineage(context.tenantId(), entityId).stream()
-                .filter(entry -> CALCULATION_ACTION.equals(entry.action()))
-                .reduce((first, second) -> second)
-                .map(MasterDataReadPort.LineageEventView::actor)
-                .orElse("golden-worker");
     }
 
     private static List<Map<String, Object>> provenanceJson(List<MasterDataReadPort.ProvenanceView> provenance) {

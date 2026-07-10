@@ -60,22 +60,76 @@ BEGIN
     RAISE EXCEPTION 'quality/override tables are missing';
   END IF;
 
-  -- V0012: concurrency locks, type guard, idempotency, provenance, least privilege
-  IF NOT (SELECT bool_or(prosrc LIKE '%''master'', p_target_master_entity_id%') FROM pg_proc WHERE proname = 'add_membership')
-     OR NOT (SELECT bool_or(prosrc LIKE '%target master entity type mismatch%') FROM pg_proc WHERE proname = 'add_membership') THEN
-    RAISE EXCEPTION 'add_membership is missing the target-master lock or type guard';
+  -- V0013: unified sorted lock protocol, hash-verified idempotency, real-author
+  -- SoD lineage, run-scoped issue binding, model/approval boundary, composite
+  -- receipt PK, worker least privilege.
+  IF NOT (SELECT bool_or(prosrc LIKE '%lock_cluster%' AND prosrc LIKE '%target master entity type mismatch%')
+            FROM pg_proc WHERE proname = 'add_membership') THEN
+    RAISE EXCEPTION 'add_membership must serialize via lock_cluster and keep the target-master type guard';
   END IF;
-  IF NOT (SELECT bool_or(prosrc LIKE '%''master'', v_winner%') FROM pg_proc WHERE proname = 'merge_match_case') THEN
-    RAISE EXCEPTION 'merge_match_case is missing the winner-master lock';
+  IF NOT (SELECT bool_or(prosrc LIKE '%lock_cluster%') FROM pg_proc WHERE proname = 'merge_match_case') THEN
+    RAISE EXCEPTION 'merge_match_case must serialize via lock_cluster';
   END IF;
-  IF NOT (SELECT bool_or(prosrc LIKE '%non-existent golden version%') FROM pg_proc WHERE proname = 'record_lifecycle_approval') THEN
-    RAISE EXCEPTION 'record_lifecycle_approval is missing the golden-version existence check';
+  IF NOT (SELECT bool_or(prosrc LIKE '%lock_cluster%') FROM pg_proc WHERE proname = 'unmerge_entity') THEN
+    RAISE EXCEPTION 'unmerge_entity must serialize via lock_cluster';
   END IF;
-  IF NOT (SELECT bool_or(prosrc LIKE '%SELECT result_id INTO v_existing%') FROM pg_proc WHERE proname = 'calculate_golden_record' AND pronargs = 13) THEN
-    RAISE EXCEPTION 'atomic calculate_golden_record is missing the idempotency short-circuit';
+  IF NOT (SELECT bool_or(prosrc LIKE '%''cluster''%' AND prosrc LIKE '%ORDER BY x%')
+            FROM pg_proc WHERE proname = 'lock_cluster') THEN
+    RAISE EXCEPTION 'lock_cluster must lock a single de-duplicated, sorted namespace';
   END IF;
-  IF NOT (SELECT bool_or(prosrc LIKE '%SET golden_record_version_id = v_golden%') FROM pg_proc WHERE proname = 'publish_change_request' AND pronargs = 12) THEN
-    RAISE EXCEPTION 'atomic publish_change_request is missing the golden-version backfill';
+  IF NOT (SELECT bool_or(prosrc LIKE '%non-existent golden version%'
+                     AND prosrc LIKE '%is not a declared transition%'
+                     AND prosrc LIKE '%is not permitted from lifecycle state%'
+                     AND prosrc LIKE '%is not permitted by approval policy%')
+            FROM pg_proc WHERE proname = 'record_lifecycle_approval') THEN
+    RAISE EXCEPTION 'record_lifecycle_approval must validate golden version, transition, current state and approver role';
+  END IF;
+  IF NOT (SELECT bool_or(prosrc LIKE '%references undeclared approval policy%')
+            FROM pg_proc WHERE proname = 'publish_model_version') THEN
+    RAISE EXCEPTION 'publish_model_version must reject transitions referencing an undeclared approval policy';
+  END IF;
+  IF NOT (SELECT bool_or(prosrc LIKE '%idempotency key reused with different request%'
+                     AND prosrc LIKE '%is not declared by the model%')
+            FROM pg_proc WHERE proname = 'calculate_golden_record' AND pronargs = 13) THEN
+    RAISE EXCEPTION 'atomic calculate_golden_record must hash-verify idempotency and validate lifecycle_state';
+  END IF;
+  IF NOT (SELECT bool_or(prosrc LIKE '%idempotency key reused with different request%'
+                     AND prosrc LIKE '%SET golden_record_version_id = v_golden%'
+                     AND prosrc LIKE '%validation_run_id = v_run%')
+            FROM pg_proc WHERE proname = 'publish_change_request' AND pronargs = 12) THEN
+    RAISE EXCEPTION 'atomic publish_change_request must hash-verify idempotency and bind only the run''s issues to the new golden version';
+  END IF;
+  IF to_regclass('mdm_audit.golden_version_origin') IS NULL THEN
+    RAISE EXCEPTION 'golden_version_origin lineage table is missing';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_attribute
+                  WHERE attrelid = 'mdm_data.validation_issue'::regclass
+                    AND attname = 'validation_run_id' AND NOT attisdropped) THEN
+    RAISE EXCEPTION 'validation_issue.validation_run_id column is missing';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_attribute
+                  WHERE attrelid = 'mdm_data.source_record_version'::regclass
+                    AND attname = 'ingested_by' AND NOT attisdropped) THEN
+    RAISE EXCEPTION 'source_record_version.ingested_by column is missing';
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint con
+     WHERE con.conrelid = 'mdm_delivery.command_receipt'::regclass AND con.contype = 'p'
+       AND array_length(con.conkey, 1) = 2
+       AND (SELECT count(*) FROM unnest(con.conkey) k
+              JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k
+             WHERE a.attname IN ('tenant_id', 'idempotency_key')) = 2
+  ) THEN
+    RAISE EXCEPTION 'command_receipt primary key must be composite (tenant_id, idempotency_key)';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app_worker') THEN
+    RAISE EXCEPTION 'least-privilege app_worker role is missing';
+  END IF;
+  IF NOT has_function_privilege('app_worker', 'mdm_api.claim_pipeline_events(text,text[],integer)', 'EXECUTE') THEN
+    RAISE EXCEPTION 'app_worker must be granted the global claim capability';
+  END IF;
+  IF has_function_privilege('app_runtime', 'mdm_api.publish_change_request(uuid,text,uuid,uuid,uuid,uuid,jsonb,jsonb,numeric,text,text)', 'EXECUTE') THEN
+    RAISE EXCEPTION 'base publish_change_request must not be executable by app_runtime; only the atomic wrapper entrypoint is';
   END IF;
   IF has_function_privilege('app_runtime', 'mdm_api.reconcile_validation_issues(uuid,text,uuid,uuid,uuid,uuid,jsonb,text)', 'EXECUTE') THEN
     RAISE EXCEPTION 'superseded reconcile_validation_issues must not be executable by app_runtime';

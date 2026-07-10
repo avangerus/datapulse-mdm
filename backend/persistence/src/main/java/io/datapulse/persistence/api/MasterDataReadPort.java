@@ -22,6 +22,13 @@ public interface MasterDataReadPort {
 
     List<LineageEventView> lineage(TenantId tenantId, UUID entityId);
 
+    /**
+     * The persisted initiator (real author) of a golden version — the change-request
+     * requester or the source-record submitter — used for the lifecycle separation-of-duties
+     * check. Empty when the version predates origin tracking.
+     */
+    Optional<String> goldenInitiator(TenantId tenantId, UUID entityId, long version);
+
     record EntityFilter(
             Optional<String> query,
             Optional<String> externalId,

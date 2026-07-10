@@ -64,6 +64,26 @@ public final class JdbcMasterDataReadPort implements MasterDataReadPort {
     }
 
     @Override
+    public Optional<String> goldenInitiator(TenantId tenantId, UUID entityId, long version) {
+        return db.inTransaction(tenantId, connection -> {
+            var sql = """
+                    SELECT o.initiated_by
+                      FROM mdm_audit.golden_version_origin o
+                      JOIN mdm_data.golden_record_version g ON g.tenant_id = o.tenant_id AND g.id = o.golden_record_version_id
+                     WHERE o.master_entity_id = ? AND g.version = ?
+                    """;
+            try (var statement = connection.prepareStatement(sql)) {
+                statement.setObject(1, entityId);
+                statement.setLong(2, version);
+                try (var resultSet = statement.executeQuery()) {
+                    if (!resultSet.next()) return Optional.<String>empty();
+                    return Optional.ofNullable(resultSet.getString(1));
+                }
+            }
+        });
+    }
+
+    @Override
     public Page<EntitySummary> listEntities(TenantId tenantId, String entityType, EntityFilter filter, int pageSize, int offset) {
         return db.inTransaction(tenantId, connection -> {
             var conditions = new ArrayList<String>();

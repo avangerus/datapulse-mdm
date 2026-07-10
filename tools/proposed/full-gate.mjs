@@ -3,30 +3,32 @@
 //
 // Changes vs the active version:
 //  1. Stage 4 readiness probe uses TCP (`pg_isready -h 127.0.0.1`): the official
-//     postgres image's temporary initdb server answers on the unix socket only,
-//     so the socket probe races against the initdb restart under load.
-//  2. Concurrent runs are serialised with an exclusive lock directory that
-//     records the owner PID. A failing run now releases the lock: the error path
-//     sets process.exitCode (not process.exit), so the `finally` block and the
-//     `exit` handler both run. A lock left by a dead process is reclaimed once.
-//  3. A sixth stage runs the 16-step phase-1 E2E (tools/e2e-phase1.mjs) so the
-//     acceptance scenario is part of the same gate, not a manual afterthought.
+//     postgres image's temporary initdb server answers on the unix socket only.
+//  2. Serialisation is atomic at lock creation: the lock FILE is created with an
+//     exclusive open (writeFileSync flag "wx") carrying an owner token. A second
+//     run does NOT fail immediately — it WAITS for the active run and adopts its
+//     PASS/FAIL result. An empty or partially written lock is never treated as
+//     stale (only a fully-written token whose PID is dead is reclaimed).
+//  3. SIGINT/SIGTERM are handled: the handler tears down any compose stack this
+//     run started (smoke + e2e) and releases the lock before exiting.
+//  4. Stage 6 runs the 16-step phase-1 E2E (tools/e2e-phase1.mjs).
 //
-// Note on `docker compose down -v` below: it removes ONLY the isolated
-// `datapulse-smoke_*` volume created by this script. It runs via spawnSync
-// (not the Claude Bash tool), so the pre-tool hook rule that blocks
-// interactive `docker compose down -v` does not and must not apply here.
+// `docker compose down -v` below removes only this run's isolated volumes; it runs
+// via spawnSync (not the Claude Bash tool), so the pre-tool rule does not apply.
 
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 
 const root = resolve(import.meta.dirname, "..");
 const versions = JSON.parse(readFileSync(join(root, "versions.json"), "utf8"));
-const lockDirectory = join(tmpdir(), "datapulse-full-gate.lock");
-const lockPidFile = join(lockDirectory, "pid");
+const lockFile = join(tmpdir(), "datapulse-full-gate.lock");
+const resultFile = join(tmpdir(), "datapulse-full-gate.result");
+const ownerToken = randomUUID();
+const activeComposeProjects = new Set();
+let holdsLock = false;
 
 function log(stage, message) {
   process.stdout.write(`\n[full-gate] ${stage}: ${message}\n`);
@@ -60,40 +62,107 @@ function processAlive(pid) {
     process.kill(pid, 0);
     return true;
   } catch (error) {
-    return error.code === "EPERM"; // exists but owned by another user
+    return error.code === "EPERM";
   }
 }
 
-function acquireLock() {
-  for (let attempt = 0; attempt < 2; attempt++) {
+function readToken(path) {
+  try {
+    const text = readFileSync(path, "utf8");
+    if (!text.trim()) return null; // empty / mid-write: NOT stale
+    const token = JSON.parse(text);
+    if (typeof token.pid === "number" && typeof token.uuid === "string") return token;
+    return null; // partially written: NOT stale
+  } catch {
+    return null;
+  }
+}
+
+function readResult() {
+  try {
+    return JSON.parse(readFileSync(resultFile, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+// Try to take the lock; if another run holds it, wait for it and adopt its result.
+// Returns "acquired" (this run must execute) or { adopted: "PASS" | "FAIL" }.
+function acquireOrWait() {
+  const overallDeadline = Date.now() + 45 * 60_000;
+  while (Date.now() < overallDeadline) {
     try {
-      mkdirSync(lockDirectory);
-      writeFileSync(lockPidFile, String(process.pid));
-      return;
+      writeFileSync(lockFile, JSON.stringify({ pid: process.pid, uuid: ownerToken, startedAt: Date.now() }), { flag: "wx" });
+      holdsLock = true;
+      return "acquired";
     } catch (error) {
       if (error.code !== "EEXIST") throw error;
-      let owner = NaN;
-      try { owner = Number(readFileSync(lockPidFile, "utf8").trim()); } catch { /* pid file may be mid-write */ }
-      if (!processAlive(owner)) {
-        // Stale lock from a process that died without releasing it: reclaim once.
-        try { rmSync(lockDirectory, { recursive: true, force: true }); } catch { /* raced with another reclaim */ }
-        continue;
+    }
+    const token = readToken(lockFile);
+    if (token === null) {
+      // Empty or partially written lock — a concurrent creator; wait, never reclaim.
+      sleep(1000);
+      continue;
+    }
+    if (!processAlive(token.pid)) {
+      // Fully written token whose owner is dead: reclaim once and retry.
+      try { rmSync(lockFile, { force: true }); } catch { /* raced */ }
+      continue;
+    }
+    // A live run owns the lock — wait for it and adopt its result.
+    const waitingOn = token.uuid;
+    while (Date.now() < overallDeadline) {
+      sleep(3000);
+      const current = readToken(lockFile);
+      if (current === null || current.uuid !== waitingOn) {
+        // The run we waited on released the lock. Adopt its result if it wrote one.
+        const result = readResult();
+        if (result && result.uuid === waitingOn && (result.status === "PASS" || result.status === "FAIL")) {
+          return { adopted: result.status };
+        }
+        break; // no matching result (holder likely crashed) — loop to re-acquire
       }
-      throw new Error(`another full-gate run (pid ${owner}) is in progress; wait for it or remove ${lockDirectory}`);
+      if (!processAlive(current.pid)) {
+        try { rmSync(lockFile, { force: true }); } catch { /* raced */ }
+        break;
+      }
     }
   }
-  throw new Error(`could not acquire full-gate lock at ${lockDirectory}`);
+  throw new Error(`timed out waiting for the full-gate lock (${lockFile}); if a run crashed, remove it manually`);
+}
+
+function writeResult(status) {
+  try {
+    writeFileSync(resultFile, JSON.stringify({ uuid: ownerToken, status, at: Date.now() }));
+  } catch { /* best effort */ }
 }
 
 function releaseLock() {
-  try {
-    if (existsSync(lockPidFile)) {
-      const owner = Number(readFileSync(lockPidFile, "utf8").trim());
-      if (owner !== process.pid) return; // never remove a lock we do not own
-    }
-    rmSync(lockDirectory, { recursive: true, force: true });
-  } catch { /* best-effort release */ }
+  if (!holdsLock) return;
+  const token = readToken(lockFile);
+  if (token && token.uuid !== ownerToken) return; // not ours anymore
+  try { rmSync(lockFile, { force: true }); } catch { /* best effort */ }
+  holdsLock = false;
 }
+
+function teardownComposeProjects() {
+  for (const project of activeComposeProjects) {
+    spawnSync("docker", ["compose", "-p", project, "down", "-v", "--remove-orphans"], { stdio: "ignore", cwd: root });
+  }
+  activeComposeProjects.clear();
+}
+
+for (const signal of ["SIGINT", "SIGTERM"]) {
+  process.on(signal, () => {
+    process.stderr.write(`\n[full-gate] ${signal} received — tearing down compose stacks and releasing the lock\n`);
+    teardownComposeProjects();
+    releaseLock();
+    process.exit(130);
+  });
+}
+process.on("exit", () => {
+  if (holdsLock) releaseLock();
+});
 
 function stagePolicy() {
   log("1/6 policy", "running tools/quality-gate.mjs");
@@ -166,6 +235,7 @@ function stageComposeSmoke() {
     APP_DB_PASSWORD: `example_${randomUUID().replaceAll("-", "")}`,
     OIDC_ISSUER_URI: "https://identity.invalid",
   };
+  activeComposeProjects.add(project);
   try {
     run("docker", ["compose", "-p", project, ...files, "build"], { env });
     run("docker", ["compose", "-p", project, ...files, "up", "-d"], { env });
@@ -199,36 +269,44 @@ function stageComposeSmoke() {
     throw new Error(`compose smoke timed out waiting for health: ${lastState}`);
   } finally {
     spawnSync("docker", ["compose", "-p", project, ...files, "down", "-v", "--remove-orphans"], { stdio: "ignore", env, cwd: root });
+    activeComposeProjects.delete(project);
   }
 }
 
 function stageE2E() {
   log("6/6 e2e", "running the 16-step phase-1 acceptance scenario (tools/e2e-phase1.mjs)");
-  run(process.execPath, [join(root, "tools", "e2e-phase1.mjs")]);
+  activeComposeProjects.add("datapulse-e2e");
+  try {
+    run(process.execPath, [join(root, "tools", "e2e-phase1.mjs")]);
+  } finally {
+    activeComposeProjects.delete("datapulse-e2e");
+  }
 }
 
-let heldLock = false;
-process.on("exit", () => {
-  if (heldLock) releaseLock();
-});
-
 const startedAt = Date.now();
+const acquisition = acquireOrWait();
+if (acquisition !== "acquired") {
+  if (acquisition.adopted === "PASS") {
+    process.stdout.write("\nADOPTED the concurrent full-gate result: PASS\n");
+    process.exit(0);
+  }
+  process.stderr.write("\nADOPTED the concurrent full-gate result: FAILED\n");
+  process.exit(1);
+}
+
 try {
-  acquireLock();
-  heldLock = true;
   stagePolicy();
   stageBackend();
   stageFrontend();
   stageDatabase();
   stageComposeSmoke();
   stageE2E();
+  writeResult("PASS");
   process.stdout.write(`\nALL QUALITY GATES PASSED (${Math.round((Date.now() - startedAt) / 1000)}s)\n`);
 } catch (error) {
+  writeResult("FAIL");
   process.stderr.write(`\nFULL GATE FAILED: ${error.message}\n`);
   process.exitCode = 1;
 } finally {
-  if (heldLock) {
-    releaseLock();
-    heldLock = false;
-  }
+  releaseLock();
 }

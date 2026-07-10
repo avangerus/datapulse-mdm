@@ -55,6 +55,9 @@ final class EntityModelParserTest {
                         transition("reject", "review", "rejected")
                 )
         ));
+        definition.put("approvalPolicies", Map.of(
+                "supplierReview", Map.of("requiredRoles", List.of("data_steward"), "minApprovals", 1)
+        ));
         return definition;
     }
 
@@ -122,6 +125,14 @@ final class EntityModelParserTest {
         definition.put("lifecycle", lifecycle);
         var issues = ModelValidation.validate(definition);
         assertTrue(issues.stream().anyMatch(issue -> issue.message().contains("orphan")));
+    }
+
+    @Test
+    void reportsUndeclaredApprovalPolicy() {
+        var definition = supplierDefinition();
+        definition.put("approvalPolicies", Map.of());
+        var issues = ModelValidation.validate(definition);
+        assertTrue(issues.stream().anyMatch(issue -> issue.message().contains("undeclared approval policy")));
     }
 
     @Test

@@ -76,13 +76,6 @@ final class LifecycleServiceTest {
         );
     }
 
-    private static MasterDataReadPort.LineageEventView calculatedByGoldenWorker(UUID entityId) {
-        return new MasterDataReadPort.LineageEventView(
-                Instant.parse("2026-07-08T00:00:00Z"), "golden-record.calculated", "master-entity",
-                entityId, "golden-worker", "survivorship recalculation", 1L, Map.of()
-        );
-    }
-
     private static ApprovalReadPort.ApprovalView approvalBy(String actor, String role) {
         return new ApprovalReadPort.ApprovalView(UUID.randomUUID(), actor, role, "согласовано", Instant.parse("2026-07-09T10:00:00Z"));
     }
@@ -119,7 +112,7 @@ final class LifecycleServiceTest {
             when(masterData.latestGolden(tenantId, "supplier", entityId)).thenReturn(Optional.of(goldenView(entityId, 2)));
             when(quality.hasBlockingIssues(tenantId, entityId)).thenReturn(false);
             when(quality.lastQualityEvaluationAt(tenantId, entityId)).thenReturn(Optional.of(CALCULATED_AT.plusSeconds(1)));
-            when(masterData.lineage(tenantId, entityId)).thenReturn(List.of(calculatedByGoldenWorker(entityId)));
+            // No persisted author by default (goldenInitiator returns Optional.empty()).
         }
     }
 
@@ -161,14 +154,18 @@ final class LifecycleServiceTest {
     }
 
     @Test
-    void approvalByTheDataAuthorDoesNotCount() {
+    void authorSelfApprovesButAnotherExecutesIsRejected() {
+        // Audit-4 SoD scenario: the real change author A approves their own change,
+        // a different steward B executes the transition. A's approval must not count.
         var fixture = Fixture.create();
         fixture.healthyGolden();
+        when(fixture.masterData().goldenInitiator(fixture.tenantId(), fixture.entityId(), 2))
+                .thenReturn(Optional.of("author-A"));
         when(fixture.approvals().approvals(fixture.tenantId(), fixture.entityId(), "publish", 2))
-                .thenReturn(List.of(approvalBy("golden-worker", "data_steward")));
+                .thenReturn(List.of(approvalBy("author-A", "data_steward")));
 
         assertThrows(TransitionRejectedException.class,
-                () -> fixture.service().transition(fixture.contextAs("steward-1"), UUID.randomUUID(), "supplier", fixture.entityId(), "publish", 2, "причина"));
+                () -> fixture.service().transition(fixture.contextAs("steward-B"), UUID.randomUUID(), "supplier", fixture.entityId(), "publish", 2, "причина"));
     }
 
     @Test

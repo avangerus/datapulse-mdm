@@ -1,23 +1,20 @@
 // PROPOSED replacement for .claude/hooks/pre-tool.mjs (frozen; requires a manual,
 // out-of-band copy by a human: the agent cannot modify its own poka-yoke).
 //
-// Changes vs the active version. Bash commands that MENTION any protected
-// artifact are governed by an ALLOWLIST instead of a write-pattern denylist, and
-// the audit-3 bypasses of the first proposal are closed:
-//   * multi-line commands touching a protected artifact fail closed (a second
-//     process on a new line can no longer ride an allowed first line);
-//   * flag-driven writes/exec are denied even inside allowed read forms
-//     (`git --output=`, `git -o`, `rg --pre`, `rg --pre-glob`);
-//   * writing an *existing* migration through an interpreter (python/perl/ruby/
-//     node/tee/dd/cp/mv) is denied, not just shell redirection or sed -i;
-//   * a checksums.json Edit that touches any existing hash or migration key —
-//     even a partial substring — is denied unless the whole pair is preserved.
+// Installed location is .claude/hooks/pre-tool.mjs, so the repo root is derived
+// from import.meta.dirname (NOT the process cwd) and every path decision is made
+// against that root — an Edit issued with cwd=frontend can no longer dodge the
+// migration / frozen-artifact checks.
 //
-// Honest limit (cannot be fixed inside the repo): a command that never mentions
-// the protected name (string concatenation, a self-written helper script that
-// writes the path) still bypasses a textual hook. Durable protection requires
-// externally managed permissions (deny Bash writes outside a sandbox) and/or a
-// protected branch with required CI + CODEOWNERS as the merge gate.
+// Frozen P0 set (Edit/Write denied; Bash write/exec denied): the Claude hooks and
+// settings, the quality/full gate, the E2E scenario, verify-invariants, the
+// checksum tool, the generated contracts and the CI gate. checksums.json is
+// append-only, proven by simulating the edit and diffing the parsed entries.
+//
+// Honest limit (unfixable inside a textual hook): a command that never names the
+// protected path (runtime string building, a self-written helper script) still
+// bypasses it. Durable enforcement needs managed permissions / a protected branch
+// with required CI + CODEOWNERS. Backups of frozen files must live OUTSIDE the repo.
 
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -33,6 +30,8 @@ try {
 }
 const tool = input.tool_name ?? "";
 const toolInput = input.tool_input ?? {};
+const HOOK_ROOT = resolve(import.meta.dirname, "..", "..");
+const cwd = input.cwd ?? process.cwd();
 
 function deny(reason) {
   process.stdout.write(JSON.stringify({
@@ -45,53 +44,84 @@ function deny(reason) {
   process.exit(0);
 }
 
+// Frozen P0 artifacts. Every entry is resolved against HOOK_ROOT, so the check is
+// independent of the process cwd.
 const PROTECTED_PATHS = [
   "tools/quality-gate.mjs",
   "tools/full-gate.mjs",
   "tools/render-contracts.mjs",
+  "tools/migration-checksum.mjs",
+  "tools/e2e-phase1.mjs",
+  "database/verify-invariants.sql",
+  ".github/workflows/quality-gates.yml",
   ".claude/settings.json",
   ".claude/hooks/pre-tool.mjs",
   ".claude/hooks/stop-gate.mjs",
 ];
 const PROTECTED_DIR_PREFIXES = [".claude/hooks/", "frontend/src/generated/"];
 const CHECKSUMS_PATH = "database/migrations/checksums.json";
-const PROTECTED_NAME_PATTERN = /(?:quality-gate\.mjs|full-gate\.mjs|render-contracts\.mjs|pre-tool\.mjs|stop-gate\.mjs|settings\.json|checksums\.json)|\.claude[\\/]|frontend[\\/]src[\\/]generated/i;
+const PROTECTED_NAME_PATTERN = /(?:quality-gate\.mjs|full-gate\.mjs|render-contracts\.mjs|migration-checksum\.mjs|e2e-phase1\.mjs|pre-tool\.mjs|stop-gate\.mjs|verify-invariants\.sql|quality-gates\.yml|settings\.json|checksums\.json)|\.claude[\\/]|frontend[\\/]src[\\/]generated/i;
 
-const normalizePath = (value) => String(value).replaceAll("\\", "/");
+// Normalise to forward slashes AFTER resolve() — on win32 resolve() emits
+// backslashes, which would defeat the forward-slash path checks below.
+const norm = (p) => p.replaceAll("\\", "/");
+const absOf = (value) => norm(resolve(cwd, String(value)));
+const protectedAbs = PROTECTED_PATHS.map((p) => norm(resolve(HOOK_ROOT, p)));
+const protectedPrefixAbs = PROTECTED_DIR_PREFIXES.map((p) => norm(resolve(HOOK_ROOT, p)));
+const checksumsAbs = norm(resolve(HOOK_ROOT, CHECKSUMS_PATH));
+
+function migrationPairs(parsed) {
+  const map = new Map();
+  const migrations = parsed && typeof parsed === "object" ? parsed.migrations : null;
+  if (migrations && typeof migrations === "object") {
+    for (const [key, value] of Object.entries(migrations)) map.set(key, value);
+  }
+  return map;
+}
 
 if (tool === "Edit" || tool === "Write") {
-  const path = normalizePath(toolInput.file_path ?? "");
-  if (path.endsWith(CHECKSUMS_PATH)) {
+  const abs = absOf(toolInput.file_path ?? "");
+  if (abs === checksumsAbs) {
     if (tool === "Write") {
-      deny("checksums.json is append-only; use Edit that keeps every existing migration entry intact.");
+      deny("checksums.json is append-only; use Edit that preserves every existing migration entry.");
     }
     const oldString = String(toolInput.old_string ?? "");
     const newString = String(toolInput.new_string ?? "");
-    let onDisk = "";
-    try { onDisk = readFileSync(resolve(path), "utf8"); } catch { /* first write handled above */ }
-    // Deny an Edit that touches any existing entry — the full pair, the 64-hex
-    // hash, or the quoted migration key — unless the whole pair survives verbatim.
-    // A partial-substring edit of a hash can no longer slip through.
-    for (const match of onDisk.matchAll(/"(database\/migrations\/V\d{4}__[^"]+\.sql)"\s*:\s*"([a-f0-9]{64})"/g)) {
-      const [fullPair, key, hash] = match;
-      const touches = oldString.includes(fullPair) || oldString.includes(hash) || oldString.includes(`"${key}"`);
-      if (touches && !newString.includes(fullPair)) {
-        deny(`Edit would alter or drop the migration checksum entry for ${key}; migration checksums are append-only.`);
+    let before = "";
+    try { before = readFileSync(abs, "utf8"); } catch { deny("checksums.json is unreadable; refusing the edit."); }
+    // Simulate the edit and prove no existing (migration -> hash) pair changed.
+    const index = before.indexOf(oldString);
+    const after = index < 0 ? before : before.slice(0, index) + newString + before.slice(index + oldString.length);
+    let beforePairs;
+    let afterPairs;
+    try {
+      beforePairs = migrationPairs(JSON.parse(before));
+      afterPairs = migrationPairs(JSON.parse(after));
+    } catch {
+      deny("Edit would leave checksums.json as invalid JSON; refusing.");
+    }
+    for (const [key, value] of beforePairs) {
+      if (afterPairs.get(key) !== value) {
+        deny(`Edit would alter or drop the checksum entry for ${key}; migration checksums are append-only.`);
       }
     }
-  } else if (
-    PROTECTED_PATHS.some((protectedPath) => path.endsWith(protectedPath)) ||
-    PROTECTED_DIR_PREFIXES.some((prefix) => path.includes(prefix))
-  ) {
-    deny(`${path} is a frozen poka-yoke artifact; changes require an out-of-band human edit.`);
+  } else if (protectedAbs.includes(abs) || protectedPrefixAbs.some((prefix) => abs.startsWith(prefix))) {
+    deny(`${toolInput.file_path} is a frozen poka-yoke artifact; changes require an out-of-band human edit.`);
   }
-  if (/database\/migrations\/V\d{4}__.+\.sql$/.test(path) && existsSync(resolve(path))) {
+  if (/database\/migrations\/V\d{4}__.+\.sql$/.test(abs) && existsSync(abs)) {
     deny("Applied migrations are immutable; create the next numbered migration.");
   }
 }
 
 if (tool === "Bash") {
   const command = String(toolInput.command ?? "");
+
+  // Only migration-checksum.mjs may legitimately name a migration path as an argument.
+  const checksumToolForm = /^\s*node\s+(?:\.\/)?tools[\\/]migration-checksum\.mjs\s+[\w.\\/:"-]+\s*$/i;
+  if (/\b(?:python[0-9.]*|perl|ruby|node|pwsh|powershell)\b[^\r\n]*database[\\/]migrations[\\/]V\d{4}__/i.test(command)
+      && !checksumToolForm.test(command)) {
+    deny("An interpreter that names a migration path is blocked; migrations are append-only.");
+  }
 
   const generallyBlocked = [
     /git\s+push\s+.*(?:--force|-f)(?:\s|$)/i,
@@ -100,36 +130,31 @@ if (tool === "Bash") {
     /docker\s+compose\s+down\s+.*-v/i,
     /npm\s+audit\s+fix\s+--force/i,
     /(?:psql|sqlcmd).*\b(?:DROP|TRUNCATE)\b/i,
-    // Writing an existing migration by ANY mechanism — redirection, sed -i, a
-    // copy/tee onto the path, or an inline interpreter eval that names the path —
-    // is blocked (migrations are append-only). Passing a migration path as an
-    // argument to a read-only script (e.g. migration-checksum.mjs) is allowed.
-    /database[\\/]migrations[\\/]V\d{4}__.+\.sql.*(?:>|Set-Content|Add-Content|Out-File|sed\s+-i)/i,
+    /database[\\/]migrations[\\/]V\d{4}__.+\.sql.*(?:>|Set-Content|Add-Content|Out-File|Clear-Content|sed\s+-i)/i,
     /\b(?:tee|dd|install|cp|mv|Copy-Item|Move-Item)\b[^\r\n]*database[\\/]migrations[\\/]V\d{4}__/i,
-    /\b(?:python[0-9.]*\s+-c|perl\s+-\S*e|ruby\s+-e|node\s+(?:-e|--eval|-p|--print))\b[^\r\n]*database[\\/]migrations[\\/]V\d{4}__/i,
+    /\[\s*(?:System\.)?IO\.File\s*\]\s*::\s*(?:WriteAllText|WriteAllLines|WriteAllBytes|AppendAllText)/i,
   ];
   if (generallyBlocked.some((rule) => rule.test(command))) {
     deny("Destructive, migration-immutability or quality-gate bypass command blocked by project policy.");
   }
 
   if (PROTECTED_NAME_PATTERN.test(command)) {
-    // A command that touches a protected artifact must be a single line: a second
-    // process on a new line can no longer piggy-back on an allowed first line.
     if (/[\r\n]/.test(command)) {
       deny("A command that references a frozen poka-yoke artifact must be a single line; failing closed on the newline.");
     }
-    // Flags that turn an otherwise read-only tool into a writer or arbitrary
-    // executor are denied outright when a protected artifact is in scope.
-    if (/(?:^|\s)(?:--output(?:=|\s|$)|-o(?:=|\s|$)|-O(?:=|\s|$)|--pre(?:=|\s|$)|--pre-glob(?:=|\s|$))/.test(command)) {
-      deny("Write/exec flag (--output/-o/-O/--pre) is not allowed on a command that references a frozen artifact.");
+    // Flags that turn a read-only tool into a writer or arbitrary executor.
+    if (/(?:^|\s)(?:--out(?:put)?(?:=|\s|$)|-o(?:=|\s|$)|-O(?:=|\s|$)|--ext-diff\b|--textconv\b|--pre(?:-glob)?(?:=|\s|$))/.test(command)) {
+      deny("A write/exec flag (--out/--output/-o/-O/--ext-diff/--textconv/--pre) is not allowed on a command that references a frozen artifact.");
     }
-    // Allowlist: the ONLY permitted forms that may mention a protected artifact.
-    // Char classes exclude newlines so no separator can hide a second command.
+    // Process substitution (even after an allowlisted cat/git/rg) runs a hidden process.
+    if (/[<>]\(/.test(command)) {
+      deny("Process substitution is not allowed on a command that references a frozen artifact.");
+    }
     const ALLOWED = [
       /^node\s+(?:\.\/)?tools[\\/](?:quality-gate|full-gate|render-contracts|migration-checksum)\.mjs(?:\s+[\w.\\/:"-]+)*\s*$/i,
-      /^(?:cat|type|head|tail|grep|rg|wc|ls|dir|stat|sha256sum|git\s+diff|git\s+status|git\s+log|git\s+show)\b[^;&|>\r\n]*$/i,
+      /^(?:cat|type|head|tail|grep|rg|wc|ls|dir|stat|sha256sum|git\s+diff|git\s+status|git\s+log|git\s+show)\b[^;&|><`$\r\n]*$/i,
     ];
-    const singleCommand = !/[;&|\r\n]|\$\(|`/.test(command.replace(/\|\|/g, ";"));
+    const singleCommand = !/[;&|\r\n]|\$\(|`|[<>]\(/.test(command.replace(/\|\|/g, ";"));
     if (!(singleCommand && ALLOWED.some((rule) => rule.test(command.trim())))) {
       deny("Command references a frozen poka-yoke artifact and is not an allowlisted single-line read/execute form; failing closed.");
     }
