@@ -16,8 +16,15 @@
       { "id": "registrationNumberConflict", "version": 1, "kind": "conflict", "weight": -150 },
       { "id": "legalNameSimilarity", "version": 1, "kind": "similarity", "weight": 25 }
     ],
+    "maxClusterSize": 25,
     "decision": { "autoMatchAt": 100, "reviewAt": 65, "conflictFeatures": ["registrationNumberConflict"] }
   },
+  "quality": [
+    { "id": "legalNameRequired", "severity": "error", "kind": "required", "attribute": "legalName", "message": "Юридическое имя обязательно" },
+    { "id": "taxIdRequired", "severity": "critical", "kind": "required", "attribute": "taxId", "message": "ИНН обязателен" },
+    { "id": "taxIdFormat", "severity": "error", "kind": "pattern", "attribute": "taxId", "pattern": "^[0-9]{10}([0-9]{2})?$", "message": "ИНН должен содержать 10 или 12 цифр" },
+    { "id": "taxIdUniqueInCluster", "severity": "critical", "kind": "uniqueInCluster", "attribute": "taxId", "message": "В кластере не может быть двух разных ИНН" }
+  ],
   "survivorship": {
     "legalName": { "id": "legalNamePriority", "version": 1, "kind": "sourcePriority" },
     "taxId": { "id": "taxIdPriority", "version": 1, "kind": "sourcePriority" }

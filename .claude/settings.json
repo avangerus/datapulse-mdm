@@ -34,8 +34,8 @@
           {
             "type": "command",
             "command": "node .claude/hooks/stop-gate.mjs",
-            "timeout": 60,
-            "statusMessage": "Refusing to stop with broken gates"
+            "timeout": 3600,
+            "statusMessage": "Refusing to stop until the full gate passes"
           }
         ]
       }

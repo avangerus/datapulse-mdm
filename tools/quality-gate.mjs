@@ -142,6 +142,15 @@ function gateConfiguration() {
       if (!states.has(transition.from) || !states.has(transition.to) || transition.from === transition.to) fail("CONFIG", `${path} contains an invalid lifecycle transition`);
       if (!(transition.guards?.length > 0) || !transition.approvalPolicy) fail("CONFIG", `${path} contains an unguarded transition`);
     }
+    if (model.matching?.maxClusterSize !== undefined && !(Number.isInteger(model.matching.maxClusterSize) && model.matching.maxClusterSize >= 2)) {
+      fail("CONFIG", `${path} matching.maxClusterSize must be an integer >= 2`);
+    }
+    for (const rule of model.quality ?? []) {
+      if (!rule.id || !["info", "warning", "error", "critical"].includes(rule.severity)) fail("CONFIG", `${path} quality rule must declare id and severity`);
+      const referenced = [rule.attribute, ...(rule.attributes ?? [])].filter(Boolean);
+      if (referenced.length === 0 && rule.kind !== "membershipTypeConsistent") fail("CONFIG", `${path} quality rule ${rule.id} references no attributes`);
+      referenced.filter((name) => !attributeSet.has(name)).forEach((name) => fail("CONFIG", `${path} quality rule ${rule.id} references unknown ${name}`));
+    }
   }
   if (!failures.some((entry) => entry.startsWith("CONFIG:"))) ok("CONFIG");
 }
@@ -209,7 +218,29 @@ function gateContainers() {
     if (/^FROM\s+[^\s]+:latest/m.test(text)) fail("CONTAINER", `${path} uses latest`);
     if (!/^USER\s+\d+/m.test(text)) fail("CONTAINER", `${path} has no numeric non-root USER`);
   }
+  if (/postgres-data:\/var\/lib\/postgresql\/data\b/.test(compose)) fail("CONTAINER", "postgres 18 stores data under /var/lib/postgresql/<major>/...; mount the volume at /var/lib/postgresql");
+  if (!/postgres-data:\/var\/lib\/postgresql\s*$/m.test(compose)) fail("CONTAINER", "postgres data volume must be mounted at /var/lib/postgresql");
   if (!failures.some((entry) => entry.startsWith("CONTAINER:"))) ok("CONTAINER");
+}
+
+function gateGit() {
+  if (!existsSync(join(root, ".git", "HEAD"))) fail("GIT", "repository is not initialised; run git init and commit the baseline");
+  if (!failures.some((entry) => entry.startsWith("GIT:"))) ok("GIT");
+}
+
+function gateHookIntegrity() {
+  const preTool = read(".claude/hooks/pre-tool.mjs");
+  ["PROTECTED_PATHS", "tools/quality-gate.mjs", "tools/full-gate.mjs", "tools/render-contracts.mjs", ".claude/settings.json", ".claude/hooks/", "checksums.json"]
+    .filter((marker) => !preTool.includes(marker))
+    .forEach((marker) => fail("HOOK_INTEGRITY", `pre-tool.mjs is missing the protection marker: ${marker}`));
+  const stopGate = read(".claude/hooks/stop-gate.mjs");
+  if (!stopGate.includes("full-gate.mjs")) fail("HOOK_INTEGRITY", "stop-gate.mjs must run tools/full-gate.mjs");
+  if (!existsSync(join(root, "tools", "full-gate.mjs"))) fail("HOOK_INTEGRITY", "tools/full-gate.mjs is missing");
+  const claude = json(".claude/settings.json");
+  const stopHook = claude.hooks?.Stop?.[0]?.hooks?.[0] ?? {};
+  if (stopHook.command !== "node .claude/hooks/stop-gate.mjs") fail("HOOK_INTEGRITY", "Stop hook must run node .claude/hooks/stop-gate.mjs");
+  if (!(stopHook.timeout >= 3600)) fail("HOOK_INTEGRITY", "Stop hook timeout must allow the full gate (>= 3600)");
+  if (!failures.some((entry) => entry.startsWith("HOOK_INTEGRITY:"))) ok("HOOK_INTEGRITY");
 }
 
 function gateSecretsAndPins() {
@@ -259,6 +290,8 @@ gateDatabase();
 gateContainers();
 gateSecretsAndPins();
 gateAutomation();
+gateGit();
+gateHookIntegrity();
 
 for (const gate of pass) console.log(`PASS ${gate}`);
 if (failures.length) {

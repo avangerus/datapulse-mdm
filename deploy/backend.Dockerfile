@@ -1,6 +1,7 @@
 FROM gradle:9.2.1-jdk25-alpine AS build
 WORKDIR /workspace
 COPY --chown=gradle:gradle . .
+RUN chown gradle:gradle /workspace
 USER 1000
 RUN gradle --no-daemon :backend:application:bootJar
 
