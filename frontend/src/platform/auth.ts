@@ -48,7 +48,7 @@ export async function beginLogin(): Promise<never> {
   const state = randomValue(32);
   sessionStorage.setItem(VERIFIER_KEY, verifier);
   sessionStorage.setItem(STATE_KEY, state);
-  sessionStorage.setItem(RETURN_KEY, window.location.hash || "#/search");
+  sessionStorage.setItem(RETURN_KEY, window.location.hash || "#/overview");
   const query = new URLSearchParams({
     client_id: CLIENT_ID,
     redirect_uri: CALLBACK_URL,
@@ -84,7 +84,7 @@ export async function completeLogin(): Promise<void> {
     throw new Error("OIDC token exchange returned no valid access token");
   }
   setAccessToken(token);
-  const returnTo = sessionStorage.getItem(RETURN_KEY) || "#/search";
+  const returnTo = sessionStorage.getItem(RETURN_KEY) || "#/overview";
   sessionStorage.removeItem(VERIFIER_KEY);
   sessionStorage.removeItem(STATE_KEY);
   sessionStorage.removeItem(RETURN_KEY);

@@ -13,8 +13,10 @@ import type {
   MatchCaseSummary,
 } from "../../shared/api-types";
 import { useApiQuery } from "../../shared/use-api";
-import { Badge, EmptyState, Field, Panel, QueryView, statusTone } from "../../shared/ui/primitives";
-import { formatDateTime, shortId } from "../../shared/format";
+import { label } from "../../shared/i18n";
+import { Badge, EmptyState, Field, Panel, QueryView, TechnicalDetails, statusTone } from "../../shared/ui/primitives";
+import { EntityTypeSelect } from "../../shared/ui/selectors";
+import { formatDateTime, formatPercent } from "../../shared/format";
 
 export type TaskQueueScreenProps = Readonly<{ route: Route }>;
 
@@ -25,15 +27,21 @@ export function TaskQueueScreen(_props: TaskQueueScreenProps) {
 
   return (
     <div>
-      <Panel title="Очередь задач">
+      <Panel title="Задачи">
+        <p className="dp-caption">
+          Задача — действие, требующее внимания специалиста. Задачи собираются из разных источников: разобрать
+          дубликат, проверить проблему качества, согласовать заявку. Заявка на изменение — один из видов задач.
+        </p>
         <div className="dp-actions">
           <button
+            type="button"
             className={tab === "duplicates" ? "dp-button" : "dp-button secondary"}
             onClick={() => setTab("duplicates")}
           >
-            Дубли на разбор
+            Дубликаты на разбор
           </button>
           <button
+            type="button"
             className={tab === "change-requests" ? "dp-button" : "dp-button secondary"}
             onClick={() => setTab("change-requests")}
           >
@@ -90,13 +98,10 @@ function DuplicatesTab() {
   }
 
   return (
-    <Panel title="Дубли на разбор">
+    <Panel title="Дубликаты на разбор">
       <div className="dp-filters">
         <Field label="Тип сущности">
-          <input
-            value={filters.entityType}
-            onChange={(event) => setFilters({ ...filters, entityType: event.target.value })}
-          />
+          <EntityTypeSelect value={filters.entityType} onChange={(value) => setFilters({ ...filters, entityType: value })} includeAny />
         </Field>
         <Field label="Статус">
           <select
@@ -105,19 +110,19 @@ function DuplicatesTab() {
           >
             {MATCH_STATUS_OPTIONS.map((status) => (
               <option key={status} value={status}>
-                {status}
+                {label("matchCaseStatus", status)}
               </option>
             ))}
           </select>
         </Field>
-        <Field label="Мин. score">
+        <Field label="Мин. схожесть, %">
           <input
             type="number"
             value={filters.minScore}
             onChange={(event) => setFilters({ ...filters, minScore: event.target.value })}
           />
         </Field>
-        <button className="dp-button" onClick={handleSearch}>
+        <button className="dp-button" type="button" onClick={handleSearch}>
           Найти
         </button>
       </div>
@@ -125,46 +130,56 @@ function DuplicatesTab() {
       <QueryView state={query.state}>
         {() =>
           items.length === 0 ? (
-            <EmptyState message="Дел на разбор не найдено" />
+            <EmptyState
+              title="Дубликатов на разбор нет"
+              message="Механизм сопоставления не нашёл кандидатов в дубликаты для выбранного фильтра."
+              hint="Кандидаты появляются после загрузки похожих записей из источников."
+              actionHref="#/ingestion"
+              actionLabel="Загрузить данные"
+            />
           ) : (
             <>
-              <table className="dp-table">
-                <thead>
-                  <tr>
-                    <th>ID</th>
-                    <th>Тип</th>
-                    <th>Решение</th>
-                    <th>Score</th>
-                    <th>Создано</th>
-                    <th>Разобрано</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {items.map((item) => (
-                    <tr
-                      key={item.matchCaseId}
-                      className="clickable"
-                      onClick={() => navigate(`/match-cases/${item.matchCaseId}`)}
-                    >
-                      <td>{shortId(item.matchCaseId)}</td>
-                      <td>{item.entityType}</td>
-                      <td>
-                        <Badge tone={statusTone(item.decision)}>{item.decision}</Badge>
-                      </td>
-                      <td>{item.score}</td>
-                      <td>{formatDateTime(item.createdAt)}</td>
-                      <td>
-                        {item.resolvedAt === undefined
-                          ? "—"
-                          : `${formatDateTime(item.resolvedAt)} · ${item.resolvedBy ?? "—"}`}
-                      </td>
+              <div className="dp-table-scroll">
+                <table className="dp-table">
+                  <thead>
+                    <tr>
+                      <th>Тип сущности</th>
+                      <th>Решение</th>
+                      <th>Схожесть</th>
+                      <th>Создано</th>
+                      <th>Разобрано</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    {items.map((item) => (
+                      <tr
+                        key={item.matchCaseId}
+                        className="clickable"
+                        onClick={() => navigate(`/duplicates/${item.matchCaseId}`)}
+                      >
+                        <td>{item.entityType}</td>
+                        <td>
+                          <Badge tone={statusTone(item.decision)}>{label("matchDecision", item.decision)}</Badge>
+                        </td>
+                        <td>{formatPercent(item.score)}</td>
+                        <td>{formatDateTime(item.createdAt)}</td>
+                        <td>
+                          {item.resolvedAt === undefined
+                            ? "—"
+                            : `${formatDateTime(item.resolvedAt)} · ${item.resolvedBy ?? "—"}`}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <TechnicalDetails
+                title="Технические сведения (ID дел)"
+                entries={items.map((item) => ({ label: item.entityType, value: item.matchCaseId }))}
+              />
               {nextPageToken === undefined ? null : (
                 <div className="dp-actions">
-                  <button className="dp-button secondary" onClick={handleMore}>
+                  <button className="dp-button secondary" type="button" onClick={handleMore}>
                     Показать ещё
                   </button>
                 </div>
@@ -232,12 +247,12 @@ function ChangeRequestsTab() {
           >
             {CHANGE_REQUEST_STATUS_OPTIONS.map((status) => (
               <option key={status} value={status}>
-                {status}
+                {label("changeRequestStatus", status)}
               </option>
             ))}
           </select>
         </Field>
-        <button className="dp-button" onClick={handleSearch}>
+        <button className="dp-button" type="button" onClick={handleSearch}>
           Найти
         </button>
       </div>
@@ -245,44 +260,52 @@ function ChangeRequestsTab() {
       <QueryView state={query.state}>
         {() =>
           items.length === 0 ? (
-            <EmptyState message="Заявок не найдено" />
+            <EmptyState
+              title="Заявок на согласование нет"
+              message="По выбранному статусу заявок не найдено."
+              hint="Заявку можно создать из карточки мастер-записи."
+              actionHref="#/entities"
+              actionLabel="Открыть мастер-записи"
+            />
           ) : (
             <>
-              <table className="dp-table">
-                <thead>
-                  <tr>
-                    <th>ID</th>
-                    <th>Сущность</th>
-                    <th>Статус</th>
-                    <th>Баз. версия</th>
-                    <th>Причина</th>
-                    <th>Автор</th>
-                    <th>Создана</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {items.map((item) => (
-                    <tr
-                      key={item.changeRequestId}
-                      className="clickable"
-                      onClick={() => navigate(`/change-requests/${item.changeRequestId}`)}
-                    >
-                      <td>{shortId(item.changeRequestId)}</td>
-                      <td>{shortId(item.entityId)}</td>
-                      <td>
-                        <Badge tone={statusTone(item.status)}>{item.status}</Badge>
-                      </td>
-                      <td>{item.baseVersion}</td>
-                      <td>{item.reason}</td>
-                      <td>{item.requestedBy}</td>
-                      <td>{formatDateTime(item.createdAt)}</td>
+              <div className="dp-table-scroll">
+                <table className="dp-table">
+                  <thead>
+                    <tr>
+                      <th>Причина</th>
+                      <th>Статус</th>
+                      <th>Автор</th>
+                      <th>Баз. версия</th>
+                      <th>Создана</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    {items.map((item) => (
+                      <tr
+                        key={item.changeRequestId}
+                        className="clickable"
+                        onClick={() => navigate(`/change-requests/${item.changeRequestId}`)}
+                      >
+                        <td>{item.reason}</td>
+                        <td>
+                          <Badge tone={statusTone(item.status)}>{label("changeRequestStatus", item.status)}</Badge>
+                        </td>
+                        <td>{item.requestedBy}</td>
+                        <td>{item.baseVersion}</td>
+                        <td>{formatDateTime(item.createdAt)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <TechnicalDetails
+                title="Технические сведения (ID заявок)"
+                entries={items.map((item) => ({ label: item.reason, value: item.changeRequestId }))}
+              />
               {nextPageToken === undefined ? null : (
                 <div className="dp-actions">
-                  <button className="dp-button secondary" onClick={handleMore}>
+                  <button className="dp-button secondary" type="button" onClick={handleMore}>
                     Показать ещё
                   </button>
                 </div>

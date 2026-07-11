@@ -6,8 +6,9 @@ import type { QueryParams } from "../../platform/http";
 import { readContext } from "../../platform/session";
 import type { ChangeRequestPage, ChangeRequestStatus } from "../../shared/api-types";
 import { useApiQuery } from "../../shared/use-api";
-import { Badge, EmptyState, Field, Panel, QueryView, statusTone } from "../../shared/ui/primitives";
-import { formatDateTime, shortId } from "../../shared/format";
+import { label } from "../../shared/i18n";
+import { Badge, EmptyState, Field, Panel, QueryView, TechnicalDetails, statusTone } from "../../shared/ui/primitives";
+import { formatDateTime } from "../../shared/format";
 import { ChangeRequestDetail } from "./ChangeRequestDetail";
 
 export type ChangeRequestsScreenProps = Readonly<{ route: Route }>;
@@ -22,20 +23,7 @@ const STATUS_OPTIONS: readonly (ChangeRequestStatus | "all")[] = [
 ];
 
 function statusLabel(status: ChangeRequestStatus | "all"): string {
-  switch (status) {
-    case "all":
-      return "все";
-    case "draft":
-      return "draft";
-    case "submitted":
-      return "submitted";
-    case "approved":
-      return "approved";
-    case "rejected":
-      return "rejected";
-    case "published":
-      return "published";
-  }
+  return status === "all" ? "все" : label("changeRequestStatus", status);
 }
 
 export function ChangeRequestsScreen(props: ChangeRequestsScreenProps) {
@@ -48,9 +36,9 @@ export function ChangeRequestsScreen(props: ChangeRequestsScreenProps) {
   return <ChangeRequestsQueue />;
 }
 
-type Filters = Readonly<{ status: ChangeRequestStatus | "all"; entityId: string }>;
+type Filters = Readonly<{ status: ChangeRequestStatus | "all" }>;
 
-const DEFAULT_FILTERS: Filters = { status: "all", entityId: "" };
+const DEFAULT_FILTERS: Filters = { status: "all" };
 
 function ChangeRequestsQueue() {
   const [filters, setFilters] = useState<Filters>(DEFAULT_FILTERS);
@@ -60,7 +48,6 @@ function ChangeRequestsQueue() {
     const requestQuery: QueryParams = {
       pageSize: 50,
       ...(applied.status !== "all" ? { status: applied.status } : {}),
-      ...(applied.entityId !== "" ? { entityId: applied.entityId } : {}),
     };
     return invoke<ChangeRequestPage>("listChangeRequests", readContext(), { query: requestQuery });
   }, [applied]);
@@ -72,13 +59,15 @@ function ChangeRequestsQueue() {
   return (
     <div>
       <Panel title="Заявки на изменение">
+        <p className="dp-caption">
+          Заявка на изменение — предлагаемое изменение мастер-записи, проходящее согласование. Заявки по
+          конкретной записи открываются из её карточки.
+        </p>
         <div className="dp-filters">
           <Field label="Статус">
             <select
               value={filters.status}
-              onChange={(event) =>
-                setFilters({ ...filters, status: event.target.value as ChangeRequestStatus | "all" })
-              }
+              onChange={(event) => setFilters({ status: event.target.value as ChangeRequestStatus | "all" })}
             >
               {STATUS_OPTIONS.map((status) => (
                 <option key={status} value={status}>
@@ -87,13 +76,7 @@ function ChangeRequestsQueue() {
               ))}
             </select>
           </Field>
-          <Field label="ID сущности">
-            <input
-              value={filters.entityId}
-              onChange={(event) => setFilters({ ...filters, entityId: event.target.value })}
-            />
-          </Field>
-          <button className="dp-button" onClick={handleSearch}>
+          <button className="dp-button" type="button" onClick={handleSearch}>
             Найти
           </button>
         </div>
@@ -101,40 +84,53 @@ function ChangeRequestsQueue() {
         <QueryView state={query.state}>
           {(page) =>
             page.items.length === 0 ? (
-              <EmptyState message="Заявок не найдено" />
+              <EmptyState
+                title="Заявок нет"
+                message="По выбранному статусу заявок на изменение не найдено."
+                hint="Заявку можно создать из карточки мастер-записи."
+                actionHref="#/entities"
+                actionLabel="Открыть мастер-записи"
+              />
             ) : (
-              <table className="dp-table">
-                <thead>
-                  <tr>
-                    <th>ID</th>
-                    <th>Сущность</th>
-                    <th>Статус</th>
-                    <th>Баз. версия</th>
-                    <th>Причина</th>
-                    <th>Автор</th>
-                    <th>Создана</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {page.items.map((item) => (
-                    <tr
-                      key={item.changeRequestId}
-                      className="clickable"
-                      onClick={() => navigate(`/change-requests/${item.changeRequestId}`)}
-                    >
-                      <td>{shortId(item.changeRequestId)}</td>
-                      <td>{shortId(item.entityId)}</td>
-                      <td>
-                        <Badge tone={statusTone(item.status)}>{item.status}</Badge>
-                      </td>
-                      <td>{item.baseVersion}</td>
-                      <td>{item.reason}</td>
-                      <td>{item.requestedBy}</td>
-                      <td>{formatDateTime(item.createdAt)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+              <>
+                <div className="dp-table-scroll">
+                  <table className="dp-table">
+                    <thead>
+                      <tr>
+                        <th>Причина</th>
+                        <th>Статус</th>
+                        <th>Автор</th>
+                        <th>Баз. версия</th>
+                        <th>Создана</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {page.items.map((item) => (
+                        <tr
+                          key={item.changeRequestId}
+                          className="clickable"
+                          onClick={() => navigate(`/change-requests/${item.changeRequestId}`)}
+                        >
+                          <td>{item.reason}</td>
+                          <td>
+                            <Badge tone={statusTone(item.status)}>{label("changeRequestStatus", item.status)}</Badge>
+                          </td>
+                          <td>{item.requestedBy}</td>
+                          <td>{item.baseVersion}</td>
+                          <td>{formatDateTime(item.createdAt)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                <TechnicalDetails
+                  title="Технические сведения (ID заявок и сущностей)"
+                  entries={page.items.flatMap((item) => [
+                    { label: `Заявка · ${item.reason}`, value: item.changeRequestId },
+                    { label: `Сущность · ${item.reason}`, value: item.entityId },
+                  ])}
+                />
+              </>
             )
           }
         </QueryView>
