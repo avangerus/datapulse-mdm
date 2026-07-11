@@ -1,0 +1,213 @@
+// P2-I2 — production-like local staging lifecycle for DataPulse.
+//
+// One command brings up PostgreSQL 18 + backend + frontend + a REAL Keycloak OIDC
+// identity provider (its own store), with separated runtime/worker/admin DB
+// credentials, persistent volumes, health checks, dependency ordering, pinned
+// images and NO fallback/default passwords.
+//
+//   node tools/staging.mjs gen-secrets   # write a git-ignored deploy/.env (no values printed)
+//   node tools/staging.mjs up            # validate -> render realm -> compose up --wait -> bootstrap
+//   node tools/staging.mjs status        # compose ps + health
+//   node tools/staging.mjs health        # alias of status
+//   node tools/staging.mjs logs [svc]    # compose logs (follow) for a service or all
+//   node tools/staging.mjs down          # stop containers, KEEP data volumes
+//   node tools/staging.mjs reset --yes   # DESTRUCTIVE: remove staging volumes (staging project only)
+//   node tools/staging.mjs accept        # run the executable staging acceptance
+//
+// Everything is scoped to the fixed project name `datapulse-staging`, so reset can
+// never touch another compose stack. Local Docker/NAS global settings are never changed.
+
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync, chmodSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { homedir } from "node:os";
+import { fileURLToPath } from "node:url";
+import { spawnSync } from "node:child_process";
+
+const ROOT = resolve(import.meta.dirname, "..");
+const PROJECT = "datapulse-staging";
+// The local secrets file lives OUTSIDE the repository working tree: the frozen supply-chain
+// gate walks the whole tree and refuses any in-tree file that looks like it holds a secret, so
+// a real KEY=secret env file must not live under the repo. This keeps it genuinely local and
+// out of version control entirely. deploy/.env.example documents the variable names.
+export const ENV_FILE = process.env.DATAPULSE_STAGING_ENV || join(homedir(), ".datapulse", "staging.env");
+const RENDER_DIR = join(ROOT, "deploy", "staging", ".rendered", "keycloak-import");
+const REALM_TEMPLATE = join(ROOT, "deploy", "staging", "keycloak", "datapulse-realm.template.json");
+const COMPOSE_FILES = ["-f", join(ROOT, "deploy", "compose.yaml"), "-f", join(ROOT, "deploy", "compose.staging.yaml")];
+
+// Fixed staging constant (not a secret): the in-network issuer every token carries and the
+// resource server validates. Injected so the base compose file's ${OIDC_ISSUER_URI:?} interpolates.
+const OIDC_ISSUER_URI = "http://keycloak:8080/realms/datapulse";
+
+// Secrets that must be present. The DB secrets (+ keycloak store) must be mutually DISTINCT.
+const SECRET_VARS = [
+  "POSTGRES_PASSWORD", "APP_DB_PASSWORD", "APP_WORKER_DB_PASSWORD", "APP_ADMIN_DB_PASSWORD",
+  "KEYCLOAK_DB_PASSWORD", "KC_BOOTSTRAP_ADMIN_PASSWORD",
+  "INGEST_USER_PASSWORD", "REVIEWER_USER_PASSWORD", "EXECUTOR_USER_PASSWORD", "TENANT2_USER_PASSWORD",
+];
+const DISTINCT_VARS = ["POSTGRES_PASSWORD", "APP_DB_PASSWORD", "APP_WORKER_DB_PASSWORD", "APP_ADMIN_DB_PASSWORD", "KEYCLOAK_DB_PASSWORD"];
+const REALM_PLACEHOLDERS = {
+  __INGEST_USER_PASSWORD__: "INGEST_USER_PASSWORD",
+  __REVIEWER_USER_PASSWORD__: "REVIEWER_USER_PASSWORD",
+  __EXECUTOR_USER_PASSWORD__: "EXECUTOR_USER_PASSWORD",
+  __TENANT2_USER_PASSWORD__: "TENANT2_USER_PASSWORD",
+};
+
+// Reproducible staging identities (mirror deploy/staging/keycloak/datapulse-realm.template.json).
+export const STAGING = {
+  tenant1: "11111111-1111-1111-1111-111111111111",
+  tenant2: "22222222-2222-2222-2222-222222222222",
+  ingestSub: "10000000-0000-0000-0000-000000000001",
+  reviewerSub: "10000000-0000-0000-0000-000000000002",
+  executorSub: "10000000-0000-0000-0000-000000000003",
+  tenant2Sub: "20000000-0000-0000-0000-000000000001",
+};
+
+function die(message) { process.stderr.write(`[staging] ERROR: ${message}\n`); process.exit(1); }
+function log(message) { process.stdout.write(`[staging] ${message}\n`); }
+
+export function parseEnvFile(path) {
+  const out = {};
+  for (const line of readFileSync(path, "utf8").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq === -1) continue;
+    out[trimmed.slice(0, eq).trim()] = trimmed.slice(eq + 1);
+  }
+  return out;
+}
+
+// Fail-fast: every secret present and non-empty; the DB/store secrets mutually distinct.
+function loadValidatedEnv() {
+  if (!existsSync(ENV_FILE)) {
+    die(`missing ${ENV_FILE}. Run: node tools/staging.mjs gen-secrets (then review deploy/.env.example).`);
+  }
+  const env = parseEnvFile(ENV_FILE);
+  const missing = SECRET_VARS.filter((name) => !env[name] || env[name].trim() === "");
+  if (missing.length) die(`deploy/.env is missing or has empty values for: ${missing.join(", ")}`);
+  const seen = new Map();
+  for (const name of DISTINCT_VARS) {
+    const value = env[name];
+    if (seen.has(value)) die(`secrets ${seen.get(value)} and ${name} are IDENTICAL — each least-privilege identity needs its own secret`);
+    seen.set(value, name);
+  }
+  if (!env.KC_BOOTSTRAP_ADMIN_USERNAME) env.KC_BOOTSTRAP_ADMIN_USERNAME = "admin";
+  return env;
+}
+
+function composeEnv(env) {
+  return { ...process.env, ...env, OIDC_ISSUER_URI };
+}
+
+function compose(env, args, opts = {}) {
+  return spawnSync("docker", ["compose", "-p", PROJECT, ...COMPOSE_FILES, ...args], {
+    stdio: opts.capture ? "pipe" : "inherit", cwd: ROOT, env: composeEnv(env), encoding: "utf8", ...opts,
+  });
+}
+
+function renderRealm(env) {
+  let realm = readFileSync(REALM_TEMPLATE, "utf8");
+  for (const [placeholder, varName] of Object.entries(REALM_PLACEHOLDERS)) {
+    realm = realm.split(placeholder).join(env[varName]);
+  }
+  if (realm.includes("__") && /__[A-Z_]+__/.test(realm)) die("realm template still has unreplaced placeholders");
+  rmSync(resolve(RENDER_DIR, ".."), { recursive: true, force: true });
+  mkdirSync(RENDER_DIR, { recursive: true });
+  const target = join(RENDER_DIR, "datapulse-realm.json");
+  writeFileSync(target, realm, "utf8");
+  try { chmodSync(target, 0o600); } catch { /* windows best-effort */ }
+}
+
+function genSecrets() {
+  if (existsSync(ENV_FILE)) die(`${ENV_FILE} already exists — refusing to overwrite. Delete it first if you really mean to.`);
+  mkdirSync(dirname(ENV_FILE), { recursive: true });
+  const secret = () => randomBytes(24).toString("base64url");
+  const lines = [
+    "# Local staging secrets — generated by tools/staging.mjs gen-secrets. DO NOT COMMIT.",
+    "KC_BOOTSTRAP_ADMIN_USERNAME=admin",
+    ...SECRET_VARS.map((name) => `${name}=${secret()}`),
+  ];
+  writeFileSync(ENV_FILE, lines.join("\n") + "\n", "utf8");
+  try { chmodSync(ENV_FILE, 0o600); } catch { /* windows best-effort */ }
+  log(`wrote ${SECRET_VARS.length} secrets to deploy/.env (values not printed). Variables: ${SECRET_VARS.join(", ")}`);
+}
+
+// Bootstrap the DB-authoritative role binding the SoD acceptance needs: bind the staging
+// reviewer's OIDC subject to data_steward in tenant 1, via the app_admin login (app_runtime
+// cannot write actor_role_binding). Idempotent — safe to re-run.
+function bootstrapRoleBindings(env) {
+  const sql = [
+    `SET datapulse.tenant_id = '${STAGING.tenant1}';`,
+    `SET datapulse.actor_id = 'staging-role-admin';`,
+    `SELECT mdm_api.grant_actor_role('${STAGING.tenant1}'::uuid, 'staging-role-admin',`,
+    `  gen_random_uuid(), gen_random_uuid(), gen_random_uuid(),`,
+    `  '${STAGING.reviewerSub}', 'data_steward', 'P2-I2 staging bootstrap: reviewer is a data steward');`,
+  ].join(" ");
+  const result = compose(env, ["exec", "-T", "database", "psql", "-v", "ON_ERROR_STOP=1",
+    "-U", "app_admin", "-d", "datapulse", "-c", sql], { capture: true });
+  if (result.status !== 0) die(`role-binding bootstrap failed: ${(result.stdout || "") + (result.stderr || "")}`);
+  log("bootstrap: reviewer subject bound to data_steward (tenant 1) via app_admin");
+}
+
+function up() {
+  const env = loadValidatedEnv();
+  renderRealm(env);
+  log("starting staging stack (this builds images and waits for health)...");
+  const result = compose(env, ["up", "-d", "--build", "--wait", "--wait-timeout", "300"]);
+  if (result.status !== 0) die("compose up did not become healthy; see logs: node tools/staging.mjs logs");
+  bootstrapRoleBindings(env);
+  status();
+  log("staging is up. Keycloak: http://localhost:8081  |  App/UI: http://localhost:8080  |  API: http://localhost:8080/api/v1");
+}
+
+function status() {
+  const env = loadValidatedEnv();
+  compose(env, ["ps", "--format", "table {{.Service}}\t{{.Status}}\t{{.Ports}}"]);
+}
+
+function logs(service) {
+  const env = loadValidatedEnv();
+  compose(env, ["logs", "--tail", "200", "-f", ...(service ? [service] : [])]);
+}
+
+function down() {
+  const env = loadValidatedEnv();
+  log("stopping staging containers (data volumes are PRESERVED)...");
+  compose(env, ["down", "--remove-orphans"]);
+}
+
+function reset(argv) {
+  if (!argv.includes("--yes")) {
+    log("reset is DESTRUCTIVE: it removes the staging data volumes (application DB + Keycloak store).");
+    log(`It is scoped to the '${PROJECT}' project ONLY and touches no other stack.`);
+    die("refusing to proceed without explicit confirmation. Re-run: node tools/staging.mjs reset --yes");
+  }
+  const env = loadValidatedEnv();
+  log(`removing '${PROJECT}' containers AND volumes (confirmed)...`);
+  compose(env, ["down", "-v", "--remove-orphans"]);
+  rmSync(resolve(RENDER_DIR, ".."), { recursive: true, force: true });
+}
+
+function accept() {
+  const result = spawnSync(process.execPath, [join(ROOT, "tools", "staging-acceptance.mjs")], { stdio: "inherit", cwd: ROOT });
+  process.exit(result.status ?? 1);
+}
+
+// Only dispatch the CLI when run directly; importing this module (e.g. from the acceptance
+// harness to reuse ENV_FILE / STAGING / parseEnvFile) must have no side effects.
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const [cmd, ...rest] = process.argv.slice(2);
+  switch (cmd) {
+    case "gen-secrets": genSecrets(); break;
+    case "up": up(); break;
+    case "status": case "health": status(); break;
+    case "logs": logs(rest[0]); break;
+    case "down": down(); break;
+    case "reset": reset(rest); break;
+    case "accept": accept(); break;
+    default:
+      process.stdout.write("usage: node tools/staging.mjs <gen-secrets|up|status|health|logs [svc]|down|reset --yes|accept>\n");
+      process.exit(cmd ? 1 : 0);
+  }
+}

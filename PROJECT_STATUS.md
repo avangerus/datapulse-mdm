@@ -6,13 +6,16 @@
 
 ## Текущая координата
 
-- Текущий этап: `P1-CLOSEOUT` — фундамент Phase 1 закрыт.
-- Зафиксированный baseline: `fd2529c` — reviewed poka-yoke bundle активирован.
-- Состояние: DB/API-инварианты, upgrade safety, executable probes, E2E и локальные
-  механические gates готовы.
-- Следующая итерация: `P2-I1` — внешняя защита репозитория и CI.
-- До production: staging, эксплуатационная готовность, NFR/security, UAT/pilot,
-  Release Candidate и контролируемый rollout.
+- Текущий этап: `P2-I2` — production-like local staging закрыт (DONE).
+- Зафиксированный baseline: `fd2529c` — reviewed poka-yoke bundle активирован; поверх него
+  P2-I2 добавил воспроизводимый локальный staging (реальный Keycloak OIDC, раздельные DB-роли
+  runtime/worker/admin, persistent volumes, executable acceptance) без изменения frozen-артефактов.
+- Состояние: DB/API-инварианты, upgrade safety, executable probes, E2E, локальные механические
+  gates и production-like staging готовы.
+- `P2-I1` — PARTIAL/DEFERRED: Synology Git Server даёт только bare git (нет PR/required CI).
+- Следующая итерация: `P2-I3` — operations readiness (метрики, логи, алерты, backup/restore, runbooks).
+- До production: эксплуатационная готовность, NFR/security, UAT/pilot, Release Candidate и
+  контролируемый rollout.
 
 ## Как именуем работу
 
@@ -42,8 +45,8 @@ Exit gate: ...
 | Координата | Цель | Критерий выхода | Статус |
 |---|---|---|---|
 | `P1-CLOSEOUT` | MDM foundation и poka-yoke | V0001–V0017, probes, upgrade, E2E и установленный full-gate зелёные | DONE |
-| `P2-I1` | Внешняя защита репозитория | Protected `master`, no force-push, CODEOWNERS и все CI jobs required | NEXT |
-| `P2-I2` | Production-like staging | Реальные IdP/DB roles/secrets; deploy, migrate, smoke и E2E воспроизводимы | PLANNED |
+| `P2-I1` | Внешняя защита репозитория | Protected `master`, no force-push, CODEOWNERS и все CI jobs required | PARTIAL/DEFERRED |
+| `P2-I2` | Production-like staging | Реальные IdP/DB roles/secrets; deploy, migrate, smoke и E2E воспроизводимы | DONE |
 | `P2-I3` | Operations readiness | Метрики, логи, алерты, backup/restore и проверенные runbooks | PLANNED |
 | `P2-I4` | NFR и security | Load/soak, concurrency, tenant penetration, dependency/license checks | PLANNED |
 | `P3-I1` | UAT и пилот | Реальная модель и данные; бизнес-сценарии приняты пилотной группой | PLANNED |
@@ -51,20 +54,57 @@ Exit gate: ...
 | `P3-I3` | Production rollout | Backup, миграция, canary, go/no-go и проверенный rollback | PLANNED |
 | `P4-I1` | Post-release stabilization | 24–72 часа наблюдения, triage и подтверждённые SLO | PLANNED |
 
-## Ближайшая итерация: P2-I1
+## P2-I1 — PARTIAL/DEFERRED
 
-Цель: сделать удалённую ветку, а не локальную рабочую копию, окончательным
-источником истины.
+Цель была: сделать удалённую ветку, а не локальную рабочую копию, окончательным
+источником истины (protected `master`, PR, required CI, CODEOWNERS-gating).
 
-Exit gate:
+Фактический remote — Synology Git Server по
+`ssh://mike@192.168.1.4/volume1/homes/mike/repos/datapulse.git`, используемый ТОЛЬКО как
+bare Git Server. Он **не** предоставляет pull requests, branch protection UI или required
+status checks, поэтому части exit gate, зависящие от PR/CI на стороне сервера, невыполнимы
+на текущей инфраструктуре.
 
-1. `master` защищён от прямого push и force-push.
-2. Изменения проходят через pull request.
-3. CODEOWNERS review обязателен для migrations, gates, probes, CI и contracts.
-4. Все jobs из `.github/workflows/quality-gates.yml` являются required checks.
-5. CI secrets разделены для runtime, worker и admin и не хранятся в репозитории.
-6. Тестовый pull request с намеренно сломанной миграцией и probe действительно
-   не может быть смержен.
+- Выполнимо/действует: force-push и delete `master` запрещены (server-side hook/конфигурация);
+  CODEOWNERS и `.github/workflows/quality-gates.yml` присутствуют в репозитории; локальный
+  установленный poka-yoke (pre-tool/stop-gate) enforced.
+- Отложено (DEFERRED): PR-обязательность, required-checks gating и «сломанный PR не мержится»
+  требуют GitHub/GitLab-класса сервера либо self-hosted CI — вне возможностей Synology bare git.
+
+Статус: `PARTIAL/DEFERRED`. Возобновить при появлении PR/CI-совместимого remote.
+
+## P2-I2 — Production-like local staging (DONE)
+
+Exit gate исполнен полностью и воспроизводимо на Docker Desktop (все вычисления/контейнеры
+локальные; NAS не задействован):
+
+1. PostgreSQL 18, backend, frontend — pinned images, healthchecks, dependency ordering,
+   persistent volumes (`deploy/compose.yaml` + `deploy/compose.staging.yaml`).
+2. Реальный OIDC через локальный Keycloak (`quay.io/keycloak/keycloak:26.0`, собственный
+   `keycloak-db`), стабильный in-network issuer `http://keycloak:8080/realms/datapulse`;
+   backend валидирует RS256-подпись против живого JWKS — не тестовый JWT stub.
+3. Раздельные DB-креды: `app_runtime` / `app_worker` / `app_admin`, каждый со своим секретом
+   (Z999 mandatory+distinct); no fallback/default password.
+4. Config-mgmt: `deploy/.env.example` (только имена), реальные значения — в git-ignored env
+   ВНЕ дерева репозитория; `tools/staging.mjs gen-secrets` (значения не печатаются) + fail-fast
+   на отсутствующих/совпадающих секретах.
+5. Lifecycle: `tools/staging.mjs up|status|health|logs|down|reset` (down сохраняет данные;
+   reset destructive, требует `--yes`, ограничен project `datapulse-staging`).
+6. Bootstrap: чистая БД применяет V0001–V0017; IdP realm/client/scopes/users создаются из
+   `deploy/staging/keycloak/datapulse-realm.template.json`; reviewer-subject привязан к
+   `data_steward` через `app_admin`.
+7. Executable staging acceptance (`tools/staging-acceptance.mjs`) — **7/7 PASS** живьём:
+   unauthenticated→401; real Keycloak JWT (RS256 против JWKS)→разрешённый вызов; tenant
+   isolation; ingestion→matching→golden; independent approval + SoD rejection; restart
+   контейнеров сохраняет данные; `app_runtime` не может исполнять worker/admin функции (42501).
+8. Последовательно: staging acceptance (7/7) → `node tools/full-gate.mjs` (ALL QUALITY GATES
+   PASSED, 226s; probes V15 17/17 + V16 4/4, UPGRADE-PROBE 10/10, E2E PHASE 1 PASSED).
+
+Статус: `DONE`.
+
+## Следующая итерация: P2-I3 (operations readiness)
+
+Метрики, логи, алерты, backup/restore и проверенные runbooks.
 
 ## Правило завершения итерации
 

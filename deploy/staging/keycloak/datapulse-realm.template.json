@@ -1,0 +1,137 @@
+{
+  "realm": "datapulse",
+  "enabled": true,
+  "sslRequired": "none",
+  "accessTokenLifespan": 1800,
+  "registrationAllowed": false,
+  "loginWithEmailAllowed": false,
+  "attributes": {
+    "userProfileEnabled": "false"
+  },
+  "clientScopes": [
+    {
+      "name": "mdm:read",
+      "protocol": "openid-connect",
+      "attributes": { "include.in.token.scope": "true", "display.on.consent.screen": "false" }
+    },
+    {
+      "name": "mdm:ingest",
+      "protocol": "openid-connect",
+      "attributes": { "include.in.token.scope": "true", "display.on.consent.screen": "false" }
+    },
+    {
+      "name": "mdm:steward",
+      "protocol": "openid-connect",
+      "attributes": { "include.in.token.scope": "true", "display.on.consent.screen": "false" }
+    },
+    {
+      "name": "mdm:change",
+      "protocol": "openid-connect",
+      "attributes": { "include.in.token.scope": "true", "display.on.consent.screen": "false" }
+    },
+    {
+      "name": "mdm:model",
+      "protocol": "openid-connect",
+      "attributes": { "include.in.token.scope": "true", "display.on.consent.screen": "false" }
+    },
+    {
+      "name": "datapulse-tenant",
+      "protocol": "openid-connect",
+      "attributes": { "include.in.token.scope": "false", "display.on.consent.screen": "false" },
+      "protocolMappers": [
+        {
+          "name": "tenant_id",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-attribute-mapper",
+          "consentRequired": false,
+          "config": {
+            "user.attribute": "tenant_id",
+            "claim.name": "tenant_id",
+            "jsonType.label": "String",
+            "id.token.claim": "true",
+            "access.token.claim": "true",
+            "userinfo.token.claim": "false"
+          }
+        },
+        {
+          "name": "sub",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-sub-mapper",
+          "consentRequired": false,
+          "config": {
+            "access.token.claim": "true",
+            "id.token.claim": "true",
+            "userinfo.token.claim": "true"
+          }
+        }
+      ]
+    }
+  ],
+  "clients": [
+    {
+      "clientId": "datapulse-staging",
+      "name": "DataPulse staging acceptance client",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": true,
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": true,
+      "serviceAccountsEnabled": false,
+      "fullScopeAllowed": false,
+      "redirectUris": [],
+      "webOrigins": [],
+      "defaultClientScopes": ["mdm:read", "mdm:ingest", "mdm:steward", "mdm:change", "mdm:model", "datapulse-tenant"],
+      "optionalClientScopes": []
+    }
+  ],
+  "users": [
+    {
+      "id": "10000000-0000-0000-0000-000000000001",
+      "username": "ingest-user",
+      "enabled": true,
+      "emailVerified": true,
+      "email": "ingest-user@staging.local",
+      "firstName": "Ingest",
+      "lastName": "User",
+      "requiredActions": [],
+      "attributes": { "tenant_id": ["11111111-1111-1111-1111-111111111111"] },
+      "credentials": [{ "type": "password", "value": "__INGEST_USER_PASSWORD__", "temporary": false }]
+    },
+    {
+      "id": "10000000-0000-0000-0000-000000000002",
+      "username": "reviewer-user",
+      "enabled": true,
+      "emailVerified": true,
+      "email": "reviewer-user@staging.local",
+      "firstName": "Reviewer",
+      "lastName": "User",
+      "requiredActions": [],
+      "attributes": { "tenant_id": ["11111111-1111-1111-1111-111111111111"] },
+      "credentials": [{ "type": "password", "value": "__REVIEWER_USER_PASSWORD__", "temporary": false }]
+    },
+    {
+      "id": "10000000-0000-0000-0000-000000000003",
+      "username": "executor-user",
+      "enabled": true,
+      "emailVerified": true,
+      "email": "executor-user@staging.local",
+      "firstName": "Executor",
+      "lastName": "User",
+      "requiredActions": [],
+      "attributes": { "tenant_id": ["11111111-1111-1111-1111-111111111111"] },
+      "credentials": [{ "type": "password", "value": "__EXECUTOR_USER_PASSWORD__", "temporary": false }]
+    },
+    {
+      "id": "20000000-0000-0000-0000-000000000001",
+      "username": "tenant2-user",
+      "enabled": true,
+      "emailVerified": true,
+      "email": "tenant2-user@staging.local",
+      "firstName": "Tenant2",
+      "lastName": "User",
+      "requiredActions": [],
+      "attributes": { "tenant_id": ["22222222-2222-2222-2222-222222222222"] },
+      "credentials": [{ "type": "password", "value": "__TENANT2_USER_PASSWORD__", "temporary": false }]
+    }
+  ]
+}

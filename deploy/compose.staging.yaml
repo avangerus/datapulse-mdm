@@ -1,0 +1,84 @@
+# Production-like local staging overlay (P2-I2). Compose it on top of the base file and
+# ALWAYS with an explicit staging project name so reset/teardown can never touch another
+# stack:  docker compose -p datapulse-staging -f deploy/compose.yaml -f deploy/compose.staging.yaml ...
+# Driven by tools/staging.mjs, which fail-fast-validates the local ignored deploy/.env first.
+services:
+  # Dedicated PostgreSQL for the IdP (Keycloak) — its own store, own volume, own credentials,
+  # separate from the application database. Production-like: the IdP does not share the app DB.
+  keycloak-db:
+    image: postgres:18.4-alpine3.23
+    environment:
+      POSTGRES_DB: keycloak
+      POSTGRES_USER: keycloak
+      POSTGRES_PASSWORD: ${KEYCLOAK_DB_PASSWORD:?KEYCLOAK_DB_PASSWORD is required}
+    volumes:
+      - keycloak-db-data:/var/lib/postgresql
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid
+      - /run/postgresql:size=16m,noexec,nosuid
+    user: "999:999"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U keycloak -d keycloak"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    networks: [backend]
+    restart: unless-stopped
+
+  # Real OpenID Connect identity provider. The issuer is pinned to the in-network URL so every
+  # token's `iss` is stable regardless of whether the caller reaches Keycloak via the host port
+  # or the compose network; the application (also on the backend network) validates that exact
+  # issuer and fetches its JWKS from it.
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.0
+    command: ["start", "--import-realm", "--optimized=false"]
+    environment:
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://keycloak-db:5432/keycloak
+      KC_DB_USERNAME: keycloak
+      KC_DB_PASSWORD: ${KEYCLOAK_DB_PASSWORD:?KEYCLOAK_DB_PASSWORD is required}
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${KC_BOOTSTRAP_ADMIN_USERNAME:?KC_BOOTSTRAP_ADMIN_USERNAME is required}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KC_BOOTSTRAP_ADMIN_PASSWORD:?KC_BOOTSTRAP_ADMIN_PASSWORD is required}
+      KC_HTTP_ENABLED: "true"
+      KC_HOSTNAME: http://keycloak:8080
+      KC_HOSTNAME_STRICT: "false"
+      KC_HEALTH_ENABLED: "true"
+      KC_HTTP_MANAGEMENT_PORT: "9000"
+      KC_CACHE: local
+    volumes:
+      - ./staging/.rendered/keycloak-import:/opt/keycloak/data/import:ro
+    depends_on:
+      keycloak-db:
+        condition: service_healthy
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/localhost/9000; printf 'GET /health/ready HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3; grep -q '\"status\": \"UP\"' <&3"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 60s
+    ports:
+      - "127.0.0.1:8081:8080"
+    networks: [backend, edge]
+    restart: unless-stopped
+
+  application:
+    environment:
+      # Real OIDC: validate tokens issued by the local Keycloak realm; the in-network issuer URL
+      # matches every token's `iss` and is where the resource server fetches the JWKS.
+      OIDC_ISSUER_URI: http://keycloak:8080/realms/datapulse
+      PIPELINE_ENABLED: "true"
+      PIPELINE_POLL_INTERVAL_MS: "1000"
+      SOURCE_PRIORITY: "crm,erp"
+    depends_on:
+      database:
+        condition: service_healthy
+      keycloak:
+        condition: service_healthy
+
+volumes:
+  keycloak-db-data: {}
