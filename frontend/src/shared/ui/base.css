@@ -253,3 +253,261 @@ code {
     grid-template-columns: 1fr;
   }
 }
+
+/* Accessibility: visible keyboard focus everywhere. */
+a:focus-visible,
+button:focus-visible,
+select:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+summary:focus-visible {
+  outline: 2px solid var(--dp-accent);
+  outline-offset: 2px;
+}
+
+/* Tables never force the page to overflow: they scroll inside their own container. */
+.dp-table-scroll {
+  overflow-x: auto;
+  width: 100%;
+}
+
+.dp-caption {
+  color: var(--dp-muted);
+  font-size: 13px;
+  margin: -4px 0 12px;
+}
+
+.dp-empty-title {
+  font-weight: 600;
+  color: var(--dp-text);
+  margin-bottom: 6px;
+}
+
+.dp-empty-hint {
+  margin-top: 6px;
+}
+
+.dp-empty-actions {
+  justify-content: center;
+  margin-top: 12px;
+}
+
+.dp-req {
+  color: var(--dp-danger);
+}
+
+.dp-field-error {
+  color: var(--dp-danger);
+  font-size: 12px;
+}
+
+.dp-field-hint {
+  color: var(--dp-muted);
+  font-size: 12px;
+}
+
+.dp-field input[aria-invalid="true"],
+.dp-field textarea[aria-invalid="true"] {
+  border-color: var(--dp-danger);
+}
+
+/* Technical details (UUIDs / codes) hidden from the primary reading flow. */
+.dp-tech {
+  margin-top: 12px;
+  border: 1px solid var(--dp-border);
+  border-radius: 8px;
+  padding: 8px 12px;
+  background: var(--dp-bg);
+}
+
+.dp-tech summary {
+  cursor: pointer;
+  color: var(--dp-muted);
+  font-size: 13px;
+}
+
+.dp-tech-list {
+  margin: 10px 0 0;
+  display: grid;
+  gap: 8px;
+}
+
+.dp-tech-row {
+  display: grid;
+  grid-template-columns: minmax(120px, 220px) 1fr;
+  gap: 8px;
+  align-items: start;
+}
+
+.dp-tech-row dt {
+  color: var(--dp-muted);
+  font-size: 13px;
+}
+
+.dp-tech-row dd {
+  margin: 0;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+  word-break: break-all;
+}
+
+@media (max-width: 640px) {
+  .dp-tech-row {
+    grid-template-columns: 1fr;
+  }
+}
+
+.dp-copy {
+  border: 1px solid var(--dp-border);
+  background: var(--dp-surface);
+  color: var(--dp-accent);
+  border-radius: 6px;
+  padding: 2px 8px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+/* Term hints and glossary. */
+.dp-term {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.dp-term-toggle {
+  border: 1px solid var(--dp-border);
+  background: var(--dp-surface);
+  color: var(--dp-accent);
+  border-radius: 999px;
+  width: 18px;
+  height: 18px;
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0;
+}
+
+.dp-term-tip {
+  display: block;
+  margin-top: 6px;
+  padding: 8px 10px;
+  background: var(--dp-bg);
+  border: 1px solid var(--dp-border);
+  border-radius: 8px;
+  font-size: 13px;
+  color: var(--dp-text);
+}
+
+.dp-glossary,
+.dp-tech-list {
+  margin: 0;
+}
+
+.dp-glossary-row {
+  display: grid;
+  grid-template-columns: minmax(140px, 220px) 1fr;
+  gap: 8px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--dp-border);
+}
+
+.dp-glossary-row:last-child {
+  border-bottom: none;
+}
+
+.dp-glossary-row dt {
+  font-weight: 600;
+}
+
+.dp-glossary-row dd {
+  margin: 0;
+  color: var(--dp-muted);
+}
+
+@media (max-width: 640px) {
+  .dp-glossary-row {
+    grid-template-columns: 1fr;
+    gap: 2px;
+  }
+}
+
+/* Overview: data-path steps and metric cards. */
+.dp-flow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: stretch;
+}
+
+.dp-flow-step {
+  flex: 1 1 140px;
+  min-width: 140px;
+  border: 1px solid var(--dp-border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: var(--dp-bg);
+  position: relative;
+}
+
+.dp-flow-step .dp-flow-name {
+  font-weight: 600;
+  font-size: 14px;
+}
+
+.dp-flow-step .dp-flow-hint {
+  color: var(--dp-muted);
+  font-size: 12px;
+  margin-top: 4px;
+}
+
+.dp-flow-arrow {
+  align-self: center;
+  color: var(--dp-muted);
+}
+
+.dp-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: 12px;
+}
+
+.dp-metric {
+  border: 1px solid var(--dp-border);
+  border-radius: 8px;
+  padding: 12px 14px;
+  background: var(--dp-bg);
+}
+
+.dp-metric .dp-metric-value {
+  font-size: 22px;
+  font-weight: 700;
+}
+
+.dp-metric .dp-metric-label {
+  color: var(--dp-muted);
+  font-size: 13px;
+  margin-top: 4px;
+}
+
+.dp-metric .dp-metric-note {
+  color: var(--dp-muted);
+  font-size: 12px;
+  margin-top: 6px;
+}
+
+.dp-kv {
+  display: grid;
+  grid-template-columns: minmax(120px, 200px) 1fr;
+  gap: 6px 12px;
+  font-size: 14px;
+}
+
+.dp-kv dt {
+  color: var(--dp-muted);
+}
+
+.dp-kv dd {
+  margin: 0;
+}

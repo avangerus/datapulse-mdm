@@ -4,7 +4,17 @@ import { invoke, invokeWithMeta } from "../../platform/http";
 import { mutationContext, readContext } from "../../platform/session";
 import type { AcceptedCommand, ChangeRequestDetail as ChangeRequestDetailData } from "../../shared/api-types";
 import { useApiMutation, useApiQuery } from "../../shared/use-api";
-import { Badge, EmptyState, Field, MutationStatus, Panel, QueryView, statusTone } from "../../shared/ui/primitives";
+import { label } from "../../shared/i18n";
+import {
+  Badge,
+  EmptyState,
+  MutationStatus,
+  Panel,
+  QueryView,
+  ReasonField,
+  TechnicalDetails,
+  statusTone,
+} from "../../shared/ui/primitives";
 import { formatDateTime, formatValue } from "../../shared/format";
 
 export type ChangeRequestDetailProps = Readonly<{ changeRequestId: string }>;
@@ -68,8 +78,9 @@ export function ChangeRequestDetail(props: ChangeRequestDetailProps) {
             <>
               <Panel title="Свойства заявки">
                 <div className="dp-meta">
-                  <Badge tone={statusTone(detail.status)}>{detail.status}</Badge> Базовая версия: {detail.baseVersion} ·
-                  Автор: {detail.requestedBy} · Создана: {formatDateTime(detail.createdAt)}
+                  <Badge tone={statusTone(detail.status)}>{label("changeRequestStatus", detail.status)}</Badge> Базовая
+                  версия: {detail.baseVersion} · Автор: {detail.requestedBy} · Создана:{" "}
+                  {formatDateTime(detail.createdAt)}
                 </div>
                 {detail.decidedBy === undefined && detail.decidedAt === undefined ? null : (
                   <div className="dp-meta">
@@ -77,6 +88,12 @@ export function ChangeRequestDetail(props: ChangeRequestDetailProps) {
                   </div>
                 )}
                 <div className="dp-meta">Причина: {detail.reason}</div>
+                <TechnicalDetails
+                  entries={[
+                    { label: "changeRequestId", value: detail.changeRequestId },
+                    { label: "entityId", value: detail.entityId },
+                  ]}
+                />
               </Panel>
 
               <Panel title="Изменения">
@@ -94,7 +111,7 @@ export function ChangeRequestDetail(props: ChangeRequestDetailProps) {
                     <tbody>
                       {detail.changes.map((change, index) => (
                         <tr key={`${change.path}-${index}`}>
-                          <td>{change.op}</td>
+                          <td>{label("patchOp", change.op)}</td>
                           <td>{change.path}</td>
                           <td>{formatValue(change.value)}</td>
                         </tr>
@@ -115,9 +132,7 @@ export function ChangeRequestDetail(props: ChangeRequestDetailProps) {
                   ) : null}
                   {detail.status === "submitted" ? (
                     <>
-                      <Field label="Причина решения">
-                        <textarea value={reason} rows={3} onChange={(event) => setReason(event.target.value)} />
-                      </Field>
+                      <ReasonField label="Причина решения" value={reason} onChange={setReason} rows={3} />
                       <div className="dp-actions">
                         <button className="dp-button" disabled={!canDecide || busy} onClick={() => handle("approve")}>
                           Согласовать

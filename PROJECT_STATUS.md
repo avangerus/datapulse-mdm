@@ -6,14 +6,15 @@
 
 ## Текущая координата
 
-- Текущий этап: `P2-I2` — production-like local staging закрыт (DONE).
-- Зафиксированный baseline: `fd2529c` — reviewed poka-yoke bundle активирован; поверх него
-  P2-I2 добавил воспроизводимый локальный staging (реальный Keycloak OIDC, раздельные DB-роли
-  runtime/worker/admin, persistent volumes, executable acceptance) без изменения frozen-артефактов.
+- Текущий этап: `P2-I3` — Product UX и onboarding закрыт (DONE).
+- Зафиксированный baseline: `fd2529c` — reviewed poka-yoke bundle активирован; поверх него P2-I2
+  добавил воспроизводимый локальный staging, а P2-I3 — русскоязычное рабочее место MDM (Обзор,
+  понятная навигация, выбор вместо ручного ввода UUID, объяснение терминов, browser acceptance),
+  без изменения frozen-артефактов.
 - Состояние: DB/API-инварианты, upgrade safety, executable probes, E2E, локальные механические
-  gates и production-like staging готовы.
+  gates, production-like staging и понятный русскоязычный UI готовы.
 - `P2-I1` — PARTIAL/DEFERRED: Synology Git Server даёт только bare git (нет PR/required CI).
-- Следующая итерация: `P2-I3` — operations readiness (метрики, логи, алерты, backup/restore, runbooks).
+- Следующая итерация: `P2-I4` — operations readiness (метрики, логи, алерты, backup/restore, runbooks).
 - До production: эксплуатационная готовность, NFR/security, UAT/pilot, Release Candidate и
   контролируемый rollout.
 
@@ -47,8 +48,9 @@ Exit gate: ...
 | `P1-CLOSEOUT` | MDM foundation и poka-yoke | V0001–V0017, probes, upgrade, E2E и установленный full-gate зелёные | DONE |
 | `P2-I1` | Внешняя защита репозитория | Protected `master`, no force-push, CODEOWNERS и все CI jobs required | PARTIAL/DEFERRED |
 | `P2-I2` | Production-like staging | Реальные IdP/DB roles/secrets; deploy, migrate, smoke и E2E воспроизводимы | DONE |
-| `P2-I3` | Operations readiness | Метрики, логи, алерты, backup/restore и проверенные runbooks | PLANNED |
-| `P2-I4` | NFR и security | Load/soak, concurrency, tenant penetration, dependency/license checks | PLANNED |
+| `P2-I3` | Product UX и onboarding | Русское рабочее место MDM: Обзор, навигация, выбор вместо UUID, объяснения, browser acceptance | DONE |
+| `P2-I4` | Operations readiness | Метрики, логи, алерты, backup/restore и проверенные runbooks | PLANNED |
+| `P2-I5` | NFR и security | Load/soak, concurrency, tenant penetration, dependency/license checks | PLANNED |
 | `P3-I1` | UAT и пилот | Реальная модель и данные; бизнес-сценарии приняты пилотной группой | PLANNED |
 | `P3-I2` | Release Candidate | Freeze, tag `v0.1.0-rc.1`, SBOM, pinned/signed images, upgrade rehearsal | PLANNED |
 | `P3-I3` | Production rollout | Backup, миграция, canary, go/no-go и проверенный rollback | PLANNED |
@@ -102,7 +104,56 @@ Exit gate исполнен полностью и воспроизводимо н
 
 Статус: `DONE`.
 
-## Следующая итерация: P2-I3 (operations readiness)
+## P2-I3 — Product UX и onboarding (DONE)
+
+Техническая оболочка над API превращена в понятное русскоязычное рабочее место MDM. Реализовано
+строго поверх РЕАЛЬНО поддержанных API — без фиктивных кнопок и mock-операций:
+
+1. Полностью русская терминология: центральный словарь `frontend/src/shared/i18n.ts` переводит
+   внутренние enum-коды (статусы, решения, серьёзность, тип связи, операции патча) в русские
+   подписи; исходные коды остаются в раскрываемом блоке «Технические сведения».
+2. Главная «Обзор» (маршрут по умолчанию): описание MDM, визуальный путь данных
+   (Источник → Загрузка → Сопоставление → Мастер-запись → Качество → Согласование → Публикация),
+   состояние системы, честные показатели (что нельзя посчитать без API — помечено явно), явные
+   следующие действия, блок «Термины».
+3. Навигация по реально поддержанным функциям: Обзор · Источники и загрузки · Мастер-записи ·
+   Качество данных · Дубликаты · Задачи · Заявки на изменение.
+4. Объяснение терминов в интерфейсе (источник, загрузка, мастер-запись, заявка на изменение,
+   задача — с явным различием «задача vs заявка»).
+5. Ручной ввод UUID/кодов заменён выбором: тип сущности — select из `GET /models`; состояние ЖЦ и
+   событие ЖЦ — select; фильтр по entity-UUID убран в пользу перехода из списка/карточки.
+6. Человекочитаемые названия в таблицах; UUID/correlation/idempotency/enum — в копируемых
+   «Технических сведениях».
+7. Новый экран «Источники и загрузки» открывает ранее скрытые, но поддержанные операции загрузки
+   (`POST /source-records[/bulk]` с клиентской canonical-JSON контрольной суммой) + поиск партии.
+8. Пустые состояния объясняют почему пусто / что сделать / куда перейти; формы получили видимую
+   inline-валидацию причины, подписи и примеры.
+
+Browser acceptance (`tools/staging-ui-acceptance.mjs`, Playwright/Chromium против production-сборки
+UI на http://localhost:8080) — **7/7 PASS** вживую: реальный вход через staging Keycloak (пароль из
+локального env, не печатается); нет console errors/pageerror/requestfailed/неожиданных 4xx-5xx;
+русская «Обзор» с объяснением процесса; навигация без ручного UUID; человекочитаемые названия;
+различимые «Задачи» и «Заявки»; открытие карточки мастер-записи из списка; выход и повторный вход.
+Playwright установлен ВНЕ дерева репозитория (`~/.datapulse/ui-acceptance`); это отдельная
+обязательная команда staging-гейта (`node tools/staging.mjs up && node tools/staging-ui-acceptance.mjs`),
+исполняется вручную/в staging-гейте (remote CI отложен вместе с P2-I1).
+
+Обязательные проверки (исполнены последовательно): `npm run typecheck` ✓, in-container `npm run build`
+(frontend-стадия full-gate) ✓, `node tools/staging-ui-acceptance.mjs` → 7/7 ✓,
+`node tools/staging-acceptance.mjs` → 7/7 ✓, `node tools/full-gate.mjs` → ALL QUALITY GATES PASSED ✓.
+
+Backend-гэпы (обойдены честно; кандидаты для будущего backend-этапа, миграции не требуют):
+- нет tenant-wide count/summary API → показатели Обзора считаются по одной странице списков, а
+  quality-issues (tenant-wide), источники и партии загрузки помечены «недоступно без отдельного API»;
+- источник (source system) не является ресурсом (нет list/create) → «Источники и загрузки» — экран
+  загрузки; список источников — только встречавшиеся в текущей сессии;
+- нет `/tasks` API → «Задачи» — клиентская агрегация (заявки на согласовании + дубликаты + качество);
+- нет get-one-model API → события ЖЦ берутся из канонического набора FSM;
+- quality-issues доступны только per-entity.
+
+Статус: `DONE`.
+
+## Следующая итерация: P2-I4 (operations readiness)
 
 Метрики, логи, алерты, backup/restore и проверенные runbooks.
 

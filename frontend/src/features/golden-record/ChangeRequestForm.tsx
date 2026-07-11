@@ -3,7 +3,8 @@ import { invoke } from "../../platform/http";
 import { mutationContext } from "../../platform/session";
 import type { AcceptedCommand, ChangeOperation } from "../../shared/api-types";
 import { useApiMutation } from "../../shared/use-api";
-import { Field, MutationStatus, Panel } from "../../shared/ui/primitives";
+import { label } from "../../shared/i18n";
+import { Field, MutationStatus, Panel, ReasonField } from "../../shared/ui/primitives";
 
 export type ChangeRequestFormProps = Readonly<{
   entityId: string;
@@ -74,13 +75,13 @@ export function ChangeRequestForm(props: ChangeRequestFormProps) {
               value={row.op}
               onChange={(event) => updateRow(row.id, { op: event.target.value as ChangeOperation["op"] })}
             >
-              <option value="replace">replace</option>
-              <option value="add">add</option>
-              <option value="remove">remove</option>
-              <option value="test">test</option>
+              <option value="replace">{label("patchOp", "replace")}</option>
+              <option value="add">{label("patchOp", "add")}</option>
+              <option value="remove">{label("patchOp", "remove")}</option>
+              <option value="test">{label("patchOp", "test")}</option>
             </select>
           </Field>
-          <Field label="Путь">
+          <Field label="Путь *">
             <input
               value={row.path}
               placeholder="/legalName"
@@ -92,21 +93,22 @@ export function ChangeRequestForm(props: ChangeRequestFormProps) {
               <input value={row.value} onChange={(event) => updateRow(row.id, { value: event.target.value })} />
             </Field>
           )}
-          <button className="dp-button secondary" onClick={() => removeRow(row.id)}>
+          <button type="button" className="dp-button secondary" onClick={() => removeRow(row.id)}>
             Удалить
           </button>
         </div>
       ))}
       <div className="dp-actions">
-        <button className="dp-button secondary" onClick={addRow}>
+        <button type="button" className="dp-button secondary" onClick={addRow}>
           Добавить операцию
         </button>
       </div>
-      <Field label="Причина">
-        <textarea value={reason} rows={3} onChange={(event) => setReason(event.target.value)} />
-      </Field>
+      {rows.length === 0 ? (
+        <p className="dp-field-hint">Добавьте хотя бы одну операцию изменения.</p>
+      ) : null}
+      <ReasonField value={reason} onChange={setReason} rows={3} />
       <div className="dp-actions">
-        <button className="dp-button" disabled={!canSubmit} onClick={handleSubmit}>
+        <button type="button" className="dp-button" disabled={!canSubmit} onClick={handleSubmit}>
           Создать заявку
         </button>
       </div>

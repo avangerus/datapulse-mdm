@@ -3,6 +3,7 @@ import { invoke } from "../../platform/http";
 import { readContext } from "../../platform/session";
 import type { EntityVersionPage, GoldenRecord } from "../../shared/api-types";
 import { useApiQuery } from "../../shared/use-api";
+import { label } from "../../shared/i18n";
 import { Badge, EmptyState, Panel, QueryView, statusTone } from "../../shared/ui/primitives";
 import { formatDateTime, formatPercent } from "../../shared/format";
 
@@ -56,9 +57,9 @@ export function HistoryPanel(props: HistoryPanelProps) {
                   >
                     <td>{item.version}</td>
                     <td>
-                      <Badge tone={statusTone(item.status)}>{item.status}</Badge>
+                      <Badge tone={statusTone(item.status)}>{label("versionStatus", item.status)}</Badge>
                     </td>
-                    <td>{item.lifecycleState}</td>
+                    <td>{label("lifecycleState", item.lifecycleState)}</td>
                     <td>{formatPercent(item.qualityScore)}</td>
                     <td>{formatDateTime(item.calculatedAt)}</td>
                     <td>{formatDateTime(item.publishedAt)}</td>

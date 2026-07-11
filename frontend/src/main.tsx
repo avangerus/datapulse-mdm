@@ -2,29 +2,53 @@ import { StrictMode, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { useRoute } from "./platform/router";
 import "./shared/ui/base.css";
+import { OverviewScreen } from "./features/overview/OverviewScreen";
+import { IngestionScreen } from "./features/ingestion/IngestionScreen";
 import { SearchScreen } from "./features/search/SearchScreen";
 import { GoldenRecordScreen } from "./features/golden-record/GoldenRecordScreen";
 import { LineageScreen } from "./features/lineage/LineageScreen";
+import { QualityScreen } from "./features/quality/QualityScreen";
+import { DuplicatesScreen } from "./features/duplicates/DuplicatesScreen";
 import { DuplicateComparisonScreen } from "./features/duplicates/DuplicateComparisonScreen";
 import { ChangeRequestsScreen } from "./features/change-requests/ChangeRequestsScreen";
 import { TaskQueueScreen } from "./features/tasks/TaskQueueScreen";
 import { beginLogin, completeLogin, isAuthenticated, logout } from "./platform/auth";
+import { translateMessage } from "./shared/i18n";
 
 const NAV = [
-  { hash: "#/search", title: "Поиск" },
-  { hash: "#/tasks", title: "Очередь задач" },
-  { hash: "#/change-requests", title: "Заявки" },
+  { hash: "#/overview", title: "Обзор" },
+  { hash: "#/ingestion", title: "Источники и загрузки" },
+  { hash: "#/entities", title: "Мастер-записи" },
+  { hash: "#/quality", title: "Качество данных" },
+  { hash: "#/duplicates", title: "Дубликаты" },
+  { hash: "#/tasks", title: "Задачи" },
+  { hash: "#/change-requests", title: "Заявки на изменение" },
 ] as const;
+
+function isActive(routePath: string, hash: string): boolean {
+  const target = hash.slice(1);
+  if (target === "/overview") return routePath === "/" || routePath.startsWith("/overview");
+  return routePath.startsWith(target);
+}
 
 function Screen() {
   const route = useRoute();
   const [head] = route.segments;
   switch (head) {
     case undefined:
+    case "overview":
+      return <OverviewScreen route={route} />;
+    case "ingestion":
+      return <IngestionScreen route={route} />;
     case "search":
       return <SearchScreen route={route} />;
     case "entities":
+      if (route.segments[1] === undefined) return <SearchScreen route={route} />;
       return route.segments[3] === "lineage" ? <LineageScreen route={route} /> : <GoldenRecordScreen route={route} />;
+    case "quality":
+      return <QualityScreen route={route} />;
+    case "duplicates":
+      return <DuplicatesScreen route={route} />;
     case "match-cases":
       return <DuplicateComparisonScreen route={route} />;
     case "change-requests":
@@ -44,7 +68,7 @@ function App() {
     completeLogin()
       .then(() => setAuth(isAuthenticated() ? "authenticated" : "anonymous"))
       .catch((error: unknown) => {
-        setAuthError(error instanceof Error ? error.message : "OIDC login failed");
+        setAuthError(translateMessage(error instanceof Error ? error.message : "OIDC login failed"));
         setAuth("error");
       });
   }, []);
@@ -67,7 +91,12 @@ function App() {
         <h1>DataPulse MDM</h1>
         <nav className="dp-nav">
           {NAV.map((item) => (
-            <a key={item.hash} href={item.hash} className={route.path.startsWith(item.hash.slice(1)) ? "active" : ""}>
+            <a
+              key={item.hash}
+              href={item.hash}
+              aria-current={isActive(route.path, item.hash) ? "page" : undefined}
+              className={isActive(route.path, item.hash) ? "active" : ""}
+            >
               {item.title}
             </a>
           ))}

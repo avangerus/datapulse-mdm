@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Problem } from "./api-types";
+import { translateMessage } from "./i18n";
 
 export type QueryState<T> =
   | Readonly<{ kind: "loading" }>
@@ -12,7 +13,7 @@ function describeError(error: unknown): string {
     return problem.detail === undefined ? problem.title : `${problem.title}: ${problem.detail}`;
   }
   if (error instanceof Error) {
-    return error.message;
+    return translateMessage(error.message);
   }
   return "Неизвестная ошибка";
 }

@@ -3,7 +3,17 @@ import { invoke } from "../../platform/http";
 import { mutationContext, readContext } from "../../platform/session";
 import type { AcceptedCommand, QualityIssueStatus, QualityIssuePage } from "../../shared/api-types";
 import { useApiMutation, useApiQuery } from "../../shared/use-api";
-import { Badge, EmptyState, Field, MutationStatus, Panel, QueryView, statusTone } from "../../shared/ui/primitives";
+import { label } from "../../shared/i18n";
+import {
+  Badge,
+  EmptyState,
+  Field,
+  MutationStatus,
+  Panel,
+  QueryView,
+  ReasonField,
+  statusTone,
+} from "../../shared/ui/primitives";
 import { formatDateTime, formatValue } from "../../shared/format";
 
 export type QualityPanelProps = Readonly<{
@@ -107,12 +117,12 @@ export function QualityPanel(props: QualityPanelProps) {
                     <td>{item.ruleId}</td>
                     <td>{item.attributePath ?? "—"}</td>
                     <td>
-                      <Badge tone={severityTone(item.severity)}>{item.severity}</Badge>
+                      <Badge tone={severityTone(item.severity)}>{label("severity", item.severity)}</Badge>
                     </td>
                     <td>{item.message}</td>
                     <td>{formatValue(item.actualValue)}</td>
                     <td>
-                      <Badge tone={statusTone(item.status)}>{item.status}</Badge>
+                      <Badge tone={statusTone(item.status)}>{label("qualityIssueStatus", item.status)}</Badge>
                     </td>
                     <td>{formatDateTime(item.createdAt)}</td>
                     <td>
@@ -149,9 +159,7 @@ export function QualityPanel(props: QualityPanelProps) {
           )
         }
       </QueryView>
-      <Field label="Причина">
-        <textarea value={reason} rows={2} onChange={(event) => setReason(event.target.value)} />
-      </Field>
+      <ReasonField value={reason} onChange={setReason} />
       <MutationStatus state={mutation.state} doneMessage="Статус обновлён" />
     </Panel>
   );

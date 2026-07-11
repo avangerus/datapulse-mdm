@@ -3,7 +3,7 @@ import { invoke } from "../../platform/http";
 import { mutationContext } from "../../platform/session";
 import type { AcceptedCommand } from "../../shared/api-types";
 import { useApiMutation } from "../../shared/use-api";
-import { Field, MutationStatus, Panel } from "../../shared/ui/primitives";
+import { MutationStatus, Panel, ReasonField } from "../../shared/ui/primitives";
 
 export type MatchActionsProps = Readonly<{
   matchCaseId: string;
@@ -51,11 +51,9 @@ export function MatchActions(props: MatchActionsProps) {
 
   return (
     <Panel title="Действия">
-      <Field label="Причина">
-        <textarea value={reason} rows={3} onChange={(event) => setReason(event.target.value)} />
-      </Field>
+      <ReasonField value={reason} onChange={setReason} rows={3} />
       <div className="dp-actions">
-        <button className="dp-button" disabled={!canAct || busy} onClick={() => handle("merge")}>
+        <button type="button" className="dp-button" disabled={!canAct || busy} onClick={() => handle("merge")}>
           Объединить
         </button>
         <button className="dp-button secondary" disabled={!canAct || busy} onClick={() => handle("no-match")}>

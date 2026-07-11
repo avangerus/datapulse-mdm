@@ -1,0 +1,172 @@
+import { useLayoutEffect, useState } from "react";
+import type { Route } from "../../platform/router";
+import { navigate } from "../../platform/router";
+import { invoke } from "../../platform/http";
+import type { QueryParams } from "../../platform/http";
+import { readContext } from "../../platform/session";
+import type { MatchCasePage, MatchCaseStatus, MatchCaseSummary } from "../../shared/api-types";
+import { useApiQuery } from "../../shared/use-api";
+import { label } from "../../shared/i18n";
+import { Badge, EmptyState, Field, Panel, QueryView, TechnicalDetails, statusTone } from "../../shared/ui/primitives";
+import { EntityTypeSelect } from "../../shared/ui/selectors";
+import { formatDateTime, formatPercent } from "../../shared/format";
+import { DuplicateComparisonScreen } from "./DuplicateComparisonScreen";
+
+export type DuplicatesScreenProps = Readonly<{ route: Route }>;
+
+// #/duplicates -> list; #/duplicates/{matchCaseId} -> comparison (reuses the detail screen
+// via a synthesized match-cases route so its segment indexing still works).
+export function DuplicatesScreen(props: DuplicatesScreenProps) {
+  const matchCaseId = props.route.segments[1];
+  if (matchCaseId !== undefined) {
+    const detailRoute: Route = {
+      path: `/match-cases/${matchCaseId}`,
+      segments: ["match-cases", matchCaseId],
+      query: {},
+    };
+    return <DuplicateComparisonScreen route={detailRoute} />;
+  }
+  return <DuplicatesList />;
+}
+
+const STATUS_OPTIONS: readonly MatchCaseStatus[] = ["open", "merged", "rejected", "superseded"];
+
+type Filters = Readonly<{ entityType: string; status: MatchCaseStatus; minScore: string }>;
+
+const DEFAULT_FILTERS: Filters = { entityType: "", status: "open", minScore: "" };
+
+function DuplicatesList() {
+  const [filters, setFilters] = useState<Filters>(DEFAULT_FILTERS);
+  const [applied, setApplied] = useState<Filters>(DEFAULT_FILTERS);
+  const [pageToken, setPageToken] = useState<string | undefined>(undefined);
+  const [items, setItems] = useState<readonly MatchCaseSummary[]>([]);
+  const [nextPageToken, setNextPageToken] = useState<string | undefined>(undefined);
+
+  const query = useApiQuery(() => {
+    const minScoreValue = applied.minScore.trim() === "" ? undefined : Number(applied.minScore);
+    const requestQuery: QueryParams = {
+      pageSize: 50,
+      status: applied.status,
+      ...(applied.entityType !== "" ? { entityType: applied.entityType } : {}),
+      ...(minScoreValue !== undefined && !Number.isNaN(minScoreValue) ? { minScore: minScoreValue } : {}),
+      ...(pageToken !== undefined ? { pageToken } : {}),
+    };
+    return invoke<MatchCasePage>("listMatchCases", readContext(), { query: requestQuery });
+  }, [applied, pageToken]);
+
+  useLayoutEffect(() => {
+    const state = query.state;
+    if (state.kind !== "ready") return;
+    setItems((prev) => (pageToken === undefined ? state.data.items : [...prev, ...state.data.items]));
+    setNextPageToken(state.data.nextPageToken);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [query.state, pageToken]);
+
+  function handleSearch() {
+    setApplied(filters);
+    setPageToken(undefined);
+  }
+
+  function handleMore() {
+    if (nextPageToken !== undefined) setPageToken(nextPageToken);
+  }
+
+  return (
+    <Panel title="Дубликаты">
+      <p className="dp-caption">Кандидаты в дубликаты, которые нашёл механизм сопоставления и которые нужно разобрать.</p>
+      <div className="dp-filters">
+        <Field label="Тип сущности">
+          <EntityTypeSelect value={filters.entityType} onChange={(value) => setFilters({ ...filters, entityType: value })} includeAny />
+        </Field>
+        <Field label="Статус">
+          <select
+            value={filters.status}
+            onChange={(event) => setFilters({ ...filters, status: event.target.value as MatchCaseStatus })}
+          >
+            {STATUS_OPTIONS.map((status) => (
+              <option key={status} value={status}>
+                {label("matchCaseStatus", status)}
+              </option>
+            ))}
+          </select>
+        </Field>
+        <Field label="Мин. схожесть, %">
+          <input
+            type="number"
+            value={filters.minScore}
+            onChange={(event) => setFilters({ ...filters, minScore: event.target.value })}
+          />
+        </Field>
+        <button className="dp-button" type="button" onClick={handleSearch}>
+          Найти
+        </button>
+      </div>
+
+      <QueryView state={query.state}>
+        {() =>
+          items.length === 0 ? (
+            <EmptyState
+              title="Кандидатов в дубликаты нет"
+              message="Механизм сопоставления пока не нашёл записей об одной сущности для выбранного фильтра."
+              hint="Дубликаты появляются после загрузки похожих записей из источников."
+              actionHref="#/ingestion"
+              actionLabel="Загрузить данные"
+            />
+          ) : (
+            <>
+              <div className="dp-table-scroll">
+                <table className="dp-table">
+                  <thead>
+                    <tr>
+                      <th>Тип сущности</th>
+                      <th>Решение</th>
+                      <th>Схожесть</th>
+                      <th>Статус</th>
+                      <th>Создано</th>
+                      <th>Разобрано</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {items.map((item) => (
+                      <tr
+                        key={item.matchCaseId}
+                        className="clickable"
+                        onClick={() => navigate(`/duplicates/${item.matchCaseId}`)}
+                      >
+                        <td>{item.entityType}</td>
+                        <td>
+                          <Badge tone={statusTone(item.decision)}>{label("matchDecision", item.decision)}</Badge>
+                        </td>
+                        <td>{formatPercent(item.score)}</td>
+                        <td>
+                          <Badge tone={statusTone(item.status)}>{label("matchCaseStatus", item.status)}</Badge>
+                        </td>
+                        <td>{formatDateTime(item.createdAt)}</td>
+                        <td>
+                          {item.resolvedAt === undefined
+                            ? "—"
+                            : `${formatDateTime(item.resolvedAt)} · ${item.resolvedBy ?? "—"}`}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <TechnicalDetails
+                title="Технические сведения (ID дел)"
+                entries={items.map((item) => ({ label: item.entityType, value: item.matchCaseId }))}
+              />
+              {nextPageToken === undefined ? null : (
+                <div className="dp-actions">
+                  <button className="dp-button secondary" type="button" onClick={handleMore}>
+                    Показать ещё
+                  </button>
+                </div>
+              )}
+            </>
+          )
+        }
+      </QueryView>
+    </Panel>
+  );
+}

@@ -3,7 +3,7 @@ import { invoke } from "../../platform/http";
 import { mutationContext, readContext } from "../../platform/session";
 import type { AcceptedCommand, ManualOverridePage } from "../../shared/api-types";
 import { useApiMutation, useApiQuery } from "../../shared/use-api";
-import { EmptyState, Field, MutationStatus, Panel, QueryView } from "../../shared/ui/primitives";
+import { EmptyState, Field, MutationStatus, Panel, QueryView, ReasonField, TechnicalDetails } from "../../shared/ui/primitives";
 import { formatDateTime, formatValue } from "../../shared/format";
 
 export type OverridesPanelProps = Readonly<{
@@ -83,53 +83,60 @@ export function OverridesPanel(props: OverridesPanelProps) {
       <QueryView state={query.state}>
         {(page) =>
           page.items.length === 0 ? (
-            <EmptyState message="Фиксаций нет" />
+            <EmptyState title="Зафиксированных значений нет" message="Ни одно значение атрибута не закреплено вручную." />
           ) : (
-            <table className="dp-table">
-              <thead>
-                <tr>
-                  <th>Атрибут</th>
-                  <th>Значение</th>
-                  <th>Кем зафиксировано</th>
-                  <th>Причина</th>
-                  <th>Когда</th>
-                  <th>Действует до</th>
-                  <th></th>
-                </tr>
-              </thead>
-              <tbody>
-                {page.items.map((item) => (
-                  <tr key={item.overrideId}>
-                    <td>{item.attributePath}</td>
-                    <td>{formatValue(item.value)}</td>
-                    <td>{item.lockedBy}</td>
-                    <td>{item.reason}</td>
-                    <td>{formatDateTime(item.lockedAt)}</td>
-                    <td>{formatDateTime(item.validUntil)}</td>
-                    <td>
-                      <button
-                        className="dp-button danger"
-                        disabled={!canRelease}
-                        onClick={() => handleRelease(item.overrideId)}
-                      >
-                        Снять
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+            <>
+              <div className="dp-table-scroll">
+                <table className="dp-table">
+                  <thead>
+                    <tr>
+                      <th>Атрибут</th>
+                      <th>Значение</th>
+                      <th>Кем зафиксировано</th>
+                      <th>Причина</th>
+                      <th>Когда</th>
+                      <th>Действует до</th>
+                      <th></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {page.items.map((item) => (
+                      <tr key={item.overrideId}>
+                        <td>{item.attributePath}</td>
+                        <td>{formatValue(item.value)}</td>
+                        <td>{item.lockedBy}</td>
+                        <td>{item.reason}</td>
+                        <td>{formatDateTime(item.lockedAt)}</td>
+                        <td>{formatDateTime(item.validUntil)}</td>
+                        <td>
+                          <button
+                            type="button"
+                            className="dp-button danger"
+                            disabled={!canRelease}
+                            onClick={() => handleRelease(item.overrideId)}
+                          >
+                            Снять
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <TechnicalDetails
+                title="Технические сведения (ID фиксаций)"
+                entries={page.items.map((item) => ({ label: item.attributePath, value: item.overrideId }))}
+              />
+            </>
           )
         }
       </QueryView>
-      <Field label="Причина снятия">
-        <textarea value={releaseReason} rows={2} onChange={(event) => setReleaseReason(event.target.value)} />
-      </Field>
+      <ReasonField label="Причина снятия" value={releaseReason} onChange={setReleaseReason} />
       <MutationStatus state={releaseMutation.state} doneMessage="Фиксация снята" />
 
       <h3>Зафиксировать значение</h3>
       <div className="dp-filters">
-        <Field label="Путь атрибута">
+        <Field label="Путь атрибута *">
           <input
             value={attributePath}
             placeholder="/legalName"
@@ -143,11 +150,9 @@ export function OverridesPanel(props: OverridesPanelProps) {
           <input type="datetime-local" value={validUntil} onChange={(event) => setValidUntil(event.target.value)} />
         </Field>
       </div>
-      <Field label="Причина">
-        <textarea value={overrideReason} rows={2} onChange={(event) => setOverrideReason(event.target.value)} />
-      </Field>
+      <ReasonField value={overrideReason} onChange={setOverrideReason} />
       <div className="dp-actions">
-        <button className="dp-button" disabled={!canSet} onClick={handleSet}>
+        <button type="button" className="dp-button" disabled={!canSet} onClick={handleSet}>
           Зафиксировать
         </button>
       </div>

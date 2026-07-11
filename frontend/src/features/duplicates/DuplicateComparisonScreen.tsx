@@ -3,7 +3,8 @@ import { invoke } from "../../platform/http";
 import { readContext } from "../../platform/session";
 import type { MatchCase } from "../../shared/api-types";
 import { useApiQuery } from "../../shared/use-api";
-import { Badge, EmptyState, Panel, QueryView, statusTone } from "../../shared/ui/primitives";
+import { label } from "../../shared/i18n";
+import { Badge, EmptyState, Panel, QueryView, TechnicalDetails, statusTone } from "../../shared/ui/primitives";
 import { formatDateTime, formatPercent } from "../../shared/format";
 import { ComparisonMatrix } from "./ComparisonMatrix";
 import { MatchActions } from "./MatchActions";
@@ -42,10 +43,17 @@ function DuplicateComparisonScreenBody(props: BodyProps) {
           <>
             <Panel title="Дело о дубликате">
               <div className="dp-meta">
-                <Badge tone={statusTone(matchCase.status)}>{matchCase.status}</Badge>{" "}
-                <Badge tone={statusTone(matchCase.decision)}>{matchCase.decision}</Badge>{" "}
-                Итоговый score: {formatPercent(matchCase.score)} · Создано: {formatDateTime(matchCase.createdAt)}
+                <Badge tone={statusTone(matchCase.status)}>{label("matchCaseStatus", matchCase.status)}</Badge>{" "}
+                <Badge tone={statusTone(matchCase.decision)}>{label("matchDecision", matchCase.decision)}</Badge>{" "}
+                Итоговая схожесть: {formatPercent(matchCase.score)} · Создано: {formatDateTime(matchCase.createdAt)}
               </div>
+              <TechnicalDetails
+                entries={[
+                  { label: "matchCaseId", value: matchCase.matchCaseId },
+                  { label: "left.sourceRecordId", value: matchCase.left.sourceRecordId },
+                  { label: "right.sourceRecordId", value: matchCase.right.sourceRecordId },
+                ]}
+              />
             </Panel>
 
             <Panel title="Сравнение записей">

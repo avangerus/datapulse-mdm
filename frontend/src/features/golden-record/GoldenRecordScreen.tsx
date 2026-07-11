@@ -4,8 +4,9 @@ import { invoke, invokeWithMeta } from "../../platform/http";
 import { readContext } from "../../platform/session";
 import type { ChangeRequestPage, GoldenRecord } from "../../shared/api-types";
 import { useApiQuery } from "../../shared/use-api";
-import { Badge, EmptyState, Panel, QueryView, statusTone } from "../../shared/ui/primitives";
-import { formatDateTime, formatPercent, formatValue, shortId } from "../../shared/format";
+import { label } from "../../shared/i18n";
+import { Badge, EmptyState, Panel, QueryView, TechnicalDetails, statusTone } from "../../shared/ui/primitives";
+import { formatDateTime, formatPercent, formatValue } from "../../shared/format";
 import { AttributeTable } from "./AttributeTable";
 import { SourcesPanel } from "./SourcesPanel";
 import { HistoryPanel } from "./HistoryPanel";
@@ -53,22 +54,30 @@ function GoldenRecordScreenBody(props: BodyProps) {
           const golden = result.body;
           const payloadValues = Object.values(golden.payload);
           const first = payloadValues[0];
-          const title = first !== undefined ? formatValue(first) : golden.entityId;
+          const title = first !== undefined ? formatValue(first) : "Без названия";
           return (
             <>
               <Panel title={title}>
                 <div className="dp-meta">
-                  <Badge tone={statusTone(golden.lifecycleState)}>{golden.lifecycleState}</Badge>{" "}
-                  Качество: {formatPercent(golden.qualityScore)} · Версия: {golden.version}
+                  <Badge tone={statusTone(golden.lifecycleState)}>{label("lifecycleState", golden.lifecycleState)}</Badge>{" "}
+                  Качество: {formatPercent(golden.qualityScore)} · Версия: {golden.version} · Тип: {golden.entityType}
                 </div>
                 <div className="dp-actions">
                   <button
+                    type="button"
                     className="dp-button secondary"
                     onClick={() => navigate(`/entities/${props.entityType}/${props.entityId}/lineage`)}
                   >
-                    Lineage
+                    История происхождения
                   </button>
                 </div>
+                <TechnicalDetails
+                  entries={[
+                    { label: "entityId", value: golden.entityId },
+                    { label: "entityType", value: golden.entityType },
+                    { label: "schemaVersion", value: String(golden.schemaVersion) },
+                  ]}
+                />
               </Panel>
 
               <Panel title="Атрибуты">
@@ -83,36 +92,46 @@ function GoldenRecordScreenBody(props: BodyProps) {
                 <QueryView state={requestsQuery.state}>
                   {(page) =>
                     page.items.length === 0 ? (
-                      <EmptyState message="Заявок нет" />
+                      <EmptyState
+                        title="Активных заявок нет"
+                        message="Для этой мастер-записи ещё не создано заявок на изменение."
+                        hint="Создайте заявку в блоке «Новая заявка на изменение» ниже."
+                      />
                     ) : (
-                      <table className="dp-table">
-                        <thead>
-                          <tr>
-                            <th>ID</th>
-                            <th>Статус</th>
-                            <th>Причина</th>
-                            <th>Автор</th>
-                            <th>Создана</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {page.items.map((item) => (
-                            <tr key={item.changeRequestId}>
-                              <td>
-                                <a href={`#/change-requests/${item.changeRequestId}`}>
-                                  {shortId(item.changeRequestId)}
-                                </a>
-                              </td>
-                              <td>
-                                <Badge tone={statusTone(item.status)}>{item.status}</Badge>
-                              </td>
-                              <td>{item.reason}</td>
-                              <td>{item.requestedBy}</td>
-                              <td>{formatDateTime(item.createdAt)}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
+                      <>
+                        <div className="dp-table-scroll">
+                          <table className="dp-table">
+                            <thead>
+                              <tr>
+                                <th>Причина</th>
+                                <th>Статус</th>
+                                <th>Автор</th>
+                                <th>Создана</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {page.items.map((item) => (
+                                <tr key={item.changeRequestId}>
+                                  <td>
+                                    <a href={`#/change-requests/${item.changeRequestId}`}>{item.reason}</a>
+                                  </td>
+                                  <td>
+                                    <Badge tone={statusTone(item.status)}>
+                                      {label("changeRequestStatus", item.status)}
+                                    </Badge>
+                                  </td>
+                                  <td>{item.requestedBy}</td>
+                                  <td>{formatDateTime(item.createdAt)}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                        <TechnicalDetails
+                          title="Технические сведения (ID заявок)"
+                          entries={page.items.map((item) => ({ label: item.reason, value: item.changeRequestId }))}
+                        />
+                      </>
                     )
                   }
                 </QueryView>

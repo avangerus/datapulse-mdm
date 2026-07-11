@@ -3,7 +3,9 @@ import { invoke } from "../../platform/http";
 import { mutationContext } from "../../platform/session";
 import type { AcceptedCommand } from "../../shared/api-types";
 import { useApiMutation } from "../../shared/use-api";
-import { Badge, Field, MutationStatus, Panel, statusTone } from "../../shared/ui/primitives";
+import { label } from "../../shared/i18n";
+import { Badge, Field, MutationStatus, Panel, ReasonField, statusTone } from "../../shared/ui/primitives";
+import { LifecycleEventSelect } from "../../shared/ui/selectors";
 
 export type LifecycleActionsProps = Readonly<{
   entityType: string;
@@ -52,16 +54,14 @@ export function LifecycleActions(props: LifecycleActionsProps) {
   return (
     <Panel title="Жизненный цикл">
       <div className="dp-meta">
-        <Badge tone={statusTone(props.lifecycleState)}>{props.lifecycleState}</Badge>
+        <Badge tone={statusTone(props.lifecycleState)}>{label("lifecycleState", props.lifecycleState)}</Badge>
       </div>
       <div className="dp-filters">
         <Field label="Событие">
-          <input value={event} onChange={(ev) => setEvent(ev.target.value)} />
+          <LifecycleEventSelect value={event} onChange={setEvent} />
         </Field>
       </div>
-      <Field label="Причина">
-        <textarea value={reason} rows={2} onChange={(ev) => setReason(ev.target.value)} />
-      </Field>
+      <ReasonField value={reason} onChange={setReason} />
       <div className="dp-actions">
         <button className="dp-button secondary" disabled={!canSubmit} onClick={handleApprove}>
           Согласовать
