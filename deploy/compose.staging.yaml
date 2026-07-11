@@ -28,10 +28,8 @@ services:
     networks: [backend]
     restart: unless-stopped
 
-  # Real OpenID Connect identity provider. The issuer is pinned to the in-network URL so every
-  # token's `iss` is stable regardless of whether the caller reaches Keycloak via the host port
-  # or the compose network; the application (also on the backend network) validates that exact
-  # issuer and fetches its JWKS from it.
+  # Real OpenID Connect identity provider. Its public issuer is browser-reachable localhost;
+  # the application validates that issuer but fetches JWKS over the private compose network.
   keycloak:
     image: quay.io/keycloak/keycloak:26.7.0@sha256:2eb3cd316835c990e69e26ade292ffa78f6fb0db7d5fc6377463c162e1979ac0
     command: ["start", "--import-realm", "--optimized=false"]
@@ -43,7 +41,7 @@ services:
       KC_BOOTSTRAP_ADMIN_USERNAME: ${KC_BOOTSTRAP_ADMIN_USERNAME:?KC_BOOTSTRAP_ADMIN_USERNAME is required}
       KC_BOOTSTRAP_ADMIN_PASSWORD: ${KC_BOOTSTRAP_ADMIN_PASSWORD:?KC_BOOTSTRAP_ADMIN_PASSWORD is required}
       KC_HTTP_ENABLED: "true"
-      KC_HOSTNAME: http://keycloak:8080
+      KC_HOSTNAME: http://localhost:8081
       KC_HOSTNAME_STRICT: "false"
       KC_HEALTH_ENABLED: "true"
       KC_HTTP_MANAGEMENT_PORT: "9000"
@@ -68,9 +66,10 @@ services:
 
   application:
     environment:
-      # Real OIDC: validate tokens issued by the local Keycloak realm; the in-network issuer URL
-      # matches every token's `iss` and is where the resource server fetches the JWKS.
-      OIDC_ISSUER_URI: http://keycloak:8080/realms/datapulse
+      # Browser-visible issuer plus private-network JWKS endpoint. This supports Authorization
+      # Code + PKCE in the UI without exposing the Keycloak container hostname to the browser.
+      OIDC_ISSUER_URI: http://localhost:8081/realms/datapulse
+      SPRING_SECURITY_OAUTH2_RESOURCESERVER_JWT_JWK_SET_URI: http://keycloak:8080/realms/datapulse/protocol/openid-connect/certs
       PIPELINE_ENABLED: "true"
       PIPELINE_POLL_INTERVAL_MS: "1000"
       SOURCE_PRIORITY: "crm,erp"

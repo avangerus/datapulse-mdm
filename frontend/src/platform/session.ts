@@ -10,6 +10,10 @@ export function setAccessToken(token: string): void {
   window.sessionStorage.setItem(TOKEN_STORAGE_KEY, token);
 }
 
+export function clearAccessToken(): void {
+  window.sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+}
+
 export function readContext(): RequestContext {
   return {
     accessToken: accessToken(),

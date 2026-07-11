@@ -81,8 +81,8 @@ Exit gate исполнен полностью и воспроизводимо н
 1. PostgreSQL 18, backend, frontend — pinned images, healthchecks, dependency ordering,
    persistent volumes (`deploy/compose.yaml` + `deploy/compose.staging.yaml`).
 2. Реальный OIDC через локальный Keycloak (`quay.io/keycloak/keycloak:26.7.0`, pinned digest, собственный
-   `keycloak-db`), стабильный in-network issuer `http://keycloak:8080/realms/datapulse`;
-   backend валидирует RS256-подпись против живого JWKS — не тестовый JWT stub.
+   `keycloak-db`), browser Authorization Code + PKCE и issuer `http://localhost:8081/realms/datapulse`;
+   backend валидирует issuer и RS256-подпись через private-network JWKS — не тестовый JWT stub.
 3. Раздельные DB-креды: `app_runtime` / `app_worker` / `app_admin`, каждый со своим секретом
    (Z999 mandatory+distinct); no fallback/default password.
 4. Config-mgmt: `deploy/.env.example` (только имена), реальные значения — в git-ignored env

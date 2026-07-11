@@ -37,7 +37,7 @@ const COMPOSE_FILES = ["-f", join(ROOT, "deploy", "compose.yaml"), "-f", join(RO
 
 // Fixed staging constant (not a secret): the in-network issuer every token carries and the
 // resource server validates. Injected so the base compose file's ${OIDC_ISSUER_URI:?} interpolates.
-const OIDC_ISSUER_URI = "http://keycloak:8080/realms/datapulse";
+const OIDC_ISSUER_URI = "http://localhost:8081/realms/datapulse";
 
 // Secrets that must be present. The DB secrets (+ keycloak store) must be mutually DISTINCT.
 const SECRET_VARS = [

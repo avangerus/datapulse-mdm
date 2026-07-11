@@ -21,6 +21,24 @@ export type InvokeResult<T> = Readonly<{
   body: T;
 }>;
 
+export async function exchangeAuthorizationCode(tokenUrl: string, body: URLSearchParams): Promise<string> {
+  const response = await fetch(tokenUrl, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body,
+  });
+  const text = await response.text();
+  if (!response.ok) throw new Error(`OIDC token exchange failed (${response.status}): ${text || "empty response"}`);
+  let tokens: { access_token?: string };
+  try {
+    tokens = JSON.parse(text) as { access_token?: string };
+  } catch (error) {
+    throw new Error("OIDC token endpoint returned malformed JSON", { cause: error });
+  }
+  if (tokens.access_token === undefined) throw new Error("OIDC token endpoint returned no access token");
+  return tokens.access_token;
+}
+
 function resolvePath(template: string, params: PathParams): string {
   return template.replace(/\{([^}]+)\}/g, (_, name: string) => {
     const value = params[name];
@@ -44,6 +62,7 @@ async function request<T>(
   options: InvokeOptions,
 ): Promise<InvokeResult<T>> {
   const operation = operations[operationId];
+  if (context.accessToken.trim() === "") throw new Error("Authentication is required");
   const headers = new Headers({
     Authorization: `Bearer ${context.accessToken}`,
     "X-Correlation-Id": context.correlationId,
@@ -61,12 +80,32 @@ async function request<T>(
     ...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }),
   };
   const response = await fetch(`/api/v1${path}${query}`, init);
-  if (!response.ok) throw (await response.json()) as unknown;
+  const text = await response.text();
+  let decoded: unknown;
+  if (text.trim() !== "") {
+    const contentType = response.headers.get("Content-Type") ?? "";
+    if (contentType.includes("json")) {
+      try {
+        decoded = JSON.parse(text) as unknown;
+      } catch (error) {
+        throw new Error(`HTTP ${response.status} returned malformed JSON`, { cause: error });
+      }
+    } else {
+      decoded = text;
+    }
+  }
+  if (!response.ok) {
+    if (decoded !== undefined) throw decoded;
+    throw new Error(`HTTP ${response.status} ${response.statusText || "request failed"} (empty response)`);
+  }
+  if (decoded === undefined && response.status !== 204) {
+    throw new Error(`HTTP ${response.status} returned an empty response where JSON was expected`);
+  }
   const etag = response.headers.get("ETag");
   return {
     status: response.status,
     ...(etag === null ? {} : { etag }),
-    body: (await response.json()) as T,
+    body: decoded as T,
   };
 }
 

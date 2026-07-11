@@ -23,6 +23,21 @@ body {
   color: var(--dp-text);
 }
 
+.dp-login {
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+}
+
+.dp-login .dp-panel {
+  width: min(440px, 100%);
+}
+
+.dp-logout {
+  margin-left: auto;
+}
+
 a {
   color: var(--dp-accent);
   text-decoration: none;

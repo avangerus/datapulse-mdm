@@ -25,9 +25,9 @@ const ROOT = resolve(import.meta.dirname, "..");
 const PROJECT = "datapulse-staging";
 const COMPOSE_FILES = ["-f", join(ROOT, "deploy", "compose.yaml"), "-f", join(ROOT, "deploy", "compose.staging.yaml")];
 
-// Fixed staging constant (not a secret) — the in-network issuer every real
-// Keycloak token carries and the resource server validates.
-const OIDC_ISSUER_URI = "http://keycloak:8080/realms/datapulse";
+// Fixed staging constant (not a secret) — browser-visible issuer carried by every token.
+// The application fetches JWKS over the private compose-network URI configured in the overlay.
+const OIDC_ISSUER_URI = "http://localhost:8081/realms/datapulse";
 const KEYCLOAK_TOKEN_URL = "http://localhost:8081/realms/datapulse/protocol/openid-connect/token";
 const KEYCLOAK_CERTS_URL = "http://localhost:8081/realms/datapulse/protocol/openid-connect/certs";
 const API_BASE = "http://localhost:8080/api/v1";
