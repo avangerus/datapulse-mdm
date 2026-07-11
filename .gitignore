@@ -11,3 +11,6 @@ dist/
 .vscode/
 .mimocode/
 
+# P2-I2 staging: local rendered Keycloak realm carries generated test-user secrets
+deploy/staging/.rendered/
+
