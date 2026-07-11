@@ -1,4 +1,4 @@
-import { accessToken, clearAccessToken, setAccessToken } from "./session";
+import { accessToken, clearAccessToken, clearIdToken, idToken, setAccessToken, setIdToken } from "./session";
 import { exchangeAuthorizationCode } from "./http";
 
 const CLIENT_ID = "datapulse-staging";
@@ -79,11 +79,12 @@ export async function completeLogin(): Promise<void> {
     code,
     code_verifier: verifier,
   });
-  const token = await exchangeAuthorizationCode(`${REALM_URL}/protocol/openid-connect/token`, body);
-  if (!tokenIsCurrent(token)) {
+  const tokens = await exchangeAuthorizationCode(`${REALM_URL}/protocol/openid-connect/token`, body);
+  if (!tokenIsCurrent(tokens.accessToken)) {
     throw new Error("OIDC token exchange returned no valid access token");
   }
-  setAccessToken(token);
+  setAccessToken(tokens.accessToken);
+  setIdToken(tokens.idToken);
   const returnTo = sessionStorage.getItem(RETURN_KEY) || "#/overview";
   sessionStorage.removeItem(VERIFIER_KEY);
   sessionStorage.removeItem(STATE_KEY);
@@ -91,7 +92,15 @@ export async function completeLogin(): Promise<void> {
   window.history.replaceState({}, "", `/${returnTo}`);
 }
 
+// Real logout: end the Keycloak SSO session via the OIDC end-session endpoint (so the next visit
+// requires a fresh login), not just clear the local token. The id_token is passed as id_token_hint;
+// post_logout_redirect_uri returns the browser to this app (registered on the Keycloak client).
 export function logout(): void {
+  const hint = idToken();
   clearAccessToken();
-  window.location.assign("/");
+  clearIdToken();
+  const query = new URLSearchParams({ post_logout_redirect_uri: CALLBACK_URL });
+  if (hint !== "") query.set("id_token_hint", hint);
+  else query.set("client_id", CLIENT_ID);
+  window.location.assign(`${REALM_URL}/protocol/openid-connect/logout?${query}`);
 }

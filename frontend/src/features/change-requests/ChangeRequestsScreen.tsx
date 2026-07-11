@@ -8,7 +8,7 @@ import type { ChangeRequestPage, ChangeRequestStatus } from "../../shared/api-ty
 import { useApiQuery } from "../../shared/use-api";
 import { label } from "../../shared/i18n";
 import { Badge, EmptyState, Field, Panel, QueryView, TechnicalDetails, statusTone } from "../../shared/ui/primitives";
-import { formatDateTime } from "../../shared/format";
+import { formatDateTime, humanActor } from "../../shared/format";
 import { ChangeRequestDetail } from "./ChangeRequestDetail";
 
 export type ChangeRequestsScreenProps = Readonly<{ route: Route }>;
@@ -115,7 +115,7 @@ function ChangeRequestsQueue() {
                           <td>
                             <Badge tone={statusTone(item.status)}>{label("changeRequestStatus", item.status)}</Badge>
                           </td>
-                          <td>{item.requestedBy}</td>
+                          <td>{humanActor(item.requestedBy)}</td>
                           <td>{item.baseVersion}</td>
                           <td>{formatDateTime(item.createdAt)}</td>
                         </tr>
@@ -128,6 +128,7 @@ function ChangeRequestsQueue() {
                   entries={page.items.flatMap((item) => [
                     { label: `Заявка · ${item.reason}`, value: item.changeRequestId },
                     { label: `Сущность · ${item.reason}`, value: item.entityId },
+                    { label: `Автор (subject) · ${item.reason}`, value: item.requestedBy },
                   ])}
                 />
               </>

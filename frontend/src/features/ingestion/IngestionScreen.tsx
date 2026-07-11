@@ -22,15 +22,6 @@ function errorMessage(error: unknown): string {
   return "Неизвестная ошибка";
 }
 
-function parseJsonObject(text: string): Record<string, unknown> {
-  const parsed: unknown = JSON.parse(text);
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error("Данные должны быть JSON-объектом, например { \"legalName\": \"…\" }");
-  }
-  return parsed as Record<string, unknown>;
-}
-
-const PAYLOAD_EXAMPLE = '{\n  "legalName": "ООО Альфа Трейд",\n  "taxId": "7707083893"\n}';
 const BULK_EXAMPLE =
   '[\n  {\n    "sourceSystem": "crm",\n    "sourceEntityType": "supplier",\n    "externalId": "SUP-1001",\n' +
   '    "schemaVersion": 1,\n    "payload": { "legalName": "ООО Альфа Трейд", "taxId": "7707083893" }\n  }\n]';
@@ -59,14 +50,17 @@ export function IngestionScreen(_props: IngestionScreenProps) {
       <BulkLoadForm onLoaded={rememberSource} />
       <BatchLookup />
 
-      <Panel title="Известные источники">
+      <Panel title="Источники в этой сессии">
         {knownSources.length === 0 ? (
           <p className="dp-caption">
-            Источники, встречавшиеся в загруженных данных (не полный список). Пока пусто — выполните загрузку выше.
+            Это не реестр источников, а лишь системы-источники, встречавшиеся при загрузках в текущей сессии
+            (не полный список). Пока пусто — выполните загрузку выше.
           </p>
         ) : (
           <>
-            <p className="dp-caption">Источники, встречавшиеся в загруженных данных (не полный список).</p>
+            <p className="dp-caption">
+              Не реестр источников: только системы-источники из загрузок этой сессии (не полный список).
+            </p>
             <div className="dp-actions">
               {knownSources.map((source) => (
                 <Badge key={source} tone="info">
@@ -87,14 +81,34 @@ type SubmitState =
   | Readonly<{ kind: "error"; message: string }>
   | Readonly<{ kind: "done"; commandId: string }>;
 
+type AttrRow = Readonly<{ name: string; value: string }>;
+
 function SingleLoadForm(props: Readonly<{ onLoaded: (source: string) => void }>) {
   const [sourceSystem, setSourceSystem] = useState("");
   const [entityType, setEntityType] = useState("");
   const [externalId, setExternalId] = useState("");
   const [schemaVersion, setSchemaVersion] = useState("1");
-  const [payloadText, setPayloadText] = useState(PAYLOAD_EXAMPLE);
+  const [rows, setRows] = useState<readonly AttrRow[]>([
+    { name: "legalName", value: "" },
+    { name: "taxId", value: "" },
+  ]);
   const [attempted, setAttempted] = useState(false);
   const [state, setState] = useState<SubmitState>({ kind: "idle" });
+
+  function setRow(index: number, patch: Partial<AttrRow>) {
+    setRows((prev) => prev.map((row, i) => (i === index ? { ...row, ...patch } : row)));
+  }
+  function addRow() {
+    setRows((prev) => [...prev, { name: "", value: "" }]);
+  }
+  function removeRow(index: number) {
+    setRows((prev) => (prev.length > 1 ? prev.filter((_, i) => i !== index) : prev));
+  }
+
+  const filled = rows.filter((row) => row.name.trim() !== "");
+  const payload: Record<string, unknown> = {};
+  for (const row of filled) payload[row.name.trim()] = row.value;
+  const duplicateNames = new Set(filled.map((row) => row.name.trim())).size !== filled.length;
 
   const sourceError = !IDENTIFIER_PATTERN.test(sourceSystem)
     ? "Строчные латинские буквы, цифры и дефис; 2–63 символа (например, crm)."
@@ -103,12 +117,12 @@ function SingleLoadForm(props: Readonly<{ onLoaded: (source: string) => void }>)
   const externalError =
     externalId.trim() === "" || externalId.length > 255 ? "Обязательное поле, до 255 символов." : undefined;
   const schemaError = !/^\d+$/u.test(schemaVersion) || Number(schemaVersion) < 1 ? "Целое число ≥ 1." : undefined;
-  let payloadError: string | undefined;
-  try {
-    parseJsonObject(payloadText);
-  } catch (error) {
-    payloadError = error instanceof Error ? error.message : "Некорректный JSON.";
-  }
+  const payloadError =
+    filled.length === 0
+      ? "Добавьте хотя бы один атрибут с названием и значением."
+      : duplicateNames
+        ? "Названия атрибутов не должны повторяться."
+        : undefined;
 
   const valid =
     sourceError === undefined &&
@@ -122,7 +136,6 @@ function SingleLoadForm(props: Readonly<{ onLoaded: (source: string) => void }>)
     if (!valid) return;
     setState({ kind: "busy" });
     try {
-      const payload = parseJsonObject(payloadText);
       const checksum = await checksumOf(payload);
       const result = await invoke<AcceptedCommand>("appendSourceRecord", mutationContext(), {
         body: {
@@ -143,7 +156,7 @@ function SingleLoadForm(props: Readonly<{ onLoaded: (source: string) => void }>)
 
   return (
     <Panel title="Загрузить запись">
-      <p className="dp-caption">Одна <TermHint term="Загрузка" definition="конкретная запись, полученная из источника." /> из источника.</p>
+      <p className="dp-caption">Одна <TermHint term="Загрузка" definition="конкретная запись, полученная из источника." /> из источника. JSON знать не нужно — заполните поля.</p>
       <div className="dp-filters">
         <Field label="Система-источник *">
           <input
@@ -178,21 +191,52 @@ function SingleLoadForm(props: Readonly<{ onLoaded: (source: string) => void }>)
           {attempted && schemaError !== undefined ? <span className="dp-field-error" role="alert">{schemaError}</span> : null}
         </Field>
       </div>
-      <Field label="Данные (JSON-объект) *">
-        <textarea
-          value={payloadText}
-          rows={6}
-          aria-invalid={attempted && payloadError !== undefined}
-          onChange={(event) => setPayloadText(event.target.value)}
-        />
-        {payloadError !== undefined ? (
-          <span className={attempted ? "dp-field-error" : "dp-field-hint"} role={attempted ? "alert" : undefined}>
-            {payloadError}
-          </span>
-        ) : (
-          <span className="dp-field-hint">Контрольная сумма считается автоматически из канонического JSON.</span>
-        )}
+      <Field label="Данные записи *">
+        <span className="dp-field-hint">
+          Заполните по одному атрибуту: название поля и значение. Набор допустимых полей зависит от модели типа
+          сущности (пример для «поставщика»: legalName, taxId).
+        </span>
+        {rows.map((row, index) => (
+          <div key={index} style={{ display: "flex", gap: 8, marginTop: 6, maxWidth: "100%" }}>
+            <input
+              style={{ flex: "1 1 40%", minWidth: 0 }}
+              aria-label={`Название атрибута ${index + 1}`}
+              placeholder="legalName"
+              value={row.name}
+              onChange={(event) => setRow(index, { name: event.target.value })}
+            />
+            <input
+              style={{ flex: "1 1 60%", minWidth: 0 }}
+              aria-label={`Значение атрибута ${index + 1}`}
+              placeholder="ООО Альфа Трейд"
+              value={row.value}
+              onChange={(event) => setRow(index, { value: event.target.value })}
+            />
+            <button
+              type="button"
+              className="dp-button secondary"
+              aria-label={`Удалить атрибут ${index + 1}`}
+              disabled={rows.length <= 1}
+              onClick={() => removeRow(index)}
+            >
+              ×
+            </button>
+          </div>
+        ))}
+        <div className="dp-actions">
+          <button type="button" className="dp-button secondary" onClick={addRow}>
+            + Атрибут
+          </button>
+        </div>
+        {attempted && payloadError !== undefined ? <span className="dp-field-error" role="alert">{payloadError}</span> : null}
       </Field>
+      <details>
+        <summary>Технический JSON (для интегратора)</summary>
+        <pre style={{ overflowX: "auto", background: "var(--dp-surface, #f6f7f9)", padding: 8, borderRadius: 6 }}>
+          {JSON.stringify(payload, null, 2)}
+        </pre>
+        <span className="dp-field-hint">Так данные уходят в API. Контрольная сумма считается автоматически.</span>
+      </details>
       <div className="dp-actions">
         <button className="dp-button" type="button" disabled={state.kind === "busy"} onClick={() => void submit()}>
           Загрузить
@@ -255,8 +299,11 @@ function BulkLoadForm(props: Readonly<{ onLoaded: (source: string) => void }>) {
   }
 
   return (
-    <Panel title="Массовая загрузка">
-      <p className="dp-caption">JSON-массив записей (до 500). Контрольная сумма считается для каждой записи автоматически.</p>
+    <Panel title="Массовая загрузка (режим интегратора)">
+      <p className="dp-caption">
+        Для интеграторов: JSON-массив записей (до 500). Это не основной способ onboarding — для одной записи
+        используйте форму выше. Контрольная сумма считается для каждой записи автоматически.
+      </p>
       <Field label="Записи (JSON-массив) *">
         <textarea
           value={text}

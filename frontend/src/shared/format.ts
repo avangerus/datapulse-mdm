@@ -20,3 +20,14 @@ export function formatPercent(value: number | undefined): string {
 export function shortId(value: string): string {
   return value.length > 8 ? `${value.slice(0, 8)}…` : value;
 }
+
+export function looksLikeUuid(value: string): boolean {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu.test(value.trim());
+}
+
+// An actor id from the API is a raw subject (often a UUID) with no display-name resolution available.
+// Show a human-readable value only when it is not itself a UUID; otherwise defer to «Технические сведения».
+export function humanActor(value: string | undefined): string {
+  if (value === undefined || value.trim() === "") return "—";
+  return looksLikeUuid(value) ? "—" : value;
+}

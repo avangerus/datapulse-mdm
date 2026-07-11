@@ -21,7 +21,9 @@ export type InvokeResult<T> = Readonly<{
   body: T;
 }>;
 
-export async function exchangeAuthorizationCode(tokenUrl: string, body: URLSearchParams): Promise<string> {
+export type OidcTokens = Readonly<{ accessToken: string; idToken: string }>;
+
+export async function exchangeAuthorizationCode(tokenUrl: string, body: URLSearchParams): Promise<OidcTokens> {
   const response = await fetch(tokenUrl, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
@@ -29,14 +31,14 @@ export async function exchangeAuthorizationCode(tokenUrl: string, body: URLSearc
   });
   const text = await response.text();
   if (!response.ok) throw new Error(`OIDC token exchange failed (${response.status}): ${text || "empty response"}`);
-  let tokens: { access_token?: string };
+  let tokens: { access_token?: string; id_token?: string };
   try {
-    tokens = JSON.parse(text) as { access_token?: string };
+    tokens = JSON.parse(text) as { access_token?: string; id_token?: string };
   } catch (error) {
     throw new Error("OIDC token endpoint returned malformed JSON", { cause: error });
   }
   if (tokens.access_token === undefined) throw new Error("OIDC token endpoint returned no access token");
-  return tokens.access_token;
+  return { accessToken: tokens.access_token, idToken: tokens.id_token ?? "" };
 }
 
 function resolvePath(template: string, params: PathParams): string {

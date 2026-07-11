@@ -108,6 +108,21 @@ export function label(family: LabelFamily, code: string): string {
   return value === undefined ? code : value;
 }
 
+// OIDC scope code -> human-readable Russian right, for the «Права доступа» display. The raw
+// scope codes stay in «Технические сведения».
+const RIGHTS: Record<string, string> = {
+  "mdm:read": "Просмотр данных",
+  "mdm:ingest": "Загрузка данных",
+  "mdm:steward": "Согласование и решения",
+  "mdm:change": "Изменение записей",
+  "mdm:model": "Модели (типы сущностей)",
+  openid: "Вход в систему",
+};
+
+export function right(scope: string): string {
+  return RIGHTS[scope] ?? scope;
+}
+
 // User-facing English error strings surfaced by the client transport / auth flow.
 // Server-provided Problem titles are already localized and are left untouched.
 const ERROR_MESSAGES: Record<string, string> = {
