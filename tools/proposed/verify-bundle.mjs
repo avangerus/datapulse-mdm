@@ -50,8 +50,8 @@ const MANIFEST = {
   "quality-gate.mjs": "08a0e3ca799e943d550ae58aad7b2422c573131c3c6f476b0f5055bf77ad7b0f",
   "pre-tool.mjs": "2e9530748241fd2e0399bccdd123d5debdb34c67f674c7e7169fba6c4f87c690",
   "settings.json": "b5e65b7cb8c4231d00324bfac35200fbc5f85ef7d6a255ab96381c5248d6f183",
-  "README.md": "316f19a447b5cd37817be01f97374478e177eafa134803146e9987b8b48cdf0a",
-  [SELF_NAME]: "dedeb37f36216747f6a395f7c93faf246964059ae13a4fedc68198e86f2a0d76",
+  "README.md": "0549ee9c5f6afedb9a628fc8eeba365dfbaa85ee56dcc8ede23bc7f204c0116a",
+  [SELF_NAME]: "bf3af46b83dfe1b911b7e41d961b0b907e94741c1dfa7b7e0e53a15400bdd46c",
 };
 
 function sha256Of(path) {

@@ -1,8 +1,8 @@
 // upgrade-probe.mjs
 //
-// audit-8 (tools/proposed/full-gate.mjs, requirement 3): FROZEN ORACLE that proves
-// a POPULATED V0015 database upgrades to V0016+V0017 safely. This is not a
-// structural/grep proof: it builds a REAL throwaway postgres, applies ONLY
+// audit-8/9 (tools/proposed/full-gate.mjs, requirement 3): FROZEN ORACLE that
+// proves a POPULATED V0015 database upgrades to V0016+V0017 safely. This is not
+// a structural/grep proof: it builds a REAL throwaway postgres, applies ONLY
 // V0001..V0015 (V0016/V0017 are deliberately withheld), seeds real legacy rows
 // through direct INSERTs as the migration superuser (RLS-bypassing, exactly as a
 // pre-audit-6/7 production database would already contain them), THEN applies
@@ -14,7 +14,10 @@
 //        A (AMBIGUOUS)  -- a manual-override provenance row with NO immutable
 //                          override_id (the column does not exist at V0015),
 //                          whose source_record_version.ingested_by IS set (so A
-//                          is ambiguous ONLY via the override, not the source);
+//                          is ambiguous ONLY via the override, not the source),
+//                          plus a real entity_membership linking A's master to
+//                          its one source record (so a later real recalculation
+//                          can resolve a genuine origin initiator);
 //        B (PROVABLE)   -- two attribute_provenance rows (manual_override=false)
 //                          from two distinct, non-null ingesters, plus a
 //                          mdm_audit.golden_version_origin row with
@@ -27,35 +30,63 @@
 //      ambiguous-override reason and has ZERO author-set rows; B is NOT
 //      quarantined and its exact author set (2 sources + 1 requester) was
 //      backfilled;
-//   5. LIVE, over a real app_runtime TCP connection with the session identity
+//   5. GAP1 (audit-9): a REAL superuser INSERT of a NEW attribute_provenance
+//      row (manual_override=true, override_id=NULL, referencing B's existing
+//      golden version + source version) is rejected with EXACTLY SQLSTATE
+//      23514 AND the violated constraint name
+//      'attribute_provenance_override_presence' -- proving the V0016 NOT VALID
+//      CHECK still enforces every NEW row even though it was left unvalidated
+//      against pre-existing legacy rows;
+//   6. LIVE, over a real app_runtime TCP connection with the session identity
 //      GUCs set: mdm_api.record_lifecycle_approval on A's quarantined base
 //      version raises SQLSTATE 42501 with "is quarantined pending
 //      recalculation" (the quarantine gate fires BEFORE the published-model
 //      lookup, so no model needs to be published for this assertion); the SAME
 //      call on B's non-quarantined base version does NOT raise that error (it
-//      may fail later for an unrelated reason, e.g. 22023 no published model);
-//   6. a real operator recalculation (the granted 13-arg
+//      may fail later for an unrelated reason);
+//   7. a real operator recalculation (the granted 13-arg
 //      mdm_api.calculate_golden_record(..., p_issues, p_reason) wrapper, over
 //      app_runtime) on A's master entity, with valid source-derived
 //      (manual_override=false) provenance, produces a NEW golden version that
-//      HAS a recorded author set, is NOT quarantined, and no longer hits the
-//      quarantine gate on a lifecycle call;
-//   7. across the whole seeded database: no golden_version_author row was ever
+//      HAS a recorded author set and is NOT quarantined;
+//   8. GAP2 (audit-9): a REAL published 'supplier' model (with a
+//      draft->published lifecycle transition and a data_steward approval
+//      policy, no blocking guards) is built live; an INDEPENDENT reviewer
+//      ('reviewer-ind', bound to data_steward, NOT in A's recalculated
+//      author set) records a REAL mdm_api.record_lifecycle_approval that
+//      SUCCEEDS (returns a uuid, no error -- specifically NOT 22023/42501);
+//      a SECOND independent actor ('executor-ind') then drives a REAL
+//      mdm_api.transition_lifecycle that also SUCCEEDS, and the resulting new
+//      golden version's lifecycle_state is genuinely 'published' -- this is
+//      the proof the old assertion never made: recalculation doesn't merely
+//      clear the quarantine flag, it restores a lifecycle that truly WORKS;
+//   9. GAP3 (audit-9): using the SAME published model (no recalculation), the
+//      SAME independent reviewer/executor pair drive a REAL approval +
+//      transition to completion against B's untouched historical version 1,
+//      proving the fully-provable legacy path was never lifecycle-broken
+//      either;
+//  10. across the whole seeded database: no golden_version_author row was ever
 //      given the guessed author 'unknown', and no golden_record_version is
 //      left in a permissive gap (neither an author set NOR a quarantine row).
 //
 // Every step is live against the real running container; the probe exits
 // non-zero on the first failure and always tears its throwaway container down
 // (success or failure). Prints `UPGRADE-PROBE: N/N PASS` only when every step
-// truly ran and passed.
+// truly ran and passed. Steps 8/9's success assertions are POSITIVE and exact:
+// a 22023 or 42501 (or any other error) is a thrown, fail-loud FAILURE there,
+// never silently accepted as if it were a pass.
 //
 // Reuses tools/probe-concurrency.mjs's exported stopDatabase / psql / psqlValue
-// / setRolePasswords / roleUrl / parseError. startDatabase() itself is NOT
-// reused for the initial build: it applies EVERY migration file found on disk
-// (including V0016/V0017), but this probe must apply ONLY V0001..V0015 first --
-// so the container/psql patterns below mirror startDatabase()'s own docker
-// run / readiness / `docker cp` + `psql -f` loop (tools/probe-concurrency.mjs,
-// tools/probe-runner.mjs), scoped to a filtered migration subset.
+// / setRolePasswords / roleUrl / parseError / sha256Hex. startDatabase() itself
+// is NOT reused for the initial build: it applies EVERY migration file found on
+// disk (including V0016/V0017), but this probe must apply ONLY V0001..V0015
+// first -- so the container/psql patterns below mirror startDatabase()'s own
+// docker run / readiness / `docker cp` + `psql -f` loop
+// (tools/probe-concurrency.mjs, tools/probe-runner.mjs), scoped to a filtered
+// migration subset. The GAP2/GAP3 published-model + approval/transition
+// fixture mirrors tools/probe-runner.mjs's probe 11 (multi-step SoD) template
+// verbatim: identity-aware calls, `grantRole` via app_admin, and the 13-arg
+// calculate_golden_record call shape.
 //
 // Cross-platform (Windows/Git-Bash): every docker invocation is spawned via an
 // argv array (no shell), and MSYS_NO_PATHCONV=1 is set on the docker child's
@@ -69,7 +100,7 @@ import { spawnSync } from "node:child_process";
 import { readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { stopDatabase, psql, psqlValue, setRolePasswords, roleUrl, parseError } from "./probe-concurrency.mjs";
+import { stopDatabase, psql, psqlValue, setRolePasswords, roleUrl, parseError, sha256Hex } from "./probe-concurrency.mjs";
 
 const ROOT = resolve(fileURLToPath(import.meta.url), "..", "..");
 const POSTGRES_IMAGE = "postgres:18.4-alpine3.23";
@@ -211,6 +242,12 @@ INSERT INTO mdm_data.golden_record_version(id,tenant_id,master_entity_id,version
  VALUES ('a4a4a4a4-0000-0000-0000-0000000000a4','${tenant}','a1a1a1a1-0000-0000-0000-0000000000a1',1,1,'{"x":1}',0.9,'calculated',now());
 INSERT INTO mdm_data.attribute_provenance(id,tenant_id,golden_record_version_id,attribute_path,selected_value,source_record_version_id,selection_rule_id,confidence,manual_override,selected_at)
  VALUES (gen_random_uuid(),'${tenant}','a4a4a4a4-0000-0000-0000-0000000000a4','/x','1','a3a3a3a3-0000-0000-0000-0000000000a3','legacy-override',0.9,true,now());
+-- A real entity_membership linking A's master to its one source record, exactly
+-- as a genuine legacy master would already have (GAP2: without this, a later
+-- real recalculation's origin-initiator lookup, which reads entity_membership,
+-- would resolve NULL and fail-closed with 42501 instead of proving success).
+INSERT INTO mdm_data.entity_membership(id,tenant_id,master_entity_id,source_record_id,membership_type,match_decision_id,added_at,added_by)
+ VALUES (gen_random_uuid(),'${tenant}','a1a1a1a1-0000-0000-0000-0000000000a1','a2a2a2a2-0000-0000-0000-0000000000a2','automatic',gen_random_uuid(),now(),'linker-legacy-a');
 
 -- ===== Version B: PROVABLE historical version (2 distinct source authors, no
 -- override, change-request origin -> requester). =====
@@ -237,6 +274,22 @@ const SOURCE_VERSION_A = "a3a3a3a3-0000-0000-0000-0000000000a3";
 const GOLDEN_A = "a4a4a4a4-0000-0000-0000-0000000000a4";
 const MASTER_B = "b1b1b1b1-0000-0000-0000-0000000000b1";
 const GOLDEN_B = "b6b6b6b6-0000-0000-0000-0000000000b6";
+const SOURCE_VERSION_B1 = "b3b3b3b3-0000-0000-0000-0000000000b3";
+
+// GAP2/GAP3 (audit-9): a real published 'supplier' model, mirroring
+// tools/probe-runner.mjs's probe 11 template -- ONE lifecycle transition
+// (draft->published) gated by ONE approval policy requiring data_steward, no
+// blocking guards (guards key intentionally omitted).
+const SUPPLIER_MODEL_DEF = JSON.stringify({
+  entityType: "supplier",
+  approvalPolicies: { pub: { requiredRoles: ["data_steward"], minApprovals: 1 } },
+  lifecycle: {
+    initialState: "draft",
+    states: ["draft", "published"],
+    transitions: [{ event: "publish", from: "draft", to: "published", approvalPolicy: "pub" }],
+  },
+});
+const SUPPLIER_MODEL_CHECKSUM = sha256Hex(SUPPLIER_MODEL_DEF);
 
 // Identity-aware call helpers (audit-6/7/8 contract): every mutation function
 // asserts (tenant, actor) against the session GUCs, so each call establishes
@@ -252,6 +305,35 @@ function callFnAs(container, url, tenant, actor, sql) {
 function callErrAs(container, url, tenant, actor, sql) {
   const out = psql(container, withIdentity(tenant, actor, sql), { url, onErrorStop: false, tuplesOnly: true, allowFail: true });
   return parseError((out.stdout || "") + (out.stderr || ""));
+}
+// Run a mutation expected to genuinely SUCCEED (GAP2/GAP3): captures the
+// SQLSTATE explicitly (like callErrAs) rather than relying on a thrown docker
+// exit, so a 22023/42501/any other error is caught and reported with its exact
+// SQLSTATE and message -- NEVER silently treated as if it were a pass. Returns
+// the returned uuid only when no ERROR was observed AND the value is a uuid.
+function callOkAs(container, url, tenant, actor, sql, label) {
+  const out = psql(container, withIdentity(tenant, actor, sql), { url, onErrorStop: false, tuplesOnly: true, allowFail: true });
+  const combined = (out.stdout || "") + (out.stderr || "");
+  const err = parseError(combined);
+  if (err) {
+    throw new Error(`${label}: expected a SUCCESS (SQLSTATE 00000), got SQLSTATE ${err.sqlstate} "${err.message}" -- ${
+      err.sqlstate === "22023" || err.sqlstate === "42501"
+        ? "this is exactly the false-positive failure mode this probe must never accept as a pass"
+        : "unexpected error"
+    }`);
+  }
+  const lines = (out.stdout || "").trim().split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const value = lines.length ? lines[lines.length - 1] : "";
+  if (!/^[0-9a-f-]{36}$/.test(value)) {
+    throw new Error(`${label}: expected a uuid on success, got ${JSON.stringify(value)}`);
+  }
+  return value;
+}
+// grant a role via app_admin (identity = 'role-admin'), mirroring
+// tools/probe-runner.mjs's grantRole helper verbatim.
+function grantRole(container, adminUrl, tenant, subject, role) {
+  callFnAs(container, adminUrl, tenant, "role-admin",
+    `SELECT mdm_api.grant_actor_role('${tenant}'::uuid, 'role-admin', gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), '${subject}', '${role}', 'grant ${role}')`);
 }
 
 async function main() {
@@ -312,62 +394,137 @@ async function main() {
   }
   record(4, `backfill classification correct: A quarantined (reason='${reasonA}', 0 author rows); B not quarantined (source authors={${sourceAuthorsB}}, requester=${requesterAuthorsB})`);
 
-  // ===================== Step 5: LIVE quarantine gate over app_runtime =========
+  // ===================== Step 5 (GAP1): real new-row strict CHECK enforcement ==
+  // A REAL superuser INSERT of a brand-new attribute_provenance row
+  // (manual_override=true, override_id=NULL, referencing B's existing golden
+  // version + one of B's existing source_record_version ids) must be rejected
+  // by the V0016 NOT VALID CHECK -- proving it still enforces every NEW row
+  // even though it was left unvalidated against the legacy rows already in the
+  // table (that unvalidated leniency is exactly what let the populated upgrade
+  // in step 3 succeed). A wrong SQLSTATE or a missing/wrong constraint name is
+  // a FAIL, not a pass.
+  const gap1Sql = `INSERT INTO mdm_data.attribute_provenance(id,tenant_id,golden_record_version_id,attribute_path,selected_value,source_record_version_id,selection_rule_id,confidence,manual_override,override_id,selected_at) VALUES (gen_random_uuid(), '${tenant}', '${GOLDEN_B}', '/gap1-check', '"1"'::jsonb, '${SOURCE_VERSION_B1}', 'gap1-check-rule', 0.9, true, NULL, now())`;
+  const gap1Result = psql(container, gap1Sql, { onErrorStop: false, allowFail: true });
+  const gap1Combined = (gap1Result.stdout || "") + (gap1Result.stderr || "");
+  const gap1Err = parseError(gap1Combined);
+  const gap1ConstraintMatch = gap1Combined.match(/violates check constraint "([^"]+)"/);
+  if (!gap1Err || gap1Err.sqlstate !== "23514") {
+    throw new Error(`step 5 (GAP1): expected a NEW-row INSERT to be rejected with SQLSTATE 23514, got ${gap1Err ? gap1Err.sqlstate + " " + gap1Err.message : "no error (the INSERT unexpectedly succeeded)"}`);
+  }
+  if (!gap1ConstraintMatch || gap1ConstraintMatch[1] !== "attribute_provenance_override_presence") {
+    throw new Error(`step 5 (GAP1): expected the violated constraint name 'attribute_provenance_override_presence', got ${JSON.stringify(gap1ConstraintMatch ? gap1ConstraintMatch[1] : null)} (full psql output: ${gap1Combined})`);
+  }
+  record(5, `GAP1: a REAL new-row INSERT (manual_override=true, override_id=NULL) is rejected with SQLSTATE ${gap1Err.sqlstate}, constraint '${gap1ConstraintMatch[1]}'`);
+  note(`psql: ${gap1Err.sqlstate}: ${gap1Err.message}`);
+
+  // ===================== Step 6: LIVE quarantine gate over app_runtime =========
   const RUNTIME_PW = "runtime_" + randomUUID().replaceAll("-", "");
-  setRolePasswords(container, { app_runtime: RUNTIME_PW });
+  const ADMIN_PW = "admin_" + randomUUID().replaceAll("-", "");
+  setRolePasswords(container, { app_runtime: RUNTIME_PW, app_admin: ADMIN_PW });
   const runtime = roleUrl("app_runtime", RUNTIME_PW);
+  const adminUrl = roleUrl("app_admin", ADMIN_PW);
   const reviewer = "reviewer-rita";
 
   const errA = callErrAs(container, runtime, tenant, reviewer,
     `SELECT mdm_api.record_lifecycle_approval('${tenant}'::uuid, '${reviewer}', gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), '${MASTER_A}'::uuid, 'publish', 1, 'data_steward', 'attempt approval on quarantined base A')`);
   if (!errA || errA.sqlstate !== "42501" || !/is quarantined pending recalculation/.test(errA.message)) {
-    throw new Error(`step 5: expected 42501 "is quarantined pending recalculation" on A, got ${errA ? errA.sqlstate + " " + errA.message : "no error (call unexpectedly succeeded)"}`);
+    throw new Error(`step 6: expected 42501 "is quarantined pending recalculation" on A, got ${errA ? errA.sqlstate + " " + errA.message : "no error (call unexpectedly succeeded)"}`);
   }
   const errB = callErrAs(container, runtime, tenant, reviewer,
     `SELECT mdm_api.record_lifecycle_approval('${tenant}'::uuid, '${reviewer}', gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), '${MASTER_B}'::uuid, 'publish', 1, 'data_steward', 'same call on non-quarantined base B')`);
   if (errB && errB.sqlstate === "42501" && /is quarantined pending recalculation/.test(errB.message)) {
-    throw new Error(`step 5: B must NOT hit the quarantine gate, got ${errB.sqlstate} ${errB.message}`);
+    throw new Error(`step 6: B must NOT hit the quarantine gate, got ${errB.sqlstate} ${errB.message}`);
   }
-  record(5, `LIVE over app_runtime: A -> 42501 "${errA.message}"; B -> ${errB ? errB.sqlstate + " " + errB.message + " (NOT the quarantine error)" : "no error"}`);
+  record(6, `LIVE over app_runtime: A -> 42501 "${errA.message}"; B -> ${errB ? errB.sqlstate + " " + errB.message + " (NOT the quarantine error)" : "no error"}`);
 
-  // ===================== Step 6: controlled recalculation clears quarantine ====
+  // ===================== Step 7: controlled recalculation clears quarantine ====
   const recalcActor = "recalc-bot";
   const prov = JSON.stringify([{ attributePath: "/x", sourceRecordVersionId: SOURCE_VERSION_A, selectionRuleId: "recalc-rule" }]);
   const newGolden = callFnAs(container, runtime, tenant, recalcActor,
     `SELECT mdm_api.calculate_golden_record('${tenant}'::uuid, '${recalcActor}', gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), '${MASTER_A}'::uuid, 1, ${jb('{"x":1}')}, 0.95, NULL, ${jb(prov)}, '[]'::jsonb, 'controlled recalculation of quarantined A')`);
   if (!/^[0-9a-f-]{36}$/.test(newGolden)) {
-    throw new Error(`step 6: recalculation did not return a golden version uuid, got ${JSON.stringify(newGolden)}`);
+    throw new Error(`step 7: recalculation did not return a golden version uuid, got ${JSON.stringify(newGolden)}`);
   }
   const newAuthors = psqlValue(container,
     `SELECT string_agg(author, ',' ORDER BY author) FROM mdm_audit.golden_version_author WHERE tenant_id='${tenant}' AND golden_record_version_id='${newGolden}' AND author_kind='source'`);
   if (newAuthors !== "ingester-a") {
-    throw new Error(`step 6: recalculated version should record source author 'ingester-a', got '${newAuthors}'`);
+    throw new Error(`step 7: recalculated version should record source author 'ingester-a', got '${newAuthors}'`);
   }
   const newQuarantineCount = psqlValue(container, `SELECT count(*) FROM mdm_audit.golden_version_quarantine WHERE tenant_id='${tenant}' AND golden_record_version_id='${newGolden}'`);
   if (newQuarantineCount !== "0") {
-    throw new Error(`step 6: recalculated version must NOT be quarantined, found ${newQuarantineCount} row(s)`);
+    throw new Error(`step 7: recalculated version must NOT be quarantined, found ${newQuarantineCount} row(s)`);
   }
   const newBaseVersion = psqlValue(container, `SELECT version FROM mdm_data.golden_record_version WHERE tenant_id='${tenant}' AND id='${newGolden}'`);
-  const errNew = callErrAs(container, runtime, tenant, reviewer,
-    `SELECT mdm_api.record_lifecycle_approval('${tenant}'::uuid, '${reviewer}', gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), '${MASTER_A}'::uuid, 'publish', ${newBaseVersion}, 'data_steward', 'approval attempt on recalculated version')`);
-  if (errNew && errNew.sqlstate === "42501" && /is quarantined pending recalculation/.test(errNew.message)) {
-    throw new Error(`step 6: recalculated version must not re-hit the quarantine gate, got ${errNew.sqlstate} ${errNew.message}`);
-  }
-  record(6, `recalculation of A's master produced golden ${newGolden} (v${newBaseVersion}): author set={${newAuthors}}, quarantine rows=0, lifecycle call -> ${errNew ? errNew.sqlstate + " " + errNew.message + " (NOT the quarantine error)" : "no error"}`);
+  record(7, `recalculation of A's master produced golden ${newGolden} (v${newBaseVersion}): author set={${newAuthors}}, quarantine rows=0`);
 
-  // ===================== Step 7: no invented/lost authors, no permissive gap ===
+  // ===================== Step 8 (GAP2): REAL published-model lifecycle SUCCESS
+  // for A's recalculated v2 -- the false-positive this audit closes: the OLD
+  // assertion only proved v2 was not quarantined and that a lifecycle call
+  // failed at 22023 (no published model); it never proved a real
+  // approval/transition actually SUCCEEDS. Here a real 'supplier' model is
+  // published, and TWO independent actors (neither the recalculated version's
+  // author) drive a genuine approval then a genuine transition to completion.
+  callFnAs(container, runtime, tenant, "model-designer",
+    `SELECT mdm_api.create_model_version('${tenant}'::uuid, 'model-designer', gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), 'supplier', ${jb(SUPPLIER_MODEL_DEF)}, '${SUPPLIER_MODEL_CHECKSUM}', 'draft supplier model')`);
+  callFnAs(container, runtime, tenant, "model-designer",
+    `SELECT mdm_api.publish_model_version('${tenant}'::uuid, 'model-designer', gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), 'supplier', 1, 'publish supplier model')`);
+
+  grantRole(container, adminUrl, tenant, "reviewer-ind", "data_steward");
+
+  const reviewerInAuthorsA = psqlValue(container,
+    `SELECT count(*) FROM mdm_audit.golden_version_author WHERE tenant_id='${tenant}' AND golden_record_version_id='${newGolden}' AND author='reviewer-ind'`);
+  if (reviewerInAuthorsA !== "0") {
+    throw new Error(`step 8 (GAP2): precondition failed -- reviewer-ind must NOT be in v2's author set, found ${reviewerInAuthorsA} row(s)`);
+  }
+
+  const approvalIdA = callOkAs(container, runtime, tenant, "reviewer-ind",
+    `SELECT mdm_api.record_lifecycle_approval('${tenant}'::uuid, 'reviewer-ind', gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), '${MASTER_A}'::uuid, 'publish', ${newBaseVersion}, 'data_steward', 'reviewer-ind approves recalculated A v2')`,
+    "step 8 (GAP2 approval on A's v2)");
+  const transitionIdA = callOkAs(container, runtime, tenant, "executor-ind",
+    `SELECT mdm_api.transition_lifecycle('${tenant}'::uuid, 'executor-ind', gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), '${MASTER_A}'::uuid, 'publish', ${newBaseVersion}, 'executor-ind executes publish on A v2')`,
+    "step 8 (GAP2 transition on A's v2)");
+  const publishedStateA = psqlValue(container,
+    `SELECT lifecycle_state FROM mdm_data.golden_record_version WHERE tenant_id='${tenant}' AND id='${transitionIdA}'`);
+  if (publishedStateA !== "published") {
+    throw new Error(`step 8 (GAP2): expected the transitioned version's lifecycle_state to be 'published', got ${JSON.stringify(publishedStateA)}`);
+  }
+  record(8, `GAP2: REAL approval (uuid ${approvalIdA}, SQLSTATE 00000, NOT 22023/42501) + REAL transition (uuid ${transitionIdA}, SQLSTATE 00000, NOT 22023/42501) SUCCEEDED for A's recalculated v${newBaseVersion}; new version lifecycle_state='${publishedStateA}'`);
+
+  // ===================== Step 9 (GAP3): REAL published-model lifecycle SUCCESS
+  // for provable historical B -- same published model, same independent
+  // reviewer/executor pair, B's untouched version 1 (never recalculated).
+  const reviewerInAuthorsB = psqlValue(container,
+    `SELECT count(*) FROM mdm_audit.golden_version_author WHERE tenant_id='${tenant}' AND golden_record_version_id='${GOLDEN_B}' AND author='reviewer-ind'`);
+  if (reviewerInAuthorsB !== "0") {
+    throw new Error(`step 9 (GAP3): precondition failed -- reviewer-ind must NOT be in B's author set {ingester-b1,ingester-b2,requester-b}, found ${reviewerInAuthorsB} row(s)`);
+  }
+
+  const approvalIdB = callOkAs(container, runtime, tenant, "reviewer-ind",
+    `SELECT mdm_api.record_lifecycle_approval('${tenant}'::uuid, 'reviewer-ind', gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), '${MASTER_B}'::uuid, 'publish', 1, 'data_steward', 'reviewer-ind approves historical B v1')`,
+    "step 9 (GAP3 approval on B's v1)");
+  const transitionIdB = callOkAs(container, runtime, tenant, "executor-ind",
+    `SELECT mdm_api.transition_lifecycle('${tenant}'::uuid, 'executor-ind', gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), '${MASTER_B}'::uuid, 'publish', 1, 'executor-ind executes publish on B v1')`,
+    "step 9 (GAP3 transition on B's v1)");
+  const publishedStateB = psqlValue(container,
+    `SELECT lifecycle_state FROM mdm_data.golden_record_version WHERE tenant_id='${tenant}' AND id='${transitionIdB}'`);
+  if (publishedStateB !== "published") {
+    throw new Error(`step 9 (GAP3): expected the transitioned version's lifecycle_state to be 'published', got ${JSON.stringify(publishedStateB)}`);
+  }
+  record(9, `GAP3: REAL approval (uuid ${approvalIdB}, SQLSTATE 00000, NOT 22023/42501) + REAL transition (uuid ${transitionIdB}, SQLSTATE 00000, NOT 22023/42501) SUCCEEDED for B's untouched historical v1; new version lifecycle_state='${publishedStateB}'`);
+
+  // ===================== Step 10: no invented/lost authors, no permissive gap ==
   const unknownAuthors = psqlValue(container, `SELECT count(*) FROM mdm_audit.golden_version_author WHERE author='unknown'`);
   if (unknownAuthors !== "0") {
-    throw new Error(`step 7: found ${unknownAuthors} golden_version_author row(s) with the guessed author 'unknown'`);
+    throw new Error(`step 10: found ${unknownAuthors} golden_version_author row(s) with the guessed author 'unknown'`);
   }
   const permissiveGap = psqlValue(container, `
     SELECT count(*) FROM mdm_data.golden_record_version grv
      WHERE NOT EXISTS (SELECT 1 FROM mdm_audit.golden_version_author a WHERE a.tenant_id = grv.tenant_id AND a.golden_record_version_id = grv.id)
        AND NOT EXISTS (SELECT 1 FROM mdm_audit.golden_version_quarantine q WHERE q.tenant_id = grv.tenant_id AND q.golden_record_version_id = grv.id)`);
   if (permissiveGap !== "0") {
-    throw new Error(`step 7: found ${permissiveGap} golden_record_version row(s) with NEITHER an author set NOR a quarantine record (permissive gap)`);
+    throw new Error(`step 10: found ${permissiveGap} golden_record_version row(s) with NEITHER an author set NOR a quarantine record (permissive gap)`);
   }
-  record(7, "no invented authors (0 'unknown' rows) and no permissive gap (every golden version has either an author set or a quarantine record)");
+  record(10, "no invented authors (0 'unknown' rows) and no permissive gap (every golden version has either an author set or a quarantine record)");
 
   return container;
 }
@@ -383,7 +540,7 @@ try {
   stopDatabase(container);
 }
 
-const total = 7;
+const total = 10;
 const passed = results.filter((r) => r.passed).length;
 process.stdout.write("\n===== UPGRADE PROBE SUMMARY (audit-8, requirement 3) =====\n");
 for (const r of results) process.stdout.write(`  step ${r.id}: ${r.passed ? "PASS" : "FAIL"} -- ${r.name}\n`);

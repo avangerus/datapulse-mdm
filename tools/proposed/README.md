@@ -305,24 +305,49 @@ checkout: единственный красный гейт — `GIT`, из-за 
 
 ### Аудит-8 — что добавлено сверх аудита-7
 
-**tools/upgrade-probe.mjs (новый файл, замороженный как остальные пробы):**
-1. **Migration-UPGRADE FROZEN ORACLE (требование 3):** новый самодостаточный
+**tools/upgrade-probe.mjs (новый файл, замороженный как остальные пробы; аудит-9
+закрыл два false-positive в этом пробе — см. пункты 5/8/9 ниже):**
+1. **Migration-UPGRADE FROZEN ORACLE (требование 3), 10 шагов:** самодостаточный
    пробный скрипт строит одноразовый `postgres:18.4-alpine3.23`, применяет
    ТОЛЬКО `V0001..V0015`, сеет вживую две легаси golden-версии (A — с
-   `manual_override=true` без immutable `override_id`, ambiguous; B — с двумя
-   различными source-авторами и `change-request`-origin, provable), затем живьём
-   применяет `V0016` и `V0017` и требует их exit-код 0 на УЖЕ ЗАПОЛНЕННОЙ базе —
+   `manual_override=true` без immutable `override_id`, ambiguous, плюс реальная
+   `entity_membership`, как у настоящего легаси-мастера; B — с двумя различными
+   source-авторами и `change-request`-origin, provable), затем живьём применяет
+   `V0016` и `V0017` и требует их exit-код 0 на УЖЕ ЗАПОЛНЕННОЙ базе (шаги 1-3) —
    это и есть проверяемый факт (апгрейд не падает на реальных легаси-данных).
-   Дальше проб живьём проверяет: карантин + backfill-классификацию (A в
+   Шаг 4 проверяет карантин + backfill-классификацию (A в
    `mdm_audit.golden_version_quarantine`, 0 строк author-set; B не в карантине,
-   точный набор авторов); что LIVE-вызов `mdm_api.record_lifecycle_approval`
-   через `app_runtime` на карантинной версии A получает `42501 "is quarantined
-   pending recalculation"`, а тот же вызов на B — НЕ эту ошибку; что реальная
+   точный набор авторов). **Шаг 5 (аудит-9, закрывает false-positive #1):**
+   реальный superuser-INSERT НОВОЙ строки `attribute_provenance`
+   (`manual_override=true`, `override_id=NULL`) обязан быть отклонён РОВНО с
+   SQLSTATE `23514` И именем нарушенного constraint'а
+   `attribute_provenance_override_presence` — доказывает, что V0016's `NOT
+   VALID` CHECK по-прежнему принудительно применяется к каждой НОВОЙ строке,
+   хотя он не был провалидирован против уже существующих легаси-строк. Шаг 6:
+   LIVE-вызов `mdm_api.record_lifecycle_approval` через `app_runtime` на
+   карантинной версии A получает `42501 "is quarantined pending
+   recalculation"`, а тот же вызов на B — НЕ эту ошибку. Шаг 7: реальная
    рекалькуляция (`calculate_golden_record`, 13-арг обёртка) снимает карантин с
-   новой версии (author-set записан, карантина нет, lifecycle снова работает);
-   и что нигде не появился выдуманный автор `'unknown'` и не осталось
-   golden-версии без author-set И без карантина одновременно (permissive gap).
-   Печатает `UPGRADE-PROBE: N/N PASS` только если каждый шаг реально выполнился.
+   новой версии (author-set записан, карантина нет). **Шаг 8 (аудит-9,
+   закрывает false-positive #2 — версия A):** публикуется РЕАЛЬНАЯ модель
+   `supplier` (переход `draft->published`, approval-политика `data_steward`,
+   без блокирующих guard'ов), независимый ревьюер `reviewer-ind` (НЕ из
+   author-set рекалькулированной версии) реально вызывает
+   `record_lifecycle_approval` и получает УСПЕХ (uuid, SQLSTATE `00000`, явно
+   НЕ `22023`/`42501`), затем независимый исполнитель `executor-ind` реально
+   вызывает `transition_lifecycle` — тоже УСПЕХ — и итоговая
+   `golden_record_version.lifecycle_state` действительно равна `'published'`.
+   Старое утверждение доказывало только "не в карантине" и что lifecycle-вызов
+   падает с `22023` (нет опубликованной модели) — теперь доказан настоящий
+   успешный approval+transition. **Шаг 9 (аудит-9, версия B):** той же
+   опубликованной моделью и той же независимой парой ревьюер/исполнитель
+   доказывается настоящий успешный approval+transition над НЕТРОНУТОЙ
+   исторической версией B (v1), тоже до `lifecycle_state='published'`. Шаг 10:
+   нигде не появился выдуманный автор `'unknown'` и не осталось golden-версии
+   без author-set И без карантина одновременно (permissive gap).
+   Печатает `UPGRADE-PROBE: N/N PASS` (`N`=10) только если каждый шаг реально
+   выполнился и ни один `22023`/`42501` не был засчитан как успех там, где
+   требуется настоящий успех.
 
 **full-gate.mjs:**
 2. Новая стадия `stageUpgrade()` запускает `node tools/upgrade-probe.mjs` тем же
