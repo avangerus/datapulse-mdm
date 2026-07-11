@@ -1,19 +1,184 @@
-// Full quality gate: policy gates -> backend build+tests -> frontend audit+gate
-// -> clean-database migration apply + invariants -> docker compose build/up/health smoke.
-// Single source of truth for gate.ps1 and the Claude Stop hook.
+// PROPOSED replacement for tools/full-gate.mjs (frozen; requires a manual,
+// out-of-band copy by a human: the agent cannot modify its own poka-yoke).
 //
-// Note on `docker compose down -v` below: it removes ONLY the isolated
-// `datapulse-smoke_*` volume created by this script. It runs via spawnSync
-// (not the Claude Bash tool), so the pre-tool hook rule that blocks
-// interactive `docker compose down -v` does not and must not apply here.
+// Changes vs the prior proposed version (audit-5 hardening):
+//  1. Stage 4 readiness probe uses TCP (`pg_isready -h 127.0.0.1`): the official
+//     postgres image's temporary initdb server answers on the unix socket only.
+//  2. SERIALIZE-ONLY lock: the lock file is created with an exclusive open
+//     (writeFileSync flag "wx") carrying an owner token. A second run does NOT
+//     read or adopt another run's result. It BLOCKS until the lock frees, then
+//     loops back and acquires the lock ITSELF, and runs the full gate itself.
+//     There is no result file and no adoption path (removed from the prior
+//     proposed version, which is exactly the defect audit-5 flags: adopting a
+//     foreign PASS means a run that never executed its own stages can exit 0).
+//     An empty or partially written lock is never treated as stale (only a
+//     fully-written token whose PID is dead is reclaimed).
+//  3. SIGINT/SIGTERM are handled: the handler tears down the EXACT resources
+//     this run created — recorded in `activeResources` as they are created
+//     ({ composeFiles, env, projectName } for a compose stack and/or
+//     dbContainerName for a throwaway database container) — and releases the
+//     lock before exiting. No wildcard teardown that could hit an unrelated
+//     stack: `down` always names this run's -p <project> and -f <files>.
+//  4. New stage 5/7: role-aware executable probes (tools/probe-runner.mjs,
+//     tools/probe-concurrency.mjs). tools/probes-v14.sql is SECTION-GATED
+//     (`-v section=...`) and role-aware (app_runtime / app_worker); confirmed
+//     from tools/probe-concurrency.mjs's own source that it — and, per its
+//     header, tools/probe-runner.mjs too — is fully self-contained: each
+//     stands up its OWN throwaway postgres (startDatabase(), fully migrated),
+//     runs its probes, and tears its own container down (stopDatabase()) when
+//     invoked directly. This gate therefore just runs both as plain
+//     subprocesses and does not manage a database for this stage itself. A
+//     non-zero exit from either probe script fails the gate.
+//  5. Stage 7/7 runs the 16-step phase-1 E2E (tools/e2e-phase1.mjs).
+//
+// `docker compose down -v` below removes only THIS run's isolated volumes; it
+// runs via spawnSync (not the Claude Bash tool), so the pre-tool rule does not
+// apply.
+//
+// Audit-6 hardening on top of the above:
+//  1. The stage-4 readiness probe now forces the FULL TCP form
+//     (`pg_isready -h 127.0.0.1 -p 5432 -U postgres -d datapulse`), not just
+//     `-h` alone, so a stray socket-only listener cannot satisfy it. NOTE:
+//     tools/probe-runner.mjs and tools/probe-concurrency.mjs (active files,
+//     out of scope for this bundle) manage their OWN throwaway database and
+//     their own readiness probe independently -- this gate does not stand up
+//     or probe a database for the probes stage (see stageProbes() below), so
+//     this fix only covers stageDatabase()'s own throwaway postgres.
+//  2. startThrowawayPostgres() now self-cleans: the container name is known
+//     the instant `docker run` returns, and everything after that (the
+//     readiness loop / timeout) is wrapped in its own try/catch that issues
+//     `docker rm -f` and re-throws on ANY failure, so this function alone
+//     never leaks a container -- it does not depend on the caller's finally.
+//     stageDatabase()'s own try/finally is kept as a second, redundant layer
+//     that also removes the container on a later migration/verify failure
+//     (harmless double `docker rm -f`).
+//  3. activeResources gains `dbContainerNamePrefixes`: a list of container
+//     NAME PREFIXES (not exact names, since this process does not create or
+//     know the exact throwaway container name tools/probe-runner.mjs /
+//     tools/probe-concurrency.mjs pick internally) that are live during the
+//     probes stage. teardownActiveResources() now also does a best-effort
+//     `docker ps -a --filter name=<prefix>` sweep + `docker rm -f` for each
+//     matching name, so a SIGINT/SIGTERM during the probes stage also tears
+//     down whatever throwaway DB the child script had up at that moment (its
+//     containers are named `probe-v14-db-*`, confirmed from
+//     tools/probe-concurrency.mjs's own startDatabase()). The e2e stage
+//     already registered its exact compose project ("datapulse-e2e") in
+//     `activeResources.compose` since audit-5; that is unchanged.
+//  4. releaseLock() is tightened to a strict allow-list check: it deletes the
+//     lock file ONLY when it can read back a token whose uuid equals this
+//     process's ownerToken. Previously it also deleted on an unreadable/null
+//     token (the "not ours anymore" comment covered the wrong-owner case but
+//     fell through to unlink on a parse failure); that could unlink a lock
+//     that a legitimate concurrent holder is still mid-write on. Now it is a
+//     pure allow-list: no match -> no delete, ever.
+//  5. Runtime stage receipts: this run's `runId` is stamped into a receipts
+//     file (named by runId, so concurrent runs never collide) each time a
+//     mandatory stage (probes, probe-concurrency, e2e) actually completes.
+//     After all 7 stages succeed, this process re-invokes
+//     tools/quality-gate.mjs with FULL_GATE_RUN_ID=<runId> so its
+//     MANDATORY_STAGES gate can verify those receipts -- proof the stages
+//     truly executed in THIS run, not merely that their source still calls
+//     the right subprocess. The receipts file is removed in the top-level
+//     finally regardless of outcome.
+//
+// Audit-7 hardening on top of the above:
+//  1. Compose teardown env (requirement 5a): stageE2E()'s activeResources.compose.env
+//     used to be bare `process.env`, but tools/e2e-phase1.mjs generates
+//     POSTGRES_PASSWORD / APP_DB_PASSWORD / OIDC_ISSUER_URI / E2E_JWKS_DIR
+//     itself, inside its OWN process -- none of which this gate can observe.
+//     A signal during that stage's `docker compose ... down` would then fail
+//     on the compose files' required (`:?`) interpolations and leave the
+//     stack up. stageE2E() now assembles a teardown-only placeholder merge
+//     (this process's own env plus a safe placeholder for each variable the
+//     compose files require) so `down` can always parse and run, regardless
+//     of the child's actual generated secrets (irrelevant to a teardown).
+//  2. Run-scoped probe container namespace (requirement 5b): the audit-6
+//     `dbContainerNamePrefixes = ["probe-v14-db-"]` swept EVERY host
+//     container matching that fixed prefix on signal, including ones
+//     belonging to an unrelated concurrent run. stageProbes() now derives a
+//     namespace from this run's own `runId` (`probe-<runId>-`) and passes it
+//     to both probe children via PROBE_CONTAINER_NAMESPACE;
+//     tools/probe-concurrency.mjs's startDatabase() honours that env var
+//     (falling back to the old fixed prefix when unset, so a standalone
+//     `node tools/probe-concurrency.mjs` or CI run is unaffected) so the
+//     sweep is now scoped to exactly this run.
+//  3. Tracked, killable probe children (requirement 5c): stageProbes() used
+//     the synchronous run()/spawnSync(), which gives no handle to the child
+//     while it is running -- a signal during the (longest-running) probes
+//     stage left the child orphaned. It now uses runTracked(), an async
+//     spawn() whose live ChildProcess is recorded on activeResources.child;
+//     the SIGINT/SIGTERM handler kills it before any other teardown step,
+//     and the call is still awaited exactly like the spawnSync it replaces.
+//  4. HMAC-bound receipts (requirement 5d): a receipt's mere PRESENCE
+//     ({stage, runId, pid, timestamp}) was self-attested and forgeable by
+//     anything able to write to the OS temp dir. A fresh `runSecret` is now
+//     generated at run start; every receipt carries an HMAC-SHA256 over
+//     "<stage>:<runId>" keyed by that secret, and the secret itself is passed
+//     to tools/quality-gate.mjs ONLY via FULL_GATE_RUN_SECRET, in the single
+//     verifyMandatoryStageReceipts() call after all 7 stages succeed --
+//     mirroring tools/quality-gate.mjs's HMAC verification of those receipts.
+//  5. Lock staleness bounded by time, not just liveness (requirement 5f): a
+//     lock whose owner pid is alive but whose `createdAt` predates the
+//     ~45-min run-deadline ceiling is now treated as stale and reclaimable --
+//     defends against PID reuse, where a dead owner's pid gets recycled to an
+//     unrelated, still-running process and `processAlive()` would otherwise
+//     report true forever. The owner-token allow-list in releaseLock() is
+//     unchanged.
 
-import { randomUUID } from "node:crypto";
-import { readFileSync, readdirSync } from "node:fs";
+import { createHmac, randomBytes, randomUUID } from "node:crypto";
+import { readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 
 const root = resolve(import.meta.dirname, "..");
 const versions = JSON.parse(readFileSync(join(root, "versions.json"), "utf8"));
+const lockFile = join(tmpdir(), "datapulse-full-gate.lock");
+const ownerToken = randomUUID();
+let holdsLock = false;
+
+// Audit-6, requirement 7: a run id for this full-gate invocation, and the
+// receipts file it writes stage-completion proofs to. Named by runId so two
+// concurrent runs (waiting on the serialize-only lock, one after another)
+// never share or clobber a receipts file.
+const runId = randomUUID();
+const receiptsFile = join(tmpdir(), `datapulse-full-gate-receipts-${runId}.json`);
+// Audit-7, requirement 5d: a per-run secret, generated fresh for every
+// invocation and NEVER written to the receipts file itself. Each receipt is
+// bound to this run via an HMAC-SHA256, so a receipts file is only proof of
+// execution when accompanied by the secret that produced it (passed to
+// tools/quality-gate.mjs via FULL_GATE_RUN_SECRET, exactly once, alongside
+// FULL_GATE_RUN_ID -- see verifyMandatoryStageReceipts() below). Without the
+// secret, mere presence of a {stage, runId, pid, timestamp} entry is
+// self-attested and forgeable by anything able to write to the OS temp dir.
+const runSecret = randomBytes(32).toString("hex");
+
+function appendReceipt(stage) {
+  let receipts = [];
+  try {
+    receipts = JSON.parse(readFileSync(receiptsFile, "utf8"));
+    if (!Array.isArray(receipts)) receipts = [];
+  } catch {
+    receipts = [];
+  }
+  const hmac = createHmac("sha256", runSecret).update(`${stage}:${runId}`).digest("hex");
+  receipts.push({ stage, runId, pid: process.pid, timestamp: new Date().toISOString(), hmac });
+  writeFileSync(receiptsFile, JSON.stringify(receipts));
+  log("receipt", `stage "${stage}" completed -- HMAC-bound receipt recorded for run ${runId}`);
+}
+
+// Exact-resource tracking for signal-safe teardown (audit-5, requirement 2;
+// extended by audit-6, requirement 3). Stages run strictly serially, so at
+// most one compose stack, one throwaway DB container the gate itself created,
+// and one set of "unknown-name" prefixes belonging to a child script are ever
+// "live" at a time; this object is the single source of truth for what a
+// SIGINT/SIGTERM handler must tear down.
+const activeResources = {
+  compose: null, // { projectName: string, composeFiles: string[], env: object } | null
+  dbContainerName: null, // string | null
+  dbContainerNamePrefixes: [], // string[] -- best-effort name-prefix sweep for child-owned containers
+  child: null, // ChildProcess | null -- currently-running tracked probe-stage subprocess (audit-7, requirement 5c)
+};
 
 function log(stage, message) {
   process.stdout.write(`\n[full-gate] ${stage}: ${message}\n`);
@@ -36,18 +201,208 @@ function capture(command, args, options = {}) {
   return result.stdout;
 }
 
+// Audit-7, requirement 5c: a TRACKED async spawn, used in place of the
+// synchronous run()/spawnSync() ONLY for the probes-stage children
+// (tools/probe-runner.mjs, tools/probe-concurrency.mjs). Those two children
+// are, by a wide margin, the longest-running and most interruption-prone part
+// of this gate (each stands up its own throwaway postgres and drives many
+// live SQL scenarios), so they are the ones a SIGINT/SIGTERM is most likely
+// to land on mid-flight. spawnSync gives no way to observe or kill the child
+// while it is still running (the call does not return until the child has
+// already exited), so a signal received during it left an orphaned child.
+// runTracked() instead uses async spawn() and records the live ChildProcess
+// on activeResources.child; the signal handler below kills it before tearing
+// down anything else. The promise still only resolves after the child has
+// actually exited, so callers remain "awaited" exactly like a spawnSync call.
+function runTracked(command, args, options = {}) {
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn(command, args, { stdio: "inherit", cwd: root, ...options });
+    activeResources.child = child;
+    child.on("error", (error) => {
+      activeResources.child = null;
+      reject(error);
+    });
+    child.on("exit", (code, signal) => {
+      activeResources.child = null;
+      if (signal) {
+        reject(new Error(`${command} ${args.join(" ")} was terminated by signal ${signal}`));
+      } else if (code !== 0) {
+        reject(new Error(`${command} ${args.join(" ")} exited with ${code}`));
+      } else {
+        resolvePromise();
+      }
+    });
+  });
+}
+
 function sleep(milliseconds) {
   const buffer = new SharedArrayBuffer(4);
   Atomics.wait(new Int32Array(buffer), 0, 0, milliseconds);
 }
 
+function processAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === "EPERM";
+  }
+}
+
+function readToken(path) {
+  try {
+    const text = readFileSync(path, "utf8");
+    if (!text.trim()) return null; // empty / mid-write: NOT stale
+    const token = JSON.parse(text);
+    if (typeof token.pid === "number" && typeof token.uuid === "string") return token;
+    return null; // partially written: NOT stale
+  } catch {
+    return null;
+  }
+}
+
+// The same ~45-min ceiling the overall acquireOrWait() deadline uses. A
+// legitimate full-gate run always completes, crashes, or is signalled well
+// within this window (it is the run's own timeout budget), so a lock older
+// than this can never still belong to the run that created it.
+const LOCK_MAX_AGE_MS = 45 * 60_000;
+
+// Audit-7, requirement 5f: bound lock staleness by TIME, not just liveness.
+// The prior version reclaimed a lock only when its owner pid was dead --
+// which is unsafe under PID reuse: if the OS recycles the original owner's
+// pid to an unrelated, still-running process, `processAlive(token.pid)`
+// reports true forever and the lock can never be reclaimed. A lock whose
+// `createdAt` is older than the run deadline cannot possibly still be a live
+// full-gate run (every run either finishes or is bounded by that same
+// ceiling), so it is treated as stale and reclaimable regardless of whether
+// its recorded pid currently happens to be alive.
+function isLockStale(token) {
+  if (!processAlive(token.pid)) return true;
+  if (typeof token.createdAt !== "number" || Date.now() - token.createdAt > LOCK_MAX_AGE_MS) return true;
+  return false;
+}
+
+// Acquire the lock, blocking (never adopting a foreign result) until it does.
+// Serialize-only: a waiter never reads another run's PASS/FAIL. It waits for
+// the lock to free, then loops back to the top and tries to create the lock
+// file itself. This function only returns once THIS process holds the lock;
+// on timeout it throws.
+function acquireOrWait() {
+  const overallDeadline = Date.now() + LOCK_MAX_AGE_MS;
+  while (Date.now() < overallDeadline) {
+    try {
+      writeFileSync(lockFile, JSON.stringify({ pid: process.pid, uuid: ownerToken, createdAt: Date.now() }), { flag: "wx" });
+      holdsLock = true;
+      return;
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+    }
+    const token = readToken(lockFile);
+    if (token === null) {
+      // Empty or partially written lock — a concurrent creator; wait, never reclaim.
+      sleep(1000);
+      continue;
+    }
+    if (isLockStale(token)) {
+      // Owner is dead, OR owner pid is alive but the lock is older than any
+      // real run could still legitimately be holding it (PID reuse): reclaim
+      // once and retry.
+      try { rmSync(lockFile, { force: true }); } catch { /* raced */ }
+      continue;
+    }
+    // A live, fresh run owns the lock. Wait for it to release, then
+    // re-attempt acquisition ourselves. We NEVER read a result file and NEVER
+    // adopt the other run's PASS/FAIL — this run always executes the full
+    // gate itself once (and only once) it holds the lock.
+    const waitingOn = token.uuid;
+    while (Date.now() < overallDeadline) {
+      sleep(3000);
+      const current = readToken(lockFile);
+      if (current === null || current.uuid !== waitingOn) break; // released; go re-acquire
+      if (isLockStale(current)) {
+        try { rmSync(lockFile, { force: true }); } catch { /* raced */ }
+        break;
+      }
+    }
+  }
+  throw new Error(`timed out waiting for the full-gate lock (${lockFile}); if a run crashed, remove it manually`);
+}
+
+// Audit-6, requirement 4: a strict allow-list check, not a deny-list. The lock
+// file is deleted ONLY when it can be read back AND its uuid equals this
+// process's ownerToken. An unreadable/null/partially-written token, or a
+// token whose uuid does not match, both result in NO delete -- never an
+// unconditional unlink. `holdsLock` is still cleared either way so this
+// process stops treating itself as the owner.
+function releaseLock() {
+  if (!holdsLock) return;
+  const token = readToken(lockFile);
+  if (token && token.uuid === ownerToken) {
+    try { rmSync(lockFile, { force: true }); } catch { /* best effort */ }
+  }
+  holdsLock = false;
+}
+
+// Tear down EXACTLY the resources this run created — no wildcards. Reads from
+// `activeResources`, which stage functions update as they create/release
+// resources, so a signal mid-stage sees precisely what's live right now.
+function teardownActiveResources() {
+  const { compose, dbContainerName, dbContainerNamePrefixes } = activeResources;
+  if (compose) {
+    spawnSync(
+      "docker",
+      ["compose", "-p", compose.projectName, ...compose.composeFiles, "down", "-v", "--remove-orphans"],
+      { stdio: "ignore", cwd: root, env: compose.env },
+    );
+    activeResources.compose = null;
+  }
+  if (dbContainerName) {
+    spawnSync("docker", ["rm", "-f", dbContainerName], { stdio: "ignore" });
+    activeResources.dbContainerName = null;
+  }
+  // Audit-6, requirement 3: best-effort sweep for containers a child stage
+  // (tools/probe-runner.mjs / tools/probe-concurrency.mjs) created under its
+  // own name that this process never learns exactly -- only the prefix it is
+  // documented to use. `docker ps -a --filter name=<prefix>` lists every
+  // container whose name CONTAINS the prefix; each is force-removed. This is
+  // deliberately best-effort: if docker itself is unreachable during teardown
+  // this must not throw out of a signal handler.
+  for (const prefix of dbContainerNamePrefixes ?? []) {
+    const list = spawnSync("docker", ["ps", "-a", "--filter", `name=${prefix}`, "--format", "{{.Names}}"], { encoding: "utf8" });
+    const names = (list.stdout ?? "").split(/\r?\n/).map((name) => name.trim()).filter(Boolean);
+    for (const name of names) {
+      spawnSync("docker", ["rm", "-f", name], { stdio: "ignore" });
+    }
+  }
+}
+
+for (const signal of ["SIGINT", "SIGTERM"]) {
+  process.on(signal, () => {
+    process.stderr.write(`\n[full-gate] ${signal} received — tearing down this run's exact resources and releasing the lock\n`);
+    // Audit-7, requirement 5c: kill the tracked probes-stage child (if any)
+    // BEFORE the rest of teardown, so a signal landing mid-probe never leaves
+    // an orphaned node/docker process behind.
+    if (activeResources.child) {
+      try { activeResources.child.kill(signal); } catch { /* best effort */ }
+      activeResources.child = null;
+    }
+    teardownActiveResources();
+    releaseLock();
+    process.exit(130);
+  });
+}
+process.on("exit", () => {
+  if (holdsLock) releaseLock();
+});
+
 function stagePolicy() {
-  log("1/5 policy", "running tools/quality-gate.mjs");
+  log("1/7 policy", "running tools/quality-gate.mjs");
   run(process.execPath, [join(root, "tools", "quality-gate.mjs")]);
 }
 
 function stageBackend() {
-  log("2/5 backend", "gradle build with tests in docker");
+  log("2/7 backend", "gradle build with tests in docker");
   run("docker", [
     "run", "--rm",
     "-v", `${root}:/workspace`,
@@ -59,7 +414,7 @@ function stageBackend() {
 }
 
 function stageFrontend() {
-  log("3/5 frontend", "npm ci + audit + typecheck + build in docker");
+  log("3/7 frontend", "npm ci + audit + typecheck + build in docker");
   run("docker", [
     "run", "--rm",
     "-v", `${join(root, "frontend")}:/workspace`,
@@ -70,40 +425,141 @@ function stageFrontend() {
   ]);
 }
 
-function stageDatabase() {
-  log("4/5 database", "clean postgres: apply all migrations + verify invariants");
-  const container = `fullgate-db-${randomUUID().slice(0, 8)}`;
+function applyMigrations(container) {
+  const migrations = readdirSync(join(root, "database", "migrations"))
+    .filter((name) => /^V\d{4}__.+\.sql$/.test(name))
+    .sort();
+  for (const migration of migrations) {
+    run("docker", ["cp", join(root, "database", "migrations", migration), `${container}:/tmp/apply.sql`]);
+    run("docker", ["exec", container, "psql", "-q", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "datapulse", "-f", "/tmp/apply.sql"]);
+    process.stdout.write(`[full-gate] applied ${migration}\n`);
+  }
+}
+
+// Audit-6, requirement 1 + 2: the readiness probe forces the FULL TCP form
+// (`-h 127.0.0.1 -p 5432`), and (requirement 2) this function self-cleans:
+// the container name is fixed the instant `docker run` returns, and
+// everything after that is wrapped in its own try/catch that force-removes
+// the container and re-throws on ANY failure (readiness timeout, or any
+// other exception raised while waiting). This function alone never leaks a
+// container; it does not rely on stageDatabase()'s finally to clean up.
+function startThrowawayPostgres(container) {
+  run("docker", [
+    "run", "-d", "--name", container,
+    "-e", "POSTGRES_PASSWORD=fullgate",
+    "-e", "POSTGRES_DB=datapulse",
+    `postgres:${versions.postgres}-alpine${versions.alpine}`,
+  ]);
   try {
-    run("docker", [
-      "run", "-d", "--name", container,
-      "-e", "POSTGRES_PASSWORD=fullgate",
-      "-e", "POSTGRES_DB=datapulse",
-      `postgres:${versions.postgres}-alpine${versions.alpine}`,
-    ]);
     let ready = false;
     for (let attempt = 0; attempt < 60; attempt++) {
-      const probe = spawnSync("docker", ["exec", container, "pg_isready", "-U", "postgres", "-d", "datapulse"], { encoding: "utf8" });
+      const probe = spawnSync("docker", ["exec", container, "pg_isready", "-h", "127.0.0.1", "-p", "5432", "-U", "postgres", "-d", "datapulse"], { encoding: "utf8" });
       if (probe.status === 0) { ready = true; break; }
       sleep(1000);
     }
-    if (!ready) throw new Error("throwaway postgres did not become ready in 60s");
-    const migrations = readdirSync(join(root, "database", "migrations"))
-      .filter((name) => /^V\d{4}__.+\.sql$/.test(name))
-      .sort();
-    for (const migration of migrations) {
-      run("docker", ["cp", join(root, "database", "migrations", migration), `${container}:/tmp/apply.sql`]);
-      run("docker", ["exec", container, "psql", "-q", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "datapulse", "-f", "/tmp/apply.sql"]);
-      process.stdout.write(`[full-gate] applied ${migration}\n`);
-    }
+    if (!ready) throw new Error(`throwaway postgres ${container} did not become ready in 60s`);
+  } catch (error) {
+    spawnSync("docker", ["rm", "-f", container], { stdio: "ignore" });
+    throw error;
+  }
+}
+
+function stageDatabase() {
+  log("4/7 database", "clean postgres: apply all migrations + verify invariants");
+  const container = `fullgate-db-${randomUUID().slice(0, 8)}`;
+  activeResources.dbContainerName = container;
+  try {
+    startThrowawayPostgres(container);
+    applyMigrations(container);
     run("docker", ["cp", join(root, "database", "verify-invariants.sql"), `${container}:/tmp/verify.sql`]);
     run("docker", ["exec", container, "psql", "-q", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "datapulse", "-f", "/tmp/verify.sql"]);
   } finally {
+    // Redundant with startThrowawayPostgres()'s own catch (requirement 2) for
+    // the readiness-timeout case, but this is the layer that also covers a
+    // later migration/verify failure. A second `docker rm -f` on an
+    // already-removed container is a harmless no-op.
     spawnSync("docker", ["rm", "-f", container], { stdio: "ignore" });
+    activeResources.dbContainerName = null;
+  }
+}
+
+async function stageProbes() {
+  log("5/7 probes", "role-aware executable probes (tools/probe-runner.mjs, tools/probe-concurrency.mjs), each managing its own throwaway DB");
+  // Ground truth from tools/probe-concurrency.mjs's own source (read while
+  // building this stage): it exports startDatabase()/stopDatabase() — a
+  // throwaway postgres container is created, fully migrated and torn down
+  // INSIDE that module — and its own `main()` (run when invoked directly via
+  // `node tools/probe-concurrency.mjs`) calls startDatabase()/stopDatabase()
+  // itself around the standalone lock_cluster deadlock-free demonstration.
+  // Its header states these primitives are "consumed by tools/probe-runner.mjs"
+  // for the section-gated, role-aware probes-v14.sql probes, so probe-runner.mjs
+  // is expected to follow the same self-contained pattern: stand up its own
+  // throwaway DB, apply migrations, run each probes-v14.sql section under the
+  // role it requires, tear its DB down, and exit non-zero on any probe failure.
+  // This gate does NOT stand up or hand over a database of its own for this
+  // stage — unlike stageDatabase()/stageComposeSmoke(), there is no exact
+  // container name to record.
+  //
+  // Audit-7, requirement 5b: the fixed `probe-v14-db-` prefix used below by
+  // audit-6 was NOT scoped to this run — teardownActiveResources()'s sweep
+  // (`docker ps -a --filter name=<prefix>` + `docker rm -f`) would force-
+  // remove ANY host container matching that prefix, including ones belonging
+  // to a totally unrelated concurrent run or developer session. Instead,
+  // generate a per-run container namespace from this run's own `runId` and
+  // pass it to both probe children via PROBE_CONTAINER_NAMESPACE;
+  // tools/probe-concurrency.mjs's startDatabase() (the sole place either
+  // child names its throwaway container) honours that env var and falls back
+  // to the old fixed prefix when it is absent, so a standalone
+  // `node tools/probe-concurrency.mjs` or CI invocation is unaffected. The
+  // sweep in teardownActiveResources() below now only ever matches THIS run's
+  // containers.
+  const probeNamespace = `probe-${runId}-`;
+  const probeEnv = { ...process.env, PROBE_CONTAINER_NAMESPACE: probeNamespace };
+  activeResources.dbContainerNamePrefixes = [probeNamespace];
+  try {
+    // Audit-7, requirement 5c: runTracked (async spawn, tracked on
+    // activeResources.child) replaces the synchronous run()/spawnSync() used
+    // here previously, so a SIGINT/SIGTERM landing mid-probe can actually
+    // kill the live child instead of leaving it orphaned. Still awaited here,
+    // exactly like the spawnSync call it replaces.
+    await runTracked(process.execPath, [join(root, "tools", "probe-runner.mjs")], { env: probeEnv });
+    // Audit-6, requirement 7: a runtime receipt proves this stage actually
+    // completed in THIS run, not merely that full-gate.mjs's source still
+    // calls it.
+    appendReceipt("probes");
+    await runTracked(process.execPath, [join(root, "tools", "probe-concurrency.mjs")], { env: probeEnv });
+    appendReceipt("probe-concurrency");
+  } finally {
+    activeResources.dbContainerNamePrefixes = [];
+  }
+}
+
+// Audit-8, requirement 3: the migration-UPGRADE probe (tools/upgrade-probe.mjs)
+// -- a FROZEN ORACLE that proves a POPULATED V0015 database upgrades to
+// V0016+V0017 safely (quarantine + author-set backfill on real legacy rows,
+// not an empty-schema apply). It manages its own throwaway container exactly
+// like tools/probe-runner.mjs / tools/probe-concurrency.mjs, so this stage
+// follows the identical pattern used by stageProbes() just above: runTracked()
+// runs tools/upgrade-probe.mjs as a tracked async spawn() (killable on
+// SIGINT/SIGTERM, not the synchronous spawnSync()), under a run-scoped
+// PROBE_CONTAINER_NAMESPACE so a signal-driven teardown sweep only ever
+// touches THIS run's containers, and appends an HMAC-bound receipt on
+// completion.
+async function stageUpgrade() {
+  log("5b/7 upgrade", "migration-upgrade-safety probe (tools/upgrade-probe.mjs): a populated V0015 database upgrades through V0016+V0017");
+  const upgradeNamespace = `upgrade-${runId}-`;
+  const upgradeEnv = { ...process.env, PROBE_CONTAINER_NAMESPACE: upgradeNamespace };
+  activeResources.dbContainerNamePrefixes = [...activeResources.dbContainerNamePrefixes, upgradeNamespace];
+  try {
+    await runTracked(process.execPath, [join(root, "tools", "upgrade-probe.mjs")], { env: upgradeEnv });
+    appendReceipt("upgrade");
+  } finally {
+    activeResources.dbContainerNamePrefixes = activeResources.dbContainerNamePrefixes.filter((prefix) => prefix !== upgradeNamespace);
   }
 }
 
 function stageComposeSmoke() {
-  log("5/5 compose", "build images, start stack, wait for health");
+  log("6/7 compose", "build images, start stack, wait for health");
   const project = "datapulse-smoke";
   const files = ["-f", join(root, "deploy", "compose.yaml"), "-f", join(root, "deploy", "compose.smoke.yaml")];
   const env = {
@@ -112,6 +568,7 @@ function stageComposeSmoke() {
     APP_DB_PASSWORD: `example_${randomUUID().replaceAll("-", "")}`,
     OIDC_ISSUER_URI: "https://identity.invalid",
   };
+  activeResources.compose = { projectName: project, composeFiles: files, env };
   try {
     run("docker", ["compose", "-p", project, ...files, "build"], { env });
     run("docker", ["compose", "-p", project, ...files, "up", "-d"], { env });
@@ -145,18 +602,99 @@ function stageComposeSmoke() {
     throw new Error(`compose smoke timed out waiting for health: ${lastState}`);
   } finally {
     spawnSync("docker", ["compose", "-p", project, ...files, "down", "-v", "--remove-orphans"], { stdio: "ignore", env, cwd: root });
+    activeResources.compose = null;
   }
 }
 
+function stageE2E() {
+  log("7/7 e2e", "running the 16-step phase-1 acceptance scenario (tools/e2e-phase1.mjs)");
+  // e2e-phase1.mjs manages its own compose stack (project "datapulse-e2e",
+  // deploy/compose.yaml + deploy/compose.e2e.yaml) and its own teardown in its
+  // own finally block. We still record it here so that if THIS process is
+  // signalled while the child is running, our handler can also issue the
+  // exact `down -v --remove-orphans` for that stack.
+  //
+  // Audit-7, requirement 5a: the prior comment here ("env values the child
+  // generated internally... are not needed for `down`") was wrong.
+  // deploy/compose.yaml requires POSTGRES_PASSWORD, APP_DB_PASSWORD and
+  // OIDC_ISSUER_URI (`${VAR:?...}` — compose refuses to even parse the file
+  // without them), and deploy/compose.e2e.yaml likewise requires
+  // E2E_JWKS_DIR. tools/e2e-phase1.mjs generates all four itself, inside its
+  // OWN process, and this gate (a separate process) has no way to observe
+  // those generated values — so `env: process.env` here left every one of
+  // them unset. If a SIGINT/SIGTERM landed while the child was running,
+  // teardownActiveResources()'s `docker compose ... down` would fail on the
+  // missing required interpolation and never remove the stack.
+  //
+  // `docker compose down` does not depend on the ACTUAL secret values used at
+  // `up` time — it only needs every required variable to resolve to SOME
+  // value so the compose files parse; it identifies the stack to tear down by
+  // project name (`-p datapulse-e2e`), not by the interpolated values. So a
+  // locally-assembled placeholder merge (this process's own env plus a
+  // placeholder for each variable the compose files require) is sufficient
+  // for a safe teardown, even though it is not literally "the same merged
+  // env" the child used (that value is only known inside the child).
+  const project = "datapulse-e2e";
+  const files = ["-f", join(root, "deploy", "compose.yaml"), "-f", join(root, "deploy", "compose.e2e.yaml")];
+  const teardownEnv = {
+    ...process.env,
+    POSTGRES_PASSWORD: process.env.POSTGRES_PASSWORD || `teardown-placeholder-${runId}`,
+    APP_DB_PASSWORD: process.env.APP_DB_PASSWORD || `teardown-placeholder-${runId}`,
+    OIDC_ISSUER_URI: process.env.OIDC_ISSUER_URI || "https://identity.invalid",
+    E2E_JWKS_DIR: process.env.E2E_JWKS_DIR || tmpdir(),
+  };
+  activeResources.compose = { projectName: project, composeFiles: files, env: teardownEnv };
+  try {
+    run(process.execPath, [join(root, "tools", "e2e-phase1.mjs")]);
+    // Audit-6, requirement 7: runtime receipt for the final mandatory stage.
+    appendReceipt("e2e");
+  } finally {
+    activeResources.compose = null;
+  }
+}
+
+// Audit-6, requirement 7: after every mandatory stage has actually completed
+// and left its receipt, re-invoke tools/quality-gate.mjs with
+// FULL_GATE_RUN_ID=<runId> so its MANDATORY_STAGES gate reads THIS run's
+// receipts file and confirms probes / probe-concurrency / e2e all genuinely
+// ran -- the authoritative, non-regex check. This intentionally runs the
+// whole quality-gate.mjs again (cheap: no docker, no network); the earlier
+// stagePolicy() call (stage 1/7) deliberately did NOT pass a run id, since at
+// that point in the run no mandatory-stage receipts exist yet.
+//
+// Audit-7, requirement 5d: also passes FULL_GATE_RUN_SECRET so
+// quality-gate.mjs can verify each receipt's HMAC, not just its presence.
+// This is the ONLY place that secret is ever handed to another process.
+function verifyMandatoryStageReceipts() {
+  log("mandatory-stages", `verifying runtime receipts for run ${runId} (probes, probe-concurrency, e2e)`);
+  run(process.execPath, [join(root, "tools", "quality-gate.mjs")], {
+    env: { ...process.env, FULL_GATE_RUN_ID: runId, FULL_GATE_RUN_SECRET: runSecret },
+  });
+}
+
 const startedAt = Date.now();
+log("start", `run id ${runId}`);
+acquireOrWait();
+
 try {
   stagePolicy();
   stageBackend();
   stageFrontend();
   stageDatabase();
+  // Audit-7, requirement 5c: stageProbes() is now async (tracked spawn); its
+  // await here is the top-level-await equivalent of the spawnSync it replaced.
+  await stageProbes();
+  // Audit-8, requirement 3: the migration-upgrade-safety probe, run right
+  // after the role-aware probes stage (same tracked-spawn / namespace pattern).
+  await stageUpgrade();
   stageComposeSmoke();
+  stageE2E();
+  verifyMandatoryStageReceipts();
   process.stdout.write(`\nALL QUALITY GATES PASSED (${Math.round((Date.now() - startedAt) / 1000)}s)\n`);
 } catch (error) {
   process.stderr.write(`\nFULL GATE FAILED: ${error.message}\n`);
-  process.exit(1);
+  process.exitCode = 1;
+} finally {
+  releaseLock();
+  try { rmSync(receiptsFile, { force: true }); } catch { /* best effort */ }
 }

@@ -7,7 +7,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node .claude/hooks/pre-tool.mjs",
+            "command": "node \"$CLAUDE_PROJECT_DIR/.claude/hooks/pre-tool.mjs\"",
             "timeout": 10,
             "statusMessage": "Checking poka-yoke policy"
           }
@@ -20,7 +20,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node tools/quality-gate.mjs",
+            "command": "node \"$CLAUDE_PROJECT_DIR/tools/quality-gate.mjs\"",
             "timeout": 60,
             "statusMessage": "Verifying architectural invariants"
           }
@@ -33,7 +33,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node .claude/hooks/stop-gate.mjs",
+            "command": "node \"$CLAUDE_PROJECT_DIR/.claude/hooks/stop-gate.mjs\"",
             "timeout": 3600,
             "statusMessage": "Refusing to stop until the full gate passes"
           }
@@ -42,4 +42,3 @@
     ]
   }
 }
-

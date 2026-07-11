@@ -1,5 +1,80 @@
-import { createHash } from "node:crypto";
+// PROPOSED replacement for tools/quality-gate.mjs (frozen; requires a manual,
+// out-of-band copy by a human alongside the other proposed files).
+//
+// Identical to the active gate EXCEPT gateHookIntegrity, which asserts the
+// ABSOLUTE $CLAUDE_PROJECT_DIR hook commands that proposed/settings.json installs
+// (the active gate hard-codes the relative "node .claude/hooks/stop-gate.mjs" and
+// would fail the moment the absolute settings.json is installed). It also requires
+// the e2e-phase1.mjs / migration-checksum.mjs / verify-invariants.sql protection
+// markers that proposed/pre-tool.mjs adds.
+//
+// Audit-5 adds two more gates on top of that:
+//  - gateMandatoryStagesPresent (requirement 4): statically greps the installed
+//    tools/full-gate.mjs source and fails unless it actually spawns
+//    tools/e2e-phase1.mjs, tools/probe-runner.mjs and tools/probe-concurrency.mjs
+//    as real subprocess targets (inside a run/spawnSync/spawn/execFileSync call,
+//    not merely mentioned in a comment). This is a tripwire against a future
+//    silent removal of a mandatory stage.
+//  - gateHookIntegrity is extended (requirement 5) to also require protection
+//    markers for tools/probes-v14.sql, tools/probe-runner.mjs and
+//    tools/probe-concurrency.mjs in the installed pre-tool.mjs.
+//
+// Audit-6 adds two more things on top of that:
+//  - gateAutomation (requirement 6) now requires ALL SEVEN mandatory CI job
+//    markers (policy:, backend:, database:, probes:, containers:,
+//    compose-smoke:, e2e:) — the prior version only checked four — plus the
+//    exact mandatory run-commands the workflow must invoke: `node
+//    tools/quality-gate.mjs`, `node tools/probe-runner.mjs`, `node
+//    tools/probe-concurrency.mjs`, `node tools/e2e-phase1.mjs`, and the
+//    verify-invariants.sql apply (`-f database/verify-invariants.sql`). A
+//    silent CI weakening (job removed, or a job kept but its mandatory
+//    command quietly dropped) now fails this gate.
+//  - gateMandatoryStagesPresent (requirement 7) is no longer a pure static
+//    grep. It still runs the structural spawn-target check from audit-5 (a
+//    tripwire against literal deletion of the stage-invoking code), but that
+//    alone is no longer treated as proof of execution. The AUTHORITATIVE
+//    check is now a RUNTIME RECEIPT: tools/full-gate.mjs stamps a receipt
+//    (stage name + its own run id + a timestamp) into a receipts file under
+//    the OS temp dir, named by that run id, each time a mandatory stage
+//    (probes, probe-concurrency, e2e) actually completes. When this gate is
+//    invoked with FULL_GATE_RUN_ID=<runId> in its environment (which
+//    tools/full-gate.mjs does exactly once, after all seven of its own stages
+//    succeed), it reads that run's receipts file and fails unless every one
+//    of the three mandatory stages left a receipt for THAT run id — proving
+//    the stages truly executed, not merely that they appear in source text.
+//    When invoked WITHOUT a run id (a plain `node tools/quality-gate.mjs`,
+//    e.g. from the PostToolUse hook or a human), it can only perform the
+//    structural check and says so explicitly; it does not and cannot claim
+//    the stages ran.
+//
+// Audit-7 adds two more things on top of that:
+//  - gateHookIntegrity now also requires protection markers for
+//    tools/probes-v15.sql and tools/probes-v16.sql (the successors to
+//    tools/probes-v14.sql) in the installed pre-tool.mjs.
+//  - gateMandatoryStagesPresent's runtime-receipt branch no longer treats mere
+//    presence of a {stage, runId, pid, timestamp} entry as proof of
+//    execution (that shape is self-attested and forgeable by anything able to
+//    write to the OS temp dir). Each receipt must now also carry an
+//    HMAC-SHA256 over "<stage>:<runId>" keyed by a per-run secret that
+//    tools/full-gate.mjs generates at run start and passes ONLY via the
+//    FULL_GATE_RUN_SECRET environment variable (never persisted in the
+//    receipts file). This gate fails the mandatory-stage check for any stage
+//    whose receipt is missing, unauthenticated, or HMAC-mismatched, and it
+//    fails outright if FULL_GATE_RUN_ID is supplied without a matching
+//    FULL_GATE_RUN_SECRET. The static structural check (spawnsAsSubprocess)
+//    from audit-5 is still required in addition to this — receipts alone,
+//    HMAC-valid or not, are never sufficient on their own.
+//
+// The proposed files are a SINGLE install unit: settings.json (absolute hook
+// commands), pre-tool.mjs (extended protection set), full-gate.mjs (serialize-only
+// lock + probes stage + E2E stage + runtime receipts) and this quality-gate.mjs
+// (absolute-command HOOK_INTEGRITY + mandatory-stage tripwire + receipt check).
+// Copying only a subset leaves HOOK_INTEGRITY or MANDATORY_STAGES red — that is
+// the intended tripwire.
+
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, extname, join, relative, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
@@ -230,17 +305,123 @@ function gateGit() {
 
 function gateHookIntegrity() {
   const preTool = read(".claude/hooks/pre-tool.mjs");
-  ["PROTECTED_PATHS", "tools/quality-gate.mjs", "tools/full-gate.mjs", "tools/render-contracts.mjs", ".claude/settings.json", ".claude/hooks/", "checksums.json"]
+  // The proposed pre-tool.mjs extends the frozen set with the E2E scenario, the
+  // checksum tool, verify-invariants and (audit-5) the role-aware probes, so
+  // require those markers too.
+  ["PROTECTED_PATHS", "tools/quality-gate.mjs", "tools/full-gate.mjs", "tools/render-contracts.mjs",
+   "tools/e2e-phase1.mjs", "tools/migration-checksum.mjs", "database/verify-invariants.sql",
+   "tools/probes-v14.sql", "tools/probes-v15.sql", "tools/probes-v16.sql",
+   "tools/probe-runner.mjs", "tools/probe-concurrency.mjs", "tools/upgrade-probe.mjs",
+   ".claude/settings.json", ".claude/hooks/", "checksums.json"]
     .filter((marker) => !preTool.includes(marker))
     .forEach((marker) => fail("HOOK_INTEGRITY", `pre-tool.mjs is missing the protection marker: ${marker}`));
   const stopGate = read(".claude/hooks/stop-gate.mjs");
   if (!stopGate.includes("full-gate.mjs")) fail("HOOK_INTEGRITY", "stop-gate.mjs must run tools/full-gate.mjs");
   if (!existsSync(join(root, "tools", "full-gate.mjs"))) fail("HOOK_INTEGRITY", "tools/full-gate.mjs is missing");
   const claude = json(".claude/settings.json");
+  // Every hook must be pinned to an ABSOLUTE $CLAUDE_PROJECT_DIR path so it fires
+  // regardless of the cwd Claude Code invokes the hook with (a relative "node
+  // tools/..." silently no-ops when Stop fires with cwd=frontend/). These exact
+  // strings must match proposed/settings.json.
+  const expectedCommands = {
+    PreToolUse: 'node "$CLAUDE_PROJECT_DIR/.claude/hooks/pre-tool.mjs"',
+    PostToolUse: 'node "$CLAUDE_PROJECT_DIR/tools/quality-gate.mjs"',
+    Stop: 'node "$CLAUDE_PROJECT_DIR/.claude/hooks/stop-gate.mjs"',
+  };
+  for (const [event, command] of Object.entries(expectedCommands)) {
+    const hook = claude.hooks?.[event]?.[0]?.hooks?.[0] ?? {};
+    if (hook.command !== command) fail("HOOK_INTEGRITY", `${event} hook must run the absolute command: ${command}`);
+  }
   const stopHook = claude.hooks?.Stop?.[0]?.hooks?.[0] ?? {};
-  if (stopHook.command !== "node .claude/hooks/stop-gate.mjs") fail("HOOK_INTEGRITY", "Stop hook must run node .claude/hooks/stop-gate.mjs");
   if (!(stopHook.timeout >= 3600)) fail("HOOK_INTEGRITY", "Stop hook timeout must allow the full gate (>= 3600)");
   if (!failures.some((entry) => entry.startsWith("HOOK_INTEGRITY:"))) ok("HOOK_INTEGRITY");
+}
+
+// Audit-5, requirement 4: prove the mandatory gate really invokes E2E and the
+// role-aware probes as real subprocess targets, not just in a comment or a
+// string that's never passed to a spawn call. This is a structural tripwire:
+// if a future edit deletes the stageProbes()/stageE2E() call (or the spawn
+// inside it), this gate goes red immediately instead of the removal silently
+// shipping.
+function spawnsAsSubprocess(source, filename) {
+  const escaped = filename.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  // The filename must appear within the same `;`-terminated statement as a
+  // call to one of Node's subprocess-spawn entry points.
+  const pattern = new RegExp(`\\b(?:run|spawnSync|spawn|execFileSync|execFile|exec)\\s*\\([^;]*${escaped}[^;]*;`, "s");
+  return pattern.test(source);
+}
+
+// Audit-6, requirement 7: the mandatory-stage names tools/full-gate.mjs must
+// leave a runtime receipt for, and where its receipts file for a given run id
+// lives (OS temp dir, named by that run id — mirrors tools/full-gate.mjs's own
+// `receiptsFile` path exactly).
+const MANDATORY_STAGE_NAMES = ["probes", "probe-concurrency", "upgrade", "e2e"];
+const receiptsPathForRun = (runId) => join(tmpdir(), `datapulse-full-gate-receipts-${runId}.json`);
+
+function gateMandatoryStagesPresent() {
+  // Structural tripwire (kept from audit-5): prove the mandatory stages are
+  // still real subprocess targets in tools/full-gate.mjs's source. This alone
+  // is NOT proof of execution — see the runtime-receipt check below — but a
+  // literal deletion of the spawn call must still go red immediately.
+  const fullGate = read("tools/full-gate.mjs");
+  const requiredSpawnTargets = ["tools/e2e-phase1.mjs", "tools/probe-runner.mjs", "tools/probe-concurrency.mjs", "tools/upgrade-probe.mjs"];
+  for (const target of requiredSpawnTargets) {
+    const filename = target.split("/").pop();
+    if (!spawnsAsSubprocess(fullGate, filename)) {
+      fail("MANDATORY_STAGES", `tools/full-gate.mjs does not spawn ${target} as a real subprocess target`);
+    }
+  }
+
+  const runId = process.env.FULL_GATE_RUN_ID ?? "";
+  if (!runId) {
+    // Static invocation (no run id): this gate cannot see whether the stages
+    // actually ran in any particular full-gate execution — it can only
+    // confirm the invoking code is still present. Say so explicitly rather
+    // than implying a stronger guarantee than this invocation can provide.
+    console.log("NOTE MANDATORY_STAGES: no FULL_GATE_RUN_ID supplied; this is only the structural (source-presence) check. The authoritative check is the runtime-receipt verification tools/full-gate.mjs performs on itself (via FULL_GATE_RUN_ID) after all of its own stages succeed.");
+  } else {
+    // Runtime invocation: tools/full-gate.mjs passed its own run id after
+    // every one of its stages succeeded. Read back THAT run's receipts file
+    // and require a receipt for every mandatory stage name — proof each
+    // stage genuinely executed in this run, not a structural inference.
+    //
+    // Audit-7: mere PRESENCE of a {stage, runId, pid, timestamp} entry is
+    // self-attested and forgeable — anything able to write to the OS temp dir
+    // could fabricate a receipts file. Each receipt must therefore also carry
+    // an HMAC-SHA256 over "<stage>:<runId>" keyed by a per-run secret that
+    // full-gate.mjs generates at start and passes ONLY via
+    // FULL_GATE_RUN_SECRET (never written to the receipts file itself). A
+    // receipts file lacking a valid, matching HMAC for a stage is exactly as
+    // good as no receipt for that stage.
+    const receiptsFile = receiptsPathForRun(runId);
+    const runSecret = process.env.FULL_GATE_RUN_SECRET ?? "";
+    let receipts = [];
+    let readable = true;
+    try {
+      const parsed = JSON.parse(readFileSync(receiptsFile, "utf8"));
+      receipts = Array.isArray(parsed) ? parsed : [];
+    } catch (error) {
+      readable = false;
+      fail("MANDATORY_STAGES", `no readable runtime receipts file for run ${runId} (${receiptsFile}): ${error.message}`);
+    }
+    if (readable && !runSecret) {
+      fail("MANDATORY_STAGES", `FULL_GATE_RUN_ID=${runId} was supplied without FULL_GATE_RUN_SECRET; receipts cannot be authenticated and are not proof of execution`);
+    } else if (readable) {
+      const authenticated = (entry) => {
+        if (!entry || entry.runId !== runId || typeof entry.stage !== "string" || typeof entry.hmac !== "string") return false;
+        const expected = createHmac("sha256", runSecret).update(`${entry.stage}:${entry.runId}`).digest("hex");
+        const expectedBuf = Buffer.from(expected, "hex");
+        const actualBuf = Buffer.from(entry.hmac, "hex");
+        return expectedBuf.length === actualBuf.length && timingSafeEqual(expectedBuf, actualBuf);
+      };
+      const seen = new Set(receipts.filter(authenticated).map((entry) => entry.stage));
+      for (const stage of MANDATORY_STAGE_NAMES) {
+        if (!seen.has(stage)) fail("MANDATORY_STAGES", `no HMAC-authenticated runtime receipt for mandatory stage "${stage}" in run ${runId}; unauthenticated or missing receipts are not proof of execution`);
+      }
+    }
+  }
+
+  if (!failures.some((entry) => entry.startsWith("MANDATORY_STAGES:"))) ok("MANDATORY_STAGES");
 }
 
 function gateSecretsAndPins() {
@@ -269,8 +450,21 @@ function gateAutomation() {
   for (const match of workflow.matchAll(/uses:\s*([^\s]+)@([^\s]+)/g)) {
     if (!/^[a-f0-9]{40}$/.test(match[2])) fail("AUTOMATION", `GitHub Action is not SHA-pinned: ${match[0]}`);
   }
-  ["policy:", "backend:", "database:", "containers:"]
+  // Audit-6, requirement 6: all SEVEN mandatory CI jobs (the prior version
+  // only checked four, silently allowing probes/compose-smoke/e2e to be
+  // dropped from the workflow without this gate noticing).
+  ["policy:", "backend:", "database:", "probes:", "containers:", "compose-smoke:", "e2e:"]
     .filter((job) => !workflow.includes(job)).forEach((job) => fail("AUTOMATION", `mandatory CI job missing: ${job}`));
+  // Audit-6, requirement 6: the exact mandatory run-commands each job must
+  // invoke — guards against a job kept for appearances while its real command
+  // is quietly weakened or removed.
+  [
+    "node tools/quality-gate.mjs",
+    "node tools/probe-runner.mjs",
+    "node tools/probe-concurrency.mjs",
+    "node tools/e2e-phase1.mjs",
+    "-f database/verify-invariants.sql",
+  ].filter((command) => !workflow.includes(command)).forEach((command) => fail("AUTOMATION", `mandatory CI run-command missing: ${command}`));
   const claude = json(".claude/settings.json");
   for (const event of ["PreToolUse", "PostToolUse", "Stop"]) {
     if (!(claude.hooks?.[event]?.length > 0)) fail("AUTOMATION", `Claude mechanical hook missing: ${event}`);
@@ -292,6 +486,7 @@ gateSecretsAndPins();
 gateAutomation();
 gateGit();
 gateHookIntegrity();
+gateMandatoryStagesPresent();
 
 for (const gate of pass) console.log(`PASS ${gate}`);
 if (failures.length) {
