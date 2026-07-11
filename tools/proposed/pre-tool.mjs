@@ -42,14 +42,34 @@
 //    the lock file). The lock must be managed only by full-gate.mjs's own
 //    acquire/release, never hand-edited or hand-deleted.
 //
+// Audit-7 hardening on top of the above:
+//  - tools/probes-v15.sql and tools/probes-v16.sql (the successors to
+//    tools/probes-v14.sql) are added to PROTECTED_PATHS and
+//    PROTECTED_NAME_PATTERN, closing the gap where only v14 was frozen and a
+//    newer probes file could be edited/replaced freely.
+//  - canonicalize() now walks up to the NEAREST EXISTING ANCESTOR and
+//    realpathSync's THAT when the exact target does not exist yet, then
+//    re-appends the remaining path segments. The prior version fell back to
+//    the syntactic resolve() output whenever the target itself didn't exist,
+//    which meant a symlinked/junction ancestor directory was never resolved
+//    for a not-yet-existing child path (e.g. `Write` creating a new file
+//    inside a junction that points at a protected directory).
+//  - Hardlink defense: for every protected file that currently exists, its
+//    {dev, ino} identity is captured via statSync. isProtectedPath now also
+//    treats a candidate path as protected when its OWN {dev, ino} matches one
+//    of those captured identities, even though its canonical path string and
+//    name are entirely unrelated to any PROTECTED_PATHS entry -- a hardlink
+//    alias shares the same inode as the file it aliases, so a path-string
+//    comparison alone cannot catch it.
+//
 // Honest limit (unfixable inside a textual hook): a command that never names the
 // protected path (runtime string building, a self-written helper script) still
 // bypasses it. Durable enforcement needs managed permissions / a protected branch
 // with required CI + CODEOWNERS. Backups of frozen files must live OUTSIDE the repo.
 
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 
 let raw = "";
 for await (const chunk of process.stdin) raw += chunk;
@@ -86,6 +106,8 @@ const PROTECTED_PATHS = [
   "tools/migration-checksum.mjs",
   "tools/e2e-phase1.mjs",
   "tools/probes-v14.sql",
+  "tools/probes-v15.sql",
+  "tools/probes-v16.sql",
   "tools/probe-runner.mjs",
   "tools/probe-concurrency.mjs",
   "database/verify-invariants.sql",
@@ -102,28 +124,67 @@ const CHECKSUMS_PATH = "database/migrations/checksums.json";
 // resolved directly against tmpdir() below and folded into the Bash name
 // pattern like every other frozen artifact.
 const LOCK_FILE_NAME = "datapulse-full-gate.lock";
-const PROTECTED_NAME_PATTERN = /(?:quality-gate\.mjs|full-gate\.mjs|render-contracts\.mjs|migration-checksum\.mjs|e2e-phase1\.mjs|probe-runner\.mjs|probe-concurrency\.mjs|probes-v14\.sql|pre-tool\.mjs|stop-gate\.mjs|verify-invariants\.sql|quality-gates\.yml|settings\.json|checksums\.json|datapulse-full-gate\.lock)|\.claude[\\/]|frontend[\\/]src[\\/]generated/i;
+const PROTECTED_NAME_PATTERN = /(?:quality-gate\.mjs|full-gate\.mjs|render-contracts\.mjs|migration-checksum\.mjs|e2e-phase1\.mjs|probe-runner\.mjs|probe-concurrency\.mjs|probes-v(?:14|15|16)\.sql|pre-tool\.mjs|stop-gate\.mjs|verify-invariants\.sql|quality-gates\.yml|settings\.json|checksums\.json|datapulse-full-gate\.lock)|\.claude[\\/]|frontend[\\/]src[\\/]generated/i;
 
 // Normalise to forward slashes AFTER resolve() — on win32 resolve() emits
 // backslashes, which would defeat the forward-slash path checks below.
 const norm = (p) => p.replaceAll("\\", "/");
 
+// Audit-7: when the exact target does not exist yet, walk up to the NEAREST
+// EXISTING ANCESTOR, realpathSync THAT (resolving any symlink/junction on the
+// ancestor itself), then re-append the remaining, not-yet-existing path
+// segments. Without this, a symlinked/junction ancestor directory was never
+// resolved for a not-yet-existing child (e.g. `Write` creating a brand-new
+// file inside a junction that points at a protected directory) — the prior
+// version fell all the way back to the syntactic resolve() output the moment
+// the exact target was missing, which skipped realpath entirely.
+function nearestExistingAncestorRealpath(absPath) {
+  let current = absPath;
+  const suffixParts = [];
+  while (!existsSync(current)) {
+    const parent = dirname(current);
+    if (parent === current) return absPath; // reached the filesystem root; nothing exists
+    suffixParts.unshift(basename(current));
+    current = parent;
+  }
+  try {
+    const real = realpathSync(current);
+    return suffixParts.length ? join(real, ...suffixParts) : real;
+  } catch {
+    return absPath;
+  }
+}
+
 // Canonicalise one absolute path: resolve symlinks/junctions/`..` when the
-// target exists (fs.realpathSync), then case-fold on win32 so a same-file
-// path that only differs in case cannot dodge the protected-path check. If
-// the path (or an ancestor) doesn't exist yet — e.g. a Write creating a new
-// file — fall back to the syntactically resolved path; that's still the most
-// conservative value we can compare against.
+// target exists (fs.realpathSync) — or, when it does not, resolve the
+// nearest existing ancestor instead (see nearestExistingAncestorRealpath) —
+// then case-fold on win32 so a same-file path that only differs in case
+// cannot dodge the protected-path check.
 function canonicalize(absPath) {
-  let resolved = absPath;
+  let resolved;
   try {
     resolved = realpathSync(absPath);
   } catch {
-    // does not exist (yet) — resolve()'s output is the best available
+    resolved = nearestExistingAncestorRealpath(absPath);
   }
   let out = norm(resolved);
   if (IS_WINDOWS) out = out.toLowerCase();
   return out;
+}
+
+// Audit-7: hardlink defense. A hardlink is an independent directory entry
+// that shares the SAME inode as the file it aliases — realpathSync on a
+// hardlink returns the hardlink's own path (there is no symlink to resolve),
+// so the canonical-string comparison in isProtectedPath cannot detect it. Any
+// path whose {dev, ino} matches a protected file's captured identity must
+// still be treated as protected, regardless of its own name or path.
+function statIdentity(absPath) {
+  try {
+    const stats = statSync(absPath);
+    return { dev: stats.dev, ino: stats.ino };
+  } catch {
+    return null; // does not exist (yet); nothing to alias
+  }
 }
 
 // A relative path argument is ambiguous: it could be meant relative to the
@@ -143,12 +204,28 @@ const checksumsAbs = canonicalize(resolve(HOOK_ROOT, CHECKSUMS_PATH));
 // Audit-6: the lock file's real, canonical OS-temp location (NOT relative to
 // HOOK_ROOT — it deliberately lives outside the repo).
 const lockFileAbs = canonicalize(join(tmpdir(), LOCK_FILE_NAME));
+// Audit-7: {dev, ino} identity of every protected file that currently exists,
+// captured once at hook startup, for the hardlink-alias defense below.
+const protectedIdentities = PROTECTED_PATHS
+  .map((p) => statIdentity(resolve(HOOK_ROOT, p)))
+  .filter((identity) => identity !== null);
 
 function isProtectedPath(rawPath) {
-  return canonicalCandidates(rawPath).some((candidate) =>
+  const candidates = canonicalCandidates(rawPath);
+  if (candidates.some((candidate) =>
     protectedAbs.includes(candidate) ||
     candidate === lockFileAbs ||
-    protectedPrefixAbs.some((prefix) => candidate === prefix || candidate.startsWith(`${prefix}/`)));
+    protectedPrefixAbs.some((prefix) => candidate === prefix || candidate.startsWith(`${prefix}/`)))) {
+    return true;
+  }
+  // Audit-7: hardlink alias check. Even though none of the candidate's own
+  // canonical path strings match a protected entry, its {dev, ino} might
+  // still be the SAME file as a protected one via a hardlink under a
+  // different name.
+  return candidates.some((candidate) => {
+    const identity = statIdentity(candidate);
+    return identity !== null && protectedIdentities.some((p) => p.dev === identity.dev && p.ino === identity.ino);
+  });
 }
 
 function isChecksumsFile(rawPath) {

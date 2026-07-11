@@ -102,6 +102,25 @@ function emitNotices(output, re) {
   for (const l of output.split(/\r?\n/)) if (re.test(l)) note(l.replace(/^psql.*?NOTICE:\s*/, "").trim());
 }
 
+// Invoke the PROPOSED hook (tools/proposed/pre-tool.mjs) with a synthetic
+// PreToolUse payload on stdin, exactly like the real Claude Code hook protocol.
+// Returns the parsed permissionDecision/permissionDecisionReason (or nulls if
+// the hook printed no JSON, i.e. it did not deny).
+function invokeProposedHook(toolName, toolInput) {
+  const payload = JSON.stringify({ tool_name: toolName, tool_input: toolInput, cwd: ROOT });
+  const result = spawnSync("node", [join(ROOT, "tools", "proposed", "pre-tool.mjs")], { input: payload, encoding: "utf8" });
+  let decision = null;
+  let reason = null;
+  try {
+    const parsed = JSON.parse((result.stdout || "").trim());
+    decision = parsed?.hookSpecificOutput?.permissionDecision ?? null;
+    reason = parsed?.hookSpecificOutput?.permissionDecisionReason ?? null;
+  } catch {
+    // empty/non-JSON stdout means the hook did not deny (fell through to allow).
+  }
+  return { status: result.status, decision, reason, stdout: result.stdout, stderr: result.stderr };
+}
+
 // -------- fixture builders (real role connections, identity-aware) --------
 function seedSourceRecord(url, tenant, external, actor = "ingest-bot", entityType = "supplier") {
   return callFnAs(url, tenant, actor,
@@ -177,6 +196,7 @@ async function main() {
 
   spawnSync("docker", ["cp", join(ROOT, "tools", "probes-v14.sql"), `${CONTAINER}:/tmp/probes-v14.sql`], { stdio: "inherit" });
   spawnSync("docker", ["cp", join(ROOT, "tools", "probes-v15.sql"), `${CONTAINER}:/tmp/probes-v15.sql`], { stdio: "inherit" });
+  spawnSync("docker", ["cp", join(ROOT, "tools", "probes-v16.sql"), `${CONTAINER}:/tmp/probes-v16.sql`], { stdio: "inherit" });
 
   setRolePasswords(CONTAINER, { app_runtime: RUNTIME_PW, app_worker: WORKER_PW, app_admin: ADMIN_PW });
   const runtime = roleUrl("app_runtime", RUNTIME_PW);
@@ -503,7 +523,9 @@ async function main() {
     const fx = freshMaster(runtime, tenant, "ingest-bot", "OVR-1");
     const overrideId = callFnAs(runtime, tenant, A, `SELECT mdm_api.set_manual_override('${tenant}'::uuid, '${A}', gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), '${fx.master}'::uuid, '/legalName', ${jb('"OVR"')}, NULL, 'A sets override')`);
     // Golden version whose provenance marks /legalName as a manual override -> binds A.
-    const prov = JSON.stringify([{ attributePath: "/legalName", sourceRecordVersionId: fx.srv, selectionRuleId: "rule-1", manualOverride: true }]);
+    // V0016 (audit-7 C1) requires a manualOverride=true entry to also carry the
+    // immutable overrideId (calculate_golden_record raises 22023 otherwise).
+    const prov = JSON.stringify([{ attributePath: "/legalName", sourceRecordVersionId: fx.srv, selectionRuleId: "rule-1", manualOverride: true, overrideId }]);
     const golden = callFnAs(runtime, tenant, "ingest-bot", `SELECT mdm_api.calculate_golden_record('${tenant}'::uuid, 'ingest-bot', gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), '${fx.master}'::uuid, 1, ${jb(PAYLOAD)}, 0.9, 'draft', ${jb(prov)}, '[]'::jsonb, 'golden influenced by override')`);
     const boundBefore = psqlValue(CONTAINER, `SELECT count(*) FROM mdm_audit.golden_version_override_author WHERE tenant_id='${tenant}' AND golden_record_version_id='${golden}' AND author='${A}'`, { tuplesOnly: true });
     if (boundBefore !== "1") throw new Error(`probe 13: expected the override-author binding for ${A}, found ${boundBefore}`);
@@ -579,6 +601,201 @@ async function main() {
     record(17, "validationPassed: a transition is blocked (55000) by live evaluation of the current payload", true);
     emitNotices(r.output, /PROBE validation PASS/);
   }
+
+  // ===================== PROBE 18: author set is the real contributor set (audit-7 a) ====
+  // Two ACTUAL contributing sources (A, B) are selected into a golden version's
+  // provenance; a THIRD source (C) is the most-recently-ingested cluster member but
+  // contributes NOTHING. The OLD single-initiator heuristic (still used by the
+  // 13-arg calculate_golden_record wrapper to populate golden_version_origin) would
+  // name C as "the" initiator -- missing A and B entirely. The NEW author-set
+  // authority (mdm_audit.golden_version_author, populated by the 12-arg base
+  // function from the REAL provenance) names A and B, and only them.
+  {
+    const tenant = psqlValue(CONTAINER, "SELECT gen_random_uuid()", { tuplesOnly: true });
+    const A = "author-set-amy", B = "author-set-bob", C = "author-set-cid";
+    const linker = "author-set-linker", calc = "author-set-calc";
+    const entityType = "author-set-widget";
+    const model = JSON.stringify({
+      entityType,
+      approvalPolicies: { pub: { requiredRoles: ["data_steward"], minApprovals: 1 } },
+      lifecycle: {
+        initialState: "draft", states: ["draft", "published"],
+        transitions: [{ event: "publish", from: "draft", to: "published", approvalPolicy: "pub" }],
+      },
+    });
+    callFnAs(runtime, tenant, "model-designer", `SELECT mdm_api.create_model_version('${tenant}'::uuid, 'model-designer', gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), '${entityType}', ${jb(model)}, '${sha256Hex(model)}', 'draft')`);
+    callFnAs(runtime, tenant, "model-designer", `SELECT mdm_api.publish_model_version('${tenant}'::uuid, 'model-designer', gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), '${entityType}', 1, 'publish')`);
+
+    // Three real, separately-committed ingests (A, then B, then C): each callFnAs is
+    // its own psql invocation/transaction, so C is genuinely the most-recently-
+    // ingested cluster member (a real wall-clock fact), not merely staged data.
+    const srvA = seedSourceRecord(runtime, tenant, "AS-A", A, entityType);
+    const srIdA = sourceRecordId(tenant, "AS-A", entityType);
+    const membership = seedMembership(runtime, tenant, srIdA, linker, entityType);
+    const master = masterOfMembership(tenant, membership);
+
+    const srvB = seedSourceRecord(runtime, tenant, "AS-B", B, entityType);
+    const srIdB = sourceRecordId(tenant, "AS-B", entityType);
+    callFnAs(runtime, tenant, linker, `SELECT mdm_api.add_membership('${tenant}'::uuid, '${linker}', gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), '${entityType}', '${srIdB}'::uuid, '${master}'::uuid, 'automatic', NULL, NULL, 'seed B into cluster')`);
+
+    const srvC = seedSourceRecord(runtime, tenant, "AS-C", C, entityType);
+    const srIdC = sourceRecordId(tenant, "AS-C", entityType);
+    callFnAs(runtime, tenant, linker, `SELECT mdm_api.add_membership('${tenant}'::uuid, '${linker}', gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), '${entityType}', '${srIdC}'::uuid, '${master}'::uuid, 'automatic', NULL, NULL, 'seed C into cluster')`);
+    void srvC;
+
+    // Sanity: confirm C really is the most-recently-ingested member.
+    const mostRecent = psqlValue(CONTAINER,
+      `SELECT srv.ingested_by FROM mdm_data.entity_membership em JOIN mdm_data.source_record_version srv ON srv.tenant_id = em.tenant_id AND srv.source_record_id = em.source_record_id WHERE em.tenant_id = '${tenant}' AND em.master_entity_id = '${master}' AND em.removed_at IS NULL ORDER BY srv.received_at DESC, srv.version DESC LIMIT 1`,
+      { tuplesOnly: true });
+    if (mostRecent !== C) throw new Error(`probe 18 fixture: expected ${C} to be the most-recently-ingested member, got '${mostRecent}'`);
+
+    // Golden version: attribute provenance selects ONLY srvA and srvB -- C contributes NOTHING.
+    const provenance = JSON.stringify([
+      { attributePath: "/attr1", sourceRecordVersionId: srvA, selectionRuleId: "rule-1" },
+      { attributePath: "/attr2", sourceRecordVersionId: srvB, selectionRuleId: "rule-1" },
+    ]);
+    const golden = callFnAs(runtime, tenant, calc,
+      `SELECT mdm_api.calculate_golden_record('${tenant}'::uuid, '${calc}', gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), '${master}'::uuid, 1, ${jb('{"attr1":"a","attr2":"b"}')}, 0.9, 'draft', ${jb(provenance)}, '[]'::jsonb, 'golden from A and B only')`);
+
+    const sourceAuthors = psqlValue(CONTAINER,
+      `SELECT string_agg(author, ',' ORDER BY author) FROM mdm_audit.golden_version_author WHERE tenant_id='${tenant}' AND golden_record_version_id='${golden}' AND author_kind='source'`,
+      { tuplesOnly: true });
+    const expectedAuthors = [A, B].sort().join(",");
+    if (sourceAuthors !== expectedAuthors) throw new Error(`probe 18: expected source authors {${expectedAuthors}}, got '${sourceAuthors}'`);
+    const cCount = psqlValue(CONTAINER, `SELECT count(*) FROM mdm_audit.golden_version_author WHERE tenant_id='${tenant}' AND golden_record_version_id='${golden}' AND author='${C}'`, { tuplesOnly: true });
+    if (cCount !== "0") throw new Error(`probe 18: the most-recent non-contributing member ${C} must NOT appear in the author set, found ${cCount} row(s)`);
+
+    grantRole(admin, tenant, A, "data_steward");
+    grantRole(admin, tenant, B, "data_steward");
+    const errA = callErrAs(runtime, tenant, A, `SELECT mdm_api.record_lifecycle_approval('${tenant}'::uuid, '${A}', gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), '${master}'::uuid, 'publish', 1, 'data_steward', 'A tries to approve')`);
+    if (!errA || errA.sqlstate !== "42501") throw new Error(`probe 18: contributing author ${A} approving should be 42501, got ${errA ? errA.sqlstate + " " + errA.message : "no error"}`);
+    const errB = callErrAs(runtime, tenant, B, `SELECT mdm_api.record_lifecycle_approval('${tenant}'::uuid, '${B}', gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), '${master}'::uuid, 'publish', 1, 'data_steward', 'B tries to approve')`);
+    if (!errB || errB.sqlstate !== "42501") throw new Error(`probe 18: contributing author ${B} approving should be 42501, got ${errB ? errB.sqlstate + " " + errB.message : "no error"}`);
+
+    record(18, "author set (audit-7 a): two contributing sources A,B both blocked (42501); the most-recently-ingested non-contributor C is excluded from the author set", true);
+    note(`most-recently-ingested member=${mostRecent} (=${C}); golden_version_author(source)={${sourceAuthors}}; A approve -> 42501: ${errA.message}; B approve -> 42501: ${errB.message}`);
+  }
+
+  // ===================== PROBE 19: override TOCTOU closed by immutable-id binding (audit-7 b) ====
+  // An override is set, THEN released, BEFORE the golden version that references it (by
+  // its immutable id) is calculated. Authorship must still bind to the override's
+  // locked_by because golden_version_author/golden_version_override_author are keyed by
+  // the immutable override_id with no superseded_at filter.
+  {
+    const tenant = psqlValue(CONTAINER, "SELECT gen_random_uuid()", { tuplesOnly: true });
+    const A = "toctou-olivia";
+    const entityType = "toctou-widget";
+    const model = JSON.stringify({
+      entityType,
+      approvalPolicies: { pub: { requiredRoles: ["data_steward"], minApprovals: 1 } },
+      lifecycle: {
+        initialState: "draft", states: ["draft", "published"],
+        transitions: [{ event: "publish", from: "draft", to: "published", approvalPolicy: "pub" }],
+      },
+    });
+    callFnAs(runtime, tenant, "model-designer", `SELECT mdm_api.create_model_version('${tenant}'::uuid, 'model-designer', gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), '${entityType}', ${jb(model)}, '${sha256Hex(model)}', 'draft')`);
+    callFnAs(runtime, tenant, "model-designer", `SELECT mdm_api.publish_model_version('${tenant}'::uuid, 'model-designer', gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), '${entityType}', 1, 'publish')`);
+
+    // A source ingested by someone else, so A is not the cluster's initiator -- the only
+    // thing that can block A is the immutable override-author binding.
+    const fx = freshMaster(runtime, tenant, "ingest-bot", "TOCTOU-1", entityType);
+
+    // A sets an override, THEN releases it -- the golden calculation that reads/binds
+    // the override id happens AFTER release, i.e. inside the TOCTOU window.
+    const overrideId = callFnAs(runtime, tenant, A,
+      `SELECT mdm_api.set_manual_override('${tenant}'::uuid, '${A}', gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), '${fx.master}'::uuid, '/legalName', ${jb('"OVR"')}, NULL, 'A sets override')`);
+    callFnAs(runtime, tenant, A,
+      `SELECT mdm_api.release_manual_override('${tenant}'::uuid, '${A}', gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), '${overrideId}'::uuid, 'A releases before the calc reads it')`);
+    const releasedBefore = psqlValue(CONTAINER, `SELECT superseded_at IS NOT NULL FROM mdm_data.manual_override WHERE tenant_id='${tenant}' AND id='${overrideId}'`, { tuplesOnly: true });
+    if (releasedBefore !== "t") throw new Error(`probe 19 fixture: override ${overrideId} was not released before the calc`);
+
+    // Golden version calculated AFTER release, with a provenance entry that STILL
+    // carries manualOverride=true and the (now-released) overrideId.
+    const prov = JSON.stringify([{ attributePath: "/legalName", sourceRecordVersionId: fx.srv, selectionRuleId: "rule-1", manualOverride: true, overrideId }]);
+    const golden = callFnAs(runtime, tenant, "ingest-bot",
+      `SELECT mdm_api.calculate_golden_record('${tenant}'::uuid, 'ingest-bot', gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), '${fx.master}'::uuid, 1, ${jb(PAYLOAD)}, 0.9, 'draft', ${jb(prov)}, '[]'::jsonb, 'golden calculated after override release')`);
+
+    const overrideAuthor = psqlValue(CONTAINER,
+      `SELECT author FROM mdm_audit.golden_version_author WHERE tenant_id='${tenant}' AND golden_record_version_id='${golden}' AND author_kind='override'`,
+      { tuplesOnly: true });
+    if (overrideAuthor !== A) throw new Error(`probe 19: expected golden_version_author(kind=override).author=${A}, got '${overrideAuthor}'`);
+
+    grantRole(admin, tenant, A, "data_steward");
+    const err = callErrAs(runtime, tenant, A,
+      `SELECT mdm_api.record_lifecycle_approval('${tenant}'::uuid, '${A}', gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), '${fx.master}'::uuid, 'publish', 1, 'data_steward', 'A tries to approve after release')`);
+    if (!err || err.sqlstate !== "42501") throw new Error(`probe 19: released override author ${A} approving should be 42501, got ${err ? err.sqlstate + " " + err.message : "no error"}`);
+
+    record(19, "override TOCTOU closed (audit-7 b): an override used then released between the read and the calculate still binds its author (golden_version_author kind=override); that author remains blocked (42501)", true);
+    note(`override ${overrideId} released before calc; golden_version_author(override).author=${overrideAuthor}; A approve -> 42501: ${err.message}`);
+  }
+
+  // ===================== PROBE 20: all five blocking-quality kinds really block (audit-7 c) ====
+  {
+    const tenant = psqlValue(CONTAINER, "SELECT gen_random_uuid()", { tuplesOnly: true });
+    const r = runSqlSection(runtime, "v16_quality_kinds", { tenant, actor: "quality-quinn" }, "probes-v16.sql");
+    if (r.status !== 0) throw new Error(`probe 20 quality-kinds SQL section failed:\n${r.output}`);
+    emitNotices(r.output, /PROBE quality-(required|pattern|requiredTogether|uniqueInCluster) ok|PROBE quality-kinds PASS/);
+
+    // The fifth kind, membershipTypeConsistent, cannot be built through add_membership
+    // (it enforces a matching entityType for every member AND the target master); a
+    // real mismatch can only arise as post-link data drift, so it is simulated here
+    // with a direct superuser mutation of source_record.canonical_entity_type -- the
+    // same technique probe 7 uses to null golden_version_origin.initiated_by.
+    const actor = "quality-morgan";
+    const entityType = "qk-membershiptypeconsistent";
+    const model = JSON.stringify({
+      entityType,
+      quality: [{ kind: "membershipTypeConsistent", severity: "error" }],
+      approvalPolicies: { pub: { requiredRoles: ["data_steward"], minApprovals: 1 } },
+      lifecycle: {
+        initialState: "draft", states: ["draft", "published"],
+        transitions: [{ event: "publish", from: "draft", to: "published", approvalPolicy: "pub", guards: ["validationPassed"] }],
+      },
+    });
+    callFnAs(runtime, tenant, actor, `SELECT mdm_api.create_model_version('${tenant}'::uuid, '${actor}', gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), '${entityType}', ${jb(model)}, '${sha256Hex(model)}', 'draft')`);
+    callFnAs(runtime, tenant, actor, `SELECT mdm_api.publish_model_version('${tenant}'::uuid, '${actor}', gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), '${entityType}', 1, 'publish')`);
+
+    const fx = freshMaster(runtime, tenant, actor, "MTC-1", entityType);
+    const src2Version = seedSourceRecord(runtime, tenant, "MTC-2", actor, entityType);
+    void src2Version;
+    const src2 = sourceRecordId(tenant, "MTC-2", entityType);
+    callFnAs(runtime, tenant, actor,
+      `SELECT mdm_api.add_membership('${tenant}'::uuid, '${actor}', gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), '${entityType}', '${src2}'::uuid, '${fx.master}'::uuid, 'automatic', NULL, NULL, 'seed second member, same type')`);
+
+    // Simulate post-link reclassification: directly change the second member's own type
+    // (as the postgres superuser, bypassing the app-role grants and RLS entirely).
+    psql(CONTAINER, `UPDATE mdm_data.source_record SET canonical_entity_type = 'qk-mtc-other' WHERE tenant_id='${tenant}' AND id='${src2}'`);
+    const driftedType = psqlValue(CONTAINER, `SELECT canonical_entity_type FROM mdm_data.source_record WHERE tenant_id='${tenant}' AND id='${src2}'`, { tuplesOnly: true });
+    if (driftedType !== "qk-mtc-other") throw new Error(`probe 20 fixture: could not simulate type drift on ${src2}, got '${driftedType}'`);
+
+    const prov = JSON.stringify([{ attributePath: "/legalName", sourceRecordVersionId: fx.srv, selectionRuleId: "rule-1" }]);
+    callFnAs(runtime, tenant, actor,
+      `SELECT mdm_api.calculate_golden_record('${tenant}'::uuid, '${actor}', gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), '${fx.master}'::uuid, 1, ${jb(PAYLOAD)}, 0.9, 'draft', ${jb(prov)}, '[]'::jsonb, 'golden over a type-inconsistent cluster')`);
+
+    const err = callErrAs(runtime, tenant, actor,
+      `SELECT mdm_api.transition_lifecycle('${tenant}'::uuid, '${actor}', gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), '${fx.master}'::uuid, 'publish', 1, 'attempt publish over drifted cluster')`);
+    if (!err || err.sqlstate !== "55000" || !/fails validation/.test(err.message)) {
+      throw new Error(`probe 20: membershipTypeConsistent should block with 55000 fails-validation, got ${err ? err.sqlstate + " " + err.message : "no error"}`);
+    }
+    note(`PROBE quality-membershipTypeConsistent ok: ${err.message}`);
+
+    record(20, "blocking-quality registry (audit-7 c): all FIVE kinds (required, pattern, requiredTogether, uniqueInCluster, membershipTypeConsistent) really block a validationPassed transition (55000)", true);
+  }
+
+  // ===================== PROBE 21: PROPOSED hook denies edits to the frozen probe files (audit-7 d) ====
+  {
+    const editV15 = invokeProposedHook("Edit", { file_path: "tools/probes-v15.sql", old_string: "x", new_string: "y" });
+    if (editV15.decision !== "deny") {
+      throw new Error(`probe 21: expected the PROPOSED hook to deny an Edit on tools/probes-v15.sql, got decision=${editV15.decision} (exit ${editV15.status}); stdout=${editV15.stdout} stderr=${editV15.stderr}`);
+    }
+    const writeV16 = invokeProposedHook("Write", { file_path: "tools/probes-v16.sql", content: "-- tampering attempt" });
+    if (writeV16.decision !== "deny") {
+      throw new Error(`probe 21: expected the PROPOSED hook to deny a Write on tools/probes-v16.sql, got decision=${writeV16.decision} (exit ${writeV16.status}); stdout=${writeV16.stdout} stderr=${writeV16.stderr}`);
+    }
+    record(21, "proposed hook (audit-7 d): PreToolUse DENIES Edit on tools/probes-v15.sql and Write on tools/probes-v16.sql", true);
+    note(`Edit tools/probes-v15.sql -> deny: ${editV15.reason}`);
+    note(`Write tools/probes-v16.sql -> deny: ${writeV16.reason}`);
+  }
 }
 
 let exitCode = 0;
@@ -591,13 +808,31 @@ try {
   stopDatabase(CONTAINER);
 }
 
-const total = 17;
-const passed = results.filter((x) => x.passed).length;
+const totalV15 = 17;
+const v15Results = results.filter((x) => x.id <= totalV15);
+const passedV15 = v15Results.filter((x) => x.passed).length;
 process.stdout.write(`\n===== V0015 PROBE SUMMARY =====\n`);
-for (const r of results) process.stdout.write(`  probe ${r.id}: ${r.passed ? "PASS" : "FAIL"} -- ${r.name}\n`);
-if (exitCode === 0 && passed === total && results.length === total) {
-  process.stdout.write(`\nPROBES-V15: ${total}/${total} PASS\n`);
+for (const r of v15Results) process.stdout.write(`  probe ${r.id}: ${r.passed ? "PASS" : "FAIL"} -- ${r.name}\n`);
+if (exitCode === 0 && passedV15 === totalV15 && v15Results.length === totalV15) {
+  process.stdout.write(`\nPROBES-V15: ${totalV15}/${totalV15} PASS\n`);
 } else {
-  process.stdout.write(`\nPROBES-V15: ${passed}/${total} PASS (FAILED)\n`);
+  process.stdout.write(`\nPROBES-V15: ${passedV15}/${totalV15} PASS (FAILED)\n`);
+  process.exitCode = 1;
+}
+
+// V0016 (audit-7): probes 18-21 -- (a) author set is the real contributor set,
+// (b) override TOCTOU closed by immutable-id binding, (c) all five blocking-quality
+// kinds really block validationPassed, (d) the PROPOSED hook denies edits to the
+// frozen probe files.
+const v16Ids = [18, 19, 20, 21];
+const totalV16 = v16Ids.length;
+const v16Results = results.filter((x) => v16Ids.includes(x.id));
+const passedV16 = v16Results.filter((x) => x.passed).length;
+process.stdout.write(`\n===== V0016 PROBE SUMMARY =====\n`);
+for (const r of v16Results) process.stdout.write(`  probe ${r.id}: ${r.passed ? "PASS" : "FAIL"} -- ${r.name}\n`);
+if (exitCode === 0 && passedV16 === totalV16 && v16Results.length === totalV16) {
+  process.stdout.write(`\nPROBES-V16: ${totalV16}/${totalV16} PASS\n`);
+} else {
+  process.stdout.write(`\nPROBES-V16: ${passedV16}/${totalV16} PASS (FAILED)\n`);
   process.exitCode = 1;
 }

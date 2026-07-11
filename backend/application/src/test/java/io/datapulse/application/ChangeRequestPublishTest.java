@@ -143,7 +143,7 @@ final class ChangeRequestPublishTest {
     }
 
     @Test
-    void happyPathPublishesWithRecomputedQualityAndManualOverrideProvenance() {
+    void happyPathPublishesWithRecomputedQualityAndChangeRequestProvenance() {
         var patch = List.<Map<String, Object>>of(
                 Map.<String, Object>of("op", "replace", "path", "/legalName", "value", "ООО Бета"));
         var fixture = fixture(patch);
@@ -168,8 +168,12 @@ final class ChangeRequestPublishTest {
                 .filter(entry -> "/legalName".equals(entry.get("attributePath")))
                 .findFirst()
                 .orElseThrow();
-        assertEquals("manual-override", legalNameEntry.get("selectionRuleId"));
-        assertEquals(true, legalNameEntry.get("manualOverride"));
+        // A change-request patch is requester-authored, not a steward manual_override lock:
+        // manualOverride must be false and no overrideId is emitted (V0016 binds override
+        // authorship only to real mdm_data.manual_override rows).
+        assertEquals("change-request", legalNameEntry.get("selectionRuleId"));
+        assertEquals(false, legalNameEntry.get("manualOverride"));
+        assertTrue(!legalNameEntry.containsKey("overrideId"));
     }
 
     @Test

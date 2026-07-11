@@ -46,6 +46,7 @@ public final class SurvivorshipEngine {
                         "1",
                         java.math.BigDecimal.ONE,
                         true,
+                        override.get().overrideId(),
                         now
                 ));
                 continue;
@@ -65,6 +66,7 @@ public final class SurvivorshipEngine {
                     winner.ruleVersion(),
                     winner.confidence(),
                     false,
+                    null,
                     now
             ));
         }

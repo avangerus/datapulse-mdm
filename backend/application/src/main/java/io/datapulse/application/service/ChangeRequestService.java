@@ -160,17 +160,24 @@ public class ChangeRequestService {
                 continue;
             }
             var changed = changedPaths.contains(attribute.attributePath());
+            // A change-request patch is authored by the requester (recorded as a
+            // kind='requester' golden-version author by mdm_api.publish_change_request), NOT by
+            // a steward manual_override lock. Marking it manualOverride here would demand a real
+            // mdm_data.manual_override row to satisfy V0016's override_id FK/CHECK. Any genuine
+            // override on the base version is preserved DB-side (override-author copy-forward in
+            // publish_change_request) and re-marked on the next survivorship recalculation.
             appendEntry(entries, attributes, attribute.attributePath(), finalPayload.get(attributeName),
                     attribute.sourceRecordVersionId(),
-                    changed ? "manual-override" : attribute.selectionRuleId(),
+                    changed ? "change-request" : attribute.selectionRuleId(),
                     changed ? BigDecimal.ONE : attribute.confidence(),
-                    changed || attribute.manualOverride(),
+                    false,
+                    null,
                     selectedAt);
         }
         for (var path : changedPaths) {
             if (!coveredPaths.contains(path) && anchor != null) {
                 appendEntry(entries, attributes, path, finalPayload.get(path.substring(1)), anchor,
-                        "manual-override", BigDecimal.ONE, true, selectedAt);
+                        "change-request", BigDecimal.ONE, false, null, selectedAt);
             }
         }
         return new RebuiltProvenance(entries, attributes);
@@ -185,6 +192,7 @@ public class ChangeRequestService {
             String ruleId,
             BigDecimal confidence,
             boolean manualOverride,
+            UUID overrideId,
             Instant selectedAt
     ) {
         var entry = new HashMap<String, Object>();
@@ -194,9 +202,12 @@ public class ChangeRequestService {
         entry.put("selectionRuleId", ruleId);
         entry.put("confidence", confidence);
         entry.put("manualOverride", manualOverride);
+        if (overrideId != null) {
+            entry.put("overrideId", overrideId.toString());
+        }
         entries.add(entry);
         if (value != null) {
-            attributes.add(new GoldenAttribute(path, value, sourceRecordVersionId, ruleId, "1", confidence, manualOverride, selectedAt));
+            attributes.add(new GoldenAttribute(path, value, sourceRecordVersionId, ruleId, "1", confidence, manualOverride, overrideId, selectedAt));
         }
     }
 

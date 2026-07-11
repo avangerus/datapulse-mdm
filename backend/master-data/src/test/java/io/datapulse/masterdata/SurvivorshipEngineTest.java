@@ -88,7 +88,7 @@ final class SurvivorshipEngineTest {
     @Test
     void manualOverrideWinsAndIsMarked() {
         var member = fact(0, NOW, true, Map.of("legalName", "из источника", "taxId", "7707083893"));
-        var override = new ManualOverride("/legalName", "ООО Альфа Трейд", "steward-42", "Подтверждено документами", NOW);
+        var override = new ManualOverride(UUID.randomUUID(), "/legalName", "ООО Альфа Трейд", "steward-42", "Подтверждено документами", NOW);
         var draft = SurvivorshipEngine.assemble(supplierModel(), new EntityId(UUID.randomUUID()), 1, List.of(member), List.of(override), NOW);
         assertEquals("ООО Альфа Трейд", draft.payload().get("legalName"));
         var provenance = draft.provenance().values().stream()

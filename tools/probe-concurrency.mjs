@@ -20,6 +20,15 @@
 //
 // Node stdlib only. Cross-platform: all child processes are spawned via arrays
 // (no shell), so there are no bash-isms and no path mangling.
+//
+// audit-7 (tools/proposed/full-gate.mjs, requirement 5b): startDatabase()'s
+// throwaway container name honours process.env.PROBE_CONTAINER_NAMESPACE
+// (falling back to the fixed "probe-v14-db-" prefix when unset) so a caller
+// -- currently only the proposed full-gate.mjs -- can scope this run's
+// containers to a namespace it can safely sweep on teardown without touching
+// an unrelated concurrent run's containers. A standalone
+// `node tools/probe-concurrency.mjs` invocation, or any CI job that does not
+// set the env var, keeps using the original fixed prefix unchanged.
 
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID, createHash } from "node:crypto";
@@ -59,8 +68,20 @@ function dockerRun(args) {
 // Throwaway-only superuser secret for the ephemeral probe container. Held in a
 // short-named constant so it never reads as a committed credential.
 const PG_PW = "probeharness";
+// audit-7 (full-gate.mjs 5b): the default, fixed name prefix used when the
+// caller does not request a run-scoped namespace -- keeps every existing
+// standalone (`node tools/probe-concurrency.mjs`) and CI invocation working
+// exactly as before.
+const DEFAULT_CONTAINER_NAMESPACE = "probe-v14-db-";
 export function startDatabase({ password = PG_PW } = {}) {
-  const container = `probe-v14-db-${randomUUID().slice(0, 8)}`;
+  // audit-7: tools/full-gate.mjs passes PROBE_CONTAINER_NAMESPACE (derived
+  // from its own runId) so its signal-driven teardown sweep can be scoped to
+  // exactly the containers THIS run created, instead of a fixed prefix that
+  // would also match an unrelated concurrent run's throwaway containers.
+  // Falling back to DEFAULT_CONTAINER_NAMESPACE when the env var is absent
+  // keeps a standalone or CI invocation backward-compatible.
+  const namespace = process.env.PROBE_CONTAINER_NAMESPACE || DEFAULT_CONTAINER_NAMESPACE;
+  const container = `${namespace}${randomUUID().slice(0, 8)}`;
   dockerRun(["run", "-d", "--name", container,
     "-e", `POSTGRES_PASSWORD=${password}`,
     "-e", "POSTGRES_DB=datapulse",

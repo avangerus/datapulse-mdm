@@ -81,7 +81,7 @@ public class GoldenHandler {
                         member.originalPayload()))
                 .toList();
         var activeOverrides = overrides.activeOverrides(tenantId, masterEntityId).stream()
-                .map(view -> new ManualOverride(view.attributePath(), view.value(), view.lockedBy(), view.reason(), view.lockedAt()))
+                .map(view -> new ManualOverride(view.overrideId(), view.attributePath(), view.value(), view.lockedBy(), view.reason(), view.lockedAt()))
                 .toList();
         var now = Instant.now();
         var draft = SurvivorshipEngine.assemble(model, new EntityId(masterEntityId), model.version(), facts, activeOverrides, now);
@@ -171,6 +171,9 @@ public class GoldenHandler {
             }
             entry.put("confidence", attribute.confidence());
             entry.put("manualOverride", attribute.manualOverride());
+            if (attribute.overrideId() != null) {
+                entry.put("overrideId", attribute.overrideId().toString());
+            }
             entries.add(entry);
         }
         return entries;

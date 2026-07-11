@@ -47,6 +47,24 @@
 //    structural check and says so explicitly; it does not and cannot claim
 //    the stages ran.
 //
+// Audit-7 adds two more things on top of that:
+//  - gateHookIntegrity now also requires protection markers for
+//    tools/probes-v15.sql and tools/probes-v16.sql (the successors to
+//    tools/probes-v14.sql) in the installed pre-tool.mjs.
+//  - gateMandatoryStagesPresent's runtime-receipt branch no longer treats mere
+//    presence of a {stage, runId, pid, timestamp} entry as proof of
+//    execution (that shape is self-attested and forgeable by anything able to
+//    write to the OS temp dir). Each receipt must now also carry an
+//    HMAC-SHA256 over "<stage>:<runId>" keyed by a per-run secret that
+//    tools/full-gate.mjs generates at run start and passes ONLY via the
+//    FULL_GATE_RUN_SECRET environment variable (never persisted in the
+//    receipts file). This gate fails the mandatory-stage check for any stage
+//    whose receipt is missing, unauthenticated, or HMAC-mismatched, and it
+//    fails outright if FULL_GATE_RUN_ID is supplied without a matching
+//    FULL_GATE_RUN_SECRET. The static structural check (spawnsAsSubprocess)
+//    from audit-5 is still required in addition to this — receipts alone,
+//    HMAC-valid or not, are never sufficient on their own.
+//
 // The proposed files are a SINGLE install unit: settings.json (absolute hook
 // commands), pre-tool.mjs (extended protection set), full-gate.mjs (serialize-only
 // lock + probes stage + E2E stage + runtime receipts) and this quality-gate.mjs
@@ -54,7 +72,7 @@
 // Copying only a subset leaves HOOK_INTEGRITY or MANDATORY_STAGES red — that is
 // the intended tripwire.
 
-import { createHash } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, extname, join, relative, resolve } from "node:path";
@@ -292,7 +310,8 @@ function gateHookIntegrity() {
   // require those markers too.
   ["PROTECTED_PATHS", "tools/quality-gate.mjs", "tools/full-gate.mjs", "tools/render-contracts.mjs",
    "tools/e2e-phase1.mjs", "tools/migration-checksum.mjs", "database/verify-invariants.sql",
-   "tools/probes-v14.sql", "tools/probe-runner.mjs", "tools/probe-concurrency.mjs",
+   "tools/probes-v14.sql", "tools/probes-v15.sql", "tools/probes-v16.sql",
+   "tools/probe-runner.mjs", "tools/probe-concurrency.mjs",
    ".claude/settings.json", ".claude/hooks/", "checksums.json"]
     .filter((marker) => !preTool.includes(marker))
     .forEach((marker) => fail("HOOK_INTEGRITY", `pre-tool.mjs is missing the protection marker: ${marker}`));
@@ -365,7 +384,17 @@ function gateMandatoryStagesPresent() {
     // every one of its stages succeeded. Read back THAT run's receipts file
     // and require a receipt for every mandatory stage name — proof each
     // stage genuinely executed in this run, not a structural inference.
+    //
+    // Audit-7: mere PRESENCE of a {stage, runId, pid, timestamp} entry is
+    // self-attested and forgeable — anything able to write to the OS temp dir
+    // could fabricate a receipts file. Each receipt must therefore also carry
+    // an HMAC-SHA256 over "<stage>:<runId>" keyed by a per-run secret that
+    // full-gate.mjs generates at start and passes ONLY via
+    // FULL_GATE_RUN_SECRET (never written to the receipts file itself). A
+    // receipts file lacking a valid, matching HMAC for a stage is exactly as
+    // good as no receipt for that stage.
     const receiptsFile = receiptsPathForRun(runId);
+    const runSecret = process.env.FULL_GATE_RUN_SECRET ?? "";
     let receipts = [];
     let readable = true;
     try {
@@ -375,10 +404,19 @@ function gateMandatoryStagesPresent() {
       readable = false;
       fail("MANDATORY_STAGES", `no readable runtime receipts file for run ${runId} (${receiptsFile}): ${error.message}`);
     }
-    if (readable) {
-      const seen = new Set(receipts.filter((entry) => entry && entry.runId === runId && typeof entry.stage === "string").map((entry) => entry.stage));
+    if (readable && !runSecret) {
+      fail("MANDATORY_STAGES", `FULL_GATE_RUN_ID=${runId} was supplied without FULL_GATE_RUN_SECRET; receipts cannot be authenticated and are not proof of execution`);
+    } else if (readable) {
+      const authenticated = (entry) => {
+        if (!entry || entry.runId !== runId || typeof entry.stage !== "string" || typeof entry.hmac !== "string") return false;
+        const expected = createHmac("sha256", runSecret).update(`${entry.stage}:${entry.runId}`).digest("hex");
+        const expectedBuf = Buffer.from(expected, "hex");
+        const actualBuf = Buffer.from(entry.hmac, "hex");
+        return expectedBuf.length === actualBuf.length && timingSafeEqual(expectedBuf, actualBuf);
+      };
+      const seen = new Set(receipts.filter(authenticated).map((entry) => entry.stage));
       for (const stage of MANDATORY_STAGE_NAMES) {
-        if (!seen.has(stage)) fail("MANDATORY_STAGES", `no runtime receipt for mandatory stage "${stage}" in run ${runId}; it did not provably execute`);
+        if (!seen.has(stage)) fail("MANDATORY_STAGES", `no HMAC-authenticated runtime receipt for mandatory stage "${stage}" in run ${runId}; unauthenticated or missing receipts are not proof of execution`);
       }
     }
   }

@@ -293,6 +293,89 @@ BEGIN
             FROM pg_proc WHERE proname = 'record_delivery_attempt') THEN
     RAISE EXCEPTION 'record_delivery_attempt must verify the event exists and the consumer/event-type pair is permitted';
   END IF;
+
+  -- V0016 (audit-7): immutable override_id on provenance, append-only golden-version
+  -- author set as the SoD authority, override authorship bound by id, and fail-closed
+  -- blocking-quality (all 5 kinds + closed publish registry).
+  -- attribute_provenance carries override_id with an FK to manual_override and a
+  -- presence CHECK tying it to the manual_override flag.
+  IF NOT EXISTS (SELECT 1 FROM pg_attribute
+                  WHERE attrelid = 'mdm_data.attribute_provenance'::regclass
+                    AND attname = 'override_id' AND NOT attisdropped) THEN
+    RAISE EXCEPTION 'attribute_provenance.override_id column is missing';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                  WHERE conrelid = 'mdm_data.attribute_provenance'::regclass
+                    AND contype = 'f' AND confrelid = 'mdm_data.manual_override'::regclass) THEN
+    RAISE EXCEPTION 'attribute_provenance must have an FK to manual_override for override_id';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                  WHERE conrelid = 'mdm_data.attribute_provenance'::regclass
+                    AND contype = 'c' AND conname = 'attribute_provenance_override_presence') THEN
+    RAISE EXCEPTION 'attribute_provenance must enforce the manual_override/override_id presence CHECK';
+  END IF;
+  -- Append-only golden-version author set exists; app_runtime cannot write it.
+  IF to_regclass('mdm_audit.golden_version_author') IS NULL THEN
+    RAISE EXCEPTION 'golden_version_author author-set table is missing';
+  END IF;
+  IF has_table_privilege('app_runtime', 'mdm_audit.golden_version_author', 'INSERT')
+     OR has_table_privilege('app_runtime', 'mdm_audit.golden_version_author', 'UPDATE')
+     OR has_table_privilege('app_runtime', 'mdm_audit.golden_version_author', 'DELETE') THEN
+    RAISE EXCEPTION 'app_runtime must not write golden_version_author directly';
+  END IF;
+  -- The provenance-inserting functions record the immutable override_id and require it
+  -- for manual-override entries.
+  IF NOT (SELECT bool_or(prosrc LIKE '%override_id%' AND prosrc LIKE '%manual-override provenance entry requires overrideId%')
+            FROM pg_proc WHERE proname = 'calculate_golden_record' AND pronargs = 12) THEN
+    RAISE EXCEPTION 'calculate_golden_record must persist override_id and require it for manual-override entries';
+  END IF;
+  IF NOT (SELECT bool_or(prosrc LIKE '%override_id%' AND prosrc LIKE '%manual-override provenance entry requires overrideId%')
+            FROM pg_proc WHERE proname = 'publish_change_request' AND pronargs = 11) THEN
+    RAISE EXCEPTION 'publish_change_request must persist override_id and require it for manual-override entries';
+  END IF;
+  -- calculate_golden_record and publish_change_request record the full author set
+  -- (fail-closed on an unknown source author) and bind override authorship by id.
+  IF NOT (SELECT bool_or(prosrc LIKE '%golden_version_author%'
+                     AND prosrc LIKE '%a contributing source version has no recorded author%')
+            FROM pg_proc WHERE proname = 'calculate_golden_record' AND pronargs = 12) THEN
+    RAISE EXCEPTION 'calculate_golden_record must record the author set fail-closed on an unknown source author';
+  END IF;
+  IF NOT (SELECT bool_or(prosrc LIKE '%golden_version_author%')
+            FROM pg_proc WHERE proname = 'publish_change_request' AND pronargs = 11) THEN
+    RAISE EXCEPTION 'publish_change_request must record the golden-version author set';
+  END IF;
+  -- SoD consults the append-only author set in both the approval recorder and the
+  -- lifecycle transition (fail-closed on a missing author set).
+  IF NOT (SELECT bool_or(prosrc LIKE '%golden_version_author%'
+                     AND prosrc LIKE '%a contributing author of the base version cannot approve%'
+                     AND prosrc LIKE '%has no recorded author set%')
+            FROM pg_proc WHERE proname = 'record_lifecycle_approval') THEN
+    RAISE EXCEPTION 'record_lifecycle_approval must consult the author set and fail closed on a missing set';
+  END IF;
+  IF NOT (SELECT bool_or(prosrc LIKE '%golden_version_author%'
+                     AND prosrc LIKE '%has no recorded author set%')
+            FROM pg_proc WHERE proname = 'transition_lifecycle') THEN
+    RAISE EXCEPTION 'transition_lifecycle must exclude author-set members and fail closed on a missing set';
+  END IF;
+  -- Fail-closed blocking quality: the 4-arg cluster-aware evaluator exists and
+  -- transition_lifecycle uses it; publish_model_version closes the blocking-kind registry.
+  IF NOT EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'evaluate_blocking_quality'
+                   AND pronamespace = 'mdm_api'::regnamespace AND pronargs = 4) THEN
+    RAISE EXCEPTION 'the 4-arg cluster-aware evaluate_blocking_quality overload is missing';
+  END IF;
+  IF NOT (SELECT bool_or(prosrc LIKE '%uniqueInCluster%' AND prosrc LIKE '%membershipTypeConsistent%'
+                     AND prosrc LIKE '%requiredTogether%')
+            FROM pg_proc WHERE proname = 'evaluate_blocking_quality' AND pronargs = 4) THEN
+    RAISE EXCEPTION 'the 4-arg evaluate_blocking_quality must mechanically evaluate all five blocking kinds';
+  END IF;
+  IF NOT (SELECT bool_or(prosrc LIKE '%evaluate_blocking_quality(p_tenant_id, v_entity_type, p_master_entity_id%')
+            FROM pg_proc WHERE proname = 'transition_lifecycle') THEN
+    RAISE EXCEPTION 'transition_lifecycle must evaluate validationPassed via the 4-arg cluster-aware evaluator';
+  END IF;
+  IF NOT (SELECT bool_or(prosrc LIKE '%blocking quality rule of unsupported kind%')
+            FROM pg_proc WHERE proname = 'publish_model_version') THEN
+    RAISE EXCEPTION 'publish_model_version must reject a blocking quality rule of an unsupported kind';
+  END IF;
 END
 $verify$;
 
