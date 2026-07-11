@@ -1,4 +1,4 @@
-import { StrictMode } from "react";
+import { StrictMode, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { useRoute } from "./platform/router";
 import "./shared/ui/base.css";
@@ -8,6 +8,7 @@ import { LineageScreen } from "./features/lineage/LineageScreen";
 import { DuplicateComparisonScreen } from "./features/duplicates/DuplicateComparisonScreen";
 import { ChangeRequestsScreen } from "./features/change-requests/ChangeRequestsScreen";
 import { TaskQueueScreen } from "./features/tasks/TaskQueueScreen";
+import { beginLogin, completeLogin, isAuthenticated, logout } from "./platform/auth";
 
 const NAV = [
   { hash: "#/search", title: "Поиск" },
@@ -37,6 +38,29 @@ function Screen() {
 
 function App() {
   const route = useRoute();
+  const [auth, setAuth] = useState<"checking" | "anonymous" | "authenticated" | "error">("checking");
+  const [authError, setAuthError] = useState("");
+  useEffect(() => {
+    completeLogin()
+      .then(() => setAuth(isAuthenticated() ? "authenticated" : "anonymous"))
+      .catch((error: unknown) => {
+        setAuthError(error instanceof Error ? error.message : "OIDC login failed");
+        setAuth("error");
+      });
+  }, []);
+  if (auth === "checking") return <div className="dp-login"><div className="dp-panel">Проверка сессии…</div></div>;
+  if (auth !== "authenticated") {
+    return (
+      <div className="dp-login">
+        <div className="dp-panel">
+          <h1>DataPulse MDM</h1>
+          <p>Войдите через staging Keycloak, чтобы открыть рабочее место.</p>
+          {authError === "" ? null : <div className="dp-error">{authError}</div>}
+          <button className="dp-button" type="button" onClick={() => void beginLogin()}>Войти</button>
+        </div>
+      </div>
+    );
+  }
   return (
     <div className="dp-shell">
       <header className="dp-header">
@@ -48,6 +72,7 @@ function App() {
             </a>
           ))}
         </nav>
+        <button className="dp-button secondary dp-logout" type="button" onClick={logout}>Выйти</button>
       </header>
       <main className="dp-main">
         <Screen />

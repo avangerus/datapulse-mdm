@@ -74,12 +74,12 @@
       "enabled": true,
       "protocol": "openid-connect",
       "publicClient": true,
-      "standardFlowEnabled": false,
+      "standardFlowEnabled": true,
       "directAccessGrantsEnabled": true,
       "serviceAccountsEnabled": false,
       "fullScopeAllowed": false,
-      "redirectUris": [],
-      "webOrigins": [],
+      "redirectUris": ["http://localhost:8080/*"],
+      "webOrigins": ["http://localhost:8080"],
       "defaultClientScopes": ["mdm:read", "mdm:ingest", "mdm:steward", "mdm:change", "mdm:model", "datapulse-tenant"],
       "optionalClientScopes": []
     }
