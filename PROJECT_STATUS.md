@@ -80,7 +80,7 @@ Exit gate исполнен полностью и воспроизводимо н
 
 1. PostgreSQL 18, backend, frontend — pinned images, healthchecks, dependency ordering,
    persistent volumes (`deploy/compose.yaml` + `deploy/compose.staging.yaml`).
-2. Реальный OIDC через локальный Keycloak (`quay.io/keycloak/keycloak:26.0`, собственный
+2. Реальный OIDC через локальный Keycloak (`quay.io/keycloak/keycloak:26.7.0`, pinned digest, собственный
    `keycloak-db`), стабильный in-network issuer `http://keycloak:8080/realms/datapulse`;
    backend валидирует RS256-подпись против живого JWKS — не тестовый JWT stub.
 3. Раздельные DB-креды: `app_runtime` / `app_worker` / `app_admin`, каждый со своим секретом
@@ -112,4 +112,3 @@ Exit gate исполнен полностью и воспроизводимо н
 воспроизводимые доказательства. Зелёный самоотчёт без механической проверки не
 закрывает итерацию. После закрытия обновляются текущая координата, baseline,
 статус строки roadmap и следующая итерация.
-
