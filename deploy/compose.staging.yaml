@@ -33,7 +33,7 @@ services:
   # or the compose network; the application (also on the backend network) validates that exact
   # issuer and fetches its JWKS from it.
   keycloak:
-    image: quay.io/keycloak/keycloak:26.0
+    image: quay.io/keycloak/keycloak:26.7.0@sha256:2eb3cd316835c990e69e26ade292ffa78f6fb0db7d5fc6377463c162e1979ac0
     command: ["start", "--import-realm", "--optimized=false"]
     environment:
       KC_DB: postgres
