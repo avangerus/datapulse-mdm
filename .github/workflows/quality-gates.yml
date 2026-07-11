@@ -92,6 +92,12 @@ jobs:
         run: node tools/probe-runner.mjs
       - name: Live concurrency / lock-first proof
         run: node tools/probe-concurrency.mjs
+      # Audit-8 frozen oracle: prove a POPULATED V0015 database upgrades to V0016+V0017
+      # without failing (NOT VALID legacy CHECK), ambiguous legacy versions land in the
+      # explicit quarantine and cannot approve/transition, provable author sets are
+      # backfilled exactly, and a controlled recalculation restores lifecycle. Non-zero fails.
+      - name: Migration upgrade safety (populated V0015 -> V0016+V0017)
+        run: node tools/upgrade-probe.mjs
 
   containers:
     runs-on: ubuntu-24.04

@@ -376,6 +376,46 @@ BEGIN
             FROM pg_proc WHERE proname = 'publish_model_version') THEN
     RAISE EXCEPTION 'publish_model_version must reject a blocking quality rule of an unsupported kind';
   END IF;
+
+  -- V0017 (audit-8): production upgrade safety. An explicit fail-closed quarantine
+  -- authority exists; legacy versions with unprovable authorship are quarantined (never
+  -- backfilled with a guessed/empty author set); and lifecycle SoD rejects a quarantined
+  -- base version before any author-set evaluation.
+  -- The quarantine table exists, is tenant-scoped, and app_runtime cannot write it.
+  IF to_regclass('mdm_audit.golden_version_quarantine') IS NULL THEN
+    RAISE EXCEPTION 'golden_version_quarantine authority table is missing';
+  END IF;
+  IF has_table_privilege('app_runtime', 'mdm_audit.golden_version_quarantine', 'INSERT')
+     OR has_table_privilege('app_runtime', 'mdm_audit.golden_version_quarantine', 'UPDATE')
+     OR has_table_privilege('app_runtime', 'mdm_audit.golden_version_quarantine', 'DELETE') THEN
+    RAISE EXCEPTION 'app_runtime must not write golden_version_quarantine directly';
+  END IF;
+  -- Both lifecycle functions reject a quarantined base version before author-set checks.
+  IF NOT (SELECT bool_or(prosrc LIKE '%golden_version_quarantine%'
+                     AND prosrc LIKE '%is quarantined pending recalculation%')
+            FROM pg_proc WHERE proname = 'record_lifecycle_approval') THEN
+    RAISE EXCEPTION 'record_lifecycle_approval must reject a quarantined base version';
+  END IF;
+  IF NOT (SELECT bool_or(prosrc LIKE '%golden_version_quarantine%'
+                     AND prosrc LIKE '%is quarantined pending recalculation%')
+            FROM pg_proc WHERE proname = 'transition_lifecycle') THEN
+    RAISE EXCEPTION 'transition_lifecycle must reject a quarantined base version';
+  END IF;
+  -- Fail-closed backfill: every legacy golden version (no author-set row) is EITHER
+  -- quarantined OR carries a recorded author set -- never both, never neither -- and no
+  -- author was ever invented as 'unknown'.
+  IF EXISTS (
+    SELECT 1 FROM mdm_data.golden_record_version grv
+     WHERE NOT EXISTS (SELECT 1 FROM mdm_audit.golden_version_author a
+                        WHERE a.tenant_id = grv.tenant_id AND a.golden_record_version_id = grv.id)
+       AND NOT EXISTS (SELECT 1 FROM mdm_audit.golden_version_quarantine q
+                        WHERE q.tenant_id = grv.tenant_id AND q.golden_record_version_id = grv.id)
+  ) THEN
+    RAISE EXCEPTION 'a golden version has neither a recorded author set nor a quarantine record (permissive gap)';
+  END IF;
+  IF EXISTS (SELECT 1 FROM mdm_audit.golden_version_author WHERE author = 'unknown') THEN
+    RAISE EXCEPTION 'an author set contains an invented ''unknown'' author';
+  END IF;
 END
 $verify$;
 

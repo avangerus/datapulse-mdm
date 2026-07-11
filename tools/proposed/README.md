@@ -3,7 +3,7 @@
 Файлы `tools/quality-gate.mjs`, `tools/full-gate.mjs`, `tools/render-contracts.mjs`,
 `tools/migration-checksum.mjs`, `tools/e2e-phase1.mjs`, `database/verify-invariants.sql`,
 `tools/probes-v14.sql`, `tools/probes-v15.sql`, `tools/probes-v16.sql`,
-`tools/probe-runner.mjs`, `tools/probe-concurrency.mjs`,
+`tools/probe-runner.mjs`, `tools/probe-concurrency.mjs`, `tools/upgrade-probe.mjs`,
 `.claude/settings.json` и `.claude/hooks/**` заморожены pre-tool-хуком: агент не может
 изменить их сам (в том числе через Bash). Замена выполняется только человеком.
 
@@ -302,6 +302,45 @@ checkout: единственный красный гейт — `GIT`, из-за 
     самостоятельного/CI-запуска. `tools/probe-runner.mjs` не меняется — он
     сам не именует контейнеры, а полагается на `startDatabase()` из
     `probe-concurrency.mjs`.
+
+### Аудит-8 — что добавлено сверх аудита-7
+
+**tools/upgrade-probe.mjs (новый файл, замороженный как остальные пробы):**
+1. **Migration-UPGRADE FROZEN ORACLE (требование 3):** новый самодостаточный
+   пробный скрипт строит одноразовый `postgres:18.4-alpine3.23`, применяет
+   ТОЛЬКО `V0001..V0015`, сеет вживую две легаси golden-версии (A — с
+   `manual_override=true` без immutable `override_id`, ambiguous; B — с двумя
+   различными source-авторами и `change-request`-origin, provable), затем живьём
+   применяет `V0016` и `V0017` и требует их exit-код 0 на УЖЕ ЗАПОЛНЕННОЙ базе —
+   это и есть проверяемый факт (апгрейд не падает на реальных легаси-данных).
+   Дальше проб живьём проверяет: карантин + backfill-классификацию (A в
+   `mdm_audit.golden_version_quarantine`, 0 строк author-set; B не в карантине,
+   точный набор авторов); что LIVE-вызов `mdm_api.record_lifecycle_approval`
+   через `app_runtime` на карантинной версии A получает `42501 "is quarantined
+   pending recalculation"`, а тот же вызов на B — НЕ эту ошибку; что реальная
+   рекалькуляция (`calculate_golden_record`, 13-арг обёртка) снимает карантин с
+   новой версии (author-set записан, карантина нет, lifecycle снова работает);
+   и что нигде не появился выдуманный автор `'unknown'` и не осталось
+   golden-версии без author-set И без карантина одновременно (permissive gap).
+   Печатает `UPGRADE-PROBE: N/N PASS` только если каждый шаг реально выполнился.
+
+**full-gate.mjs:**
+2. Новая стадия `stageUpgrade()` запускает `node tools/upgrade-probe.mjs` тем же
+   паттерном, что и `stageProbes()` (`runTracked()` — трекаемый асинхронный
+   `spawn()`, killable по SIGINT/SIGTERM; run-scoped `PROBE_CONTAINER_NAMESPACE`
+   для safe-sweep только своих контейнеров; HMAC-расписка `"upgrade"` после
+   завершения).
+
+**quality-gate.mjs:**
+3. `tools/upgrade-probe.mjs` добавлен в `requiredSpawnTargets`
+   (`gateMandatoryStagesPresent`'s структурный tripwire) и `"upgrade"` — в
+   `MANDATORY_STAGE_NAMES` (расписочная авторитетная проверка), и маркер
+   `tools/upgrade-probe.mjs` — в список `gateHookIntegrity`.
+
+**pre-tool.mjs, README.md:**
+4. `tools/upgrade-probe.mjs` заморожен как остальные пробы: добавлен в
+   `PROTECTED_PATHS` и `PROTECTED_NAME_PATTERN` (pre-tool.mjs) и в список этого
+   README.
 
 ### pre-tool.mjs
 Корень репозитория берётся из `import.meta.dirname` (а не из cwd процесса), поэтому

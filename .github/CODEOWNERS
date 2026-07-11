@@ -12,6 +12,7 @@
 /tools/probes-v16.sql @datapulse/database @datapulse/security
 /tools/probe-runner.mjs @datapulse/database @datapulse/security
 /tools/probe-concurrency.mjs @datapulse/database @datapulse/security
+/tools/upgrade-probe.mjs @datapulse/database @datapulse/security
 /tools/proposed/ @datapulse/architecture @datapulse/security
 /gate.ps1 @datapulse/architecture @datapulse/security
 /.claude/ @datapulse/architecture @datapulse/security

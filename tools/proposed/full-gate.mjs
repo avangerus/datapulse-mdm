@@ -534,6 +534,30 @@ async function stageProbes() {
   }
 }
 
+// Audit-8, requirement 3: the migration-UPGRADE probe (tools/upgrade-probe.mjs)
+// -- a FROZEN ORACLE that proves a POPULATED V0015 database upgrades to
+// V0016+V0017 safely (quarantine + author-set backfill on real legacy rows,
+// not an empty-schema apply). It manages its own throwaway container exactly
+// like tools/probe-runner.mjs / tools/probe-concurrency.mjs, so this stage
+// follows the identical pattern used by stageProbes() just above: runTracked()
+// runs tools/upgrade-probe.mjs as a tracked async spawn() (killable on
+// SIGINT/SIGTERM, not the synchronous spawnSync()), under a run-scoped
+// PROBE_CONTAINER_NAMESPACE so a signal-driven teardown sweep only ever
+// touches THIS run's containers, and appends an HMAC-bound receipt on
+// completion.
+async function stageUpgrade() {
+  log("5b/7 upgrade", "migration-upgrade-safety probe (tools/upgrade-probe.mjs): a populated V0015 database upgrades through V0016+V0017");
+  const upgradeNamespace = `upgrade-${runId}-`;
+  const upgradeEnv = { ...process.env, PROBE_CONTAINER_NAMESPACE: upgradeNamespace };
+  activeResources.dbContainerNamePrefixes = [...activeResources.dbContainerNamePrefixes, upgradeNamespace];
+  try {
+    await runTracked(process.execPath, [join(root, "tools", "upgrade-probe.mjs")], { env: upgradeEnv });
+    appendReceipt("upgrade");
+  } finally {
+    activeResources.dbContainerNamePrefixes = activeResources.dbContainerNamePrefixes.filter((prefix) => prefix !== upgradeNamespace);
+  }
+}
+
 function stageComposeSmoke() {
   log("6/7 compose", "build images, start stack, wait for health");
   const project = "datapulse-smoke";
@@ -660,6 +684,9 @@ try {
   // Audit-7, requirement 5c: stageProbes() is now async (tracked spawn); its
   // await here is the top-level-await equivalent of the spawnSync it replaced.
   await stageProbes();
+  // Audit-8, requirement 3: the migration-upgrade-safety probe, run right
+  // after the role-aware probes stage (same tracked-spawn / namespace pattern).
+  await stageUpgrade();
   stageComposeSmoke();
   stageE2E();
   verifyMandatoryStageReceipts();

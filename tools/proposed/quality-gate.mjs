@@ -311,7 +311,7 @@ function gateHookIntegrity() {
   ["PROTECTED_PATHS", "tools/quality-gate.mjs", "tools/full-gate.mjs", "tools/render-contracts.mjs",
    "tools/e2e-phase1.mjs", "tools/migration-checksum.mjs", "database/verify-invariants.sql",
    "tools/probes-v14.sql", "tools/probes-v15.sql", "tools/probes-v16.sql",
-   "tools/probe-runner.mjs", "tools/probe-concurrency.mjs",
+   "tools/probe-runner.mjs", "tools/probe-concurrency.mjs", "tools/upgrade-probe.mjs",
    ".claude/settings.json", ".claude/hooks/", "checksums.json"]
     .filter((marker) => !preTool.includes(marker))
     .forEach((marker) => fail("HOOK_INTEGRITY", `pre-tool.mjs is missing the protection marker: ${marker}`));
@@ -355,7 +355,7 @@ function spawnsAsSubprocess(source, filename) {
 // leave a runtime receipt for, and where its receipts file for a given run id
 // lives (OS temp dir, named by that run id — mirrors tools/full-gate.mjs's own
 // `receiptsFile` path exactly).
-const MANDATORY_STAGE_NAMES = ["probes", "probe-concurrency", "e2e"];
+const MANDATORY_STAGE_NAMES = ["probes", "probe-concurrency", "upgrade", "e2e"];
 const receiptsPathForRun = (runId) => join(tmpdir(), `datapulse-full-gate-receipts-${runId}.json`);
 
 function gateMandatoryStagesPresent() {
@@ -364,7 +364,7 @@ function gateMandatoryStagesPresent() {
   // is NOT proof of execution — see the runtime-receipt check below — but a
   // literal deletion of the spawn call must still go red immediately.
   const fullGate = read("tools/full-gate.mjs");
-  const requiredSpawnTargets = ["tools/e2e-phase1.mjs", "tools/probe-runner.mjs", "tools/probe-concurrency.mjs"];
+  const requiredSpawnTargets = ["tools/e2e-phase1.mjs", "tools/probe-runner.mjs", "tools/probe-concurrency.mjs", "tools/upgrade-probe.mjs"];
   for (const target of requiredSpawnTargets) {
     const filename = target.split("/").pop();
     if (!spawnsAsSubprocess(fullGate, filename)) {

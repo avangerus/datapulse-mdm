@@ -29,7 +29,7 @@ ALTER TABLE mdm_data.attribute_provenance
 ALTER TABLE mdm_data.attribute_provenance
   ADD CONSTRAINT attribute_provenance_override_presence
   CHECK ((manual_override = false AND override_id IS NULL)
-      OR (manual_override = true AND override_id IS NOT NULL));
+      OR (manual_override = true AND override_id IS NOT NULL)) NOT VALID;
 
 -- =====================================================================
 -- C5 (helper A). Payload-local blocking-quality evaluator (3-arg, backward-compat).
