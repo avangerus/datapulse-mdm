@@ -8,9 +8,11 @@ services:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
       APP_DB_PASSWORD: ${APP_DB_PASSWORD:?APP_DB_PASSWORD is required}
-      # Least-privilege roles get their own secrets in production/e2e; they fall back to the
-      # app_runtime secret only so a minimal deployment (and the smoke gate) still boots.
-      APP_WORKER_DB_PASSWORD: ${APP_WORKER_DB_PASSWORD:-${APP_DB_PASSWORD}}
+      # Audit-6: app_worker's secret is mandatory and must be DISTINCT from APP_DB_PASSWORD (no
+      # fallback) — Z999__runtime_role.sh refuses to boot if it is empty or equal. The base file
+      # carries only an empty default (never APP_DB_PASSWORD); the smoke/e2e overlays supply a
+      # distinct literal so those local stacks still boot, and production must set it explicitly.
+      APP_WORKER_DB_PASSWORD: ${APP_WORKER_DB_PASSWORD:-}
       APP_ADMIN_DB_PASSWORD: ${APP_ADMIN_DB_PASSWORD:-}
     volumes:
       - postgres-data:/var/lib/postgresql
@@ -42,10 +44,11 @@ services:
       DB_URL: jdbc:postgresql://database:5432/datapulse
       DB_USER: app_runtime
       DB_PASSWORD: ${APP_DB_PASSWORD:?APP_DB_PASSWORD is required}
-      # Second, least-privilege pool for the global cross-tenant pipeline functions.
+      # Second, least-privilege pool for the global cross-tenant pipeline functions. Its secret is
+      # mandatory and distinct from the app_runtime secret (audit-6); no fallback to APP_DB_PASSWORD.
       DB_WORKER_URL: jdbc:postgresql://database:5432/datapulse
       DB_WORKER_USER: app_worker
-      DB_WORKER_PASSWORD: ${APP_WORKER_DB_PASSWORD:-${APP_DB_PASSWORD}}
+      DB_WORKER_PASSWORD: ${APP_WORKER_DB_PASSWORD:-}
       OIDC_ISSUER_URI: ${OIDC_ISSUER_URI:?OIDC_ISSUER_URI is required}
     depends_on:
       database:

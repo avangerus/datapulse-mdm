@@ -2,3 +2,14 @@ services:
   web:
     ports: !override
       - "127.0.0.1:0:8080"
+
+  # Audit-6: the base compose file no longer falls the worker secret back to APP_DB_PASSWORD, and
+  # Z999 refuses to boot without a distinct APP_WORKER_DB_PASSWORD. The smoke stack (driven by the
+  # frozen full-gate, which sets only POSTGRES_PASSWORD/APP_DB_PASSWORD/OIDC_ISSUER_URI) supplies a
+  # distinct literal here so it still boots without the operator setting the shell variable.
+  database:
+    environment:
+      APP_WORKER_DB_PASSWORD: "smoke-wkr"
+  application:
+    environment:
+      DB_WORKER_PASSWORD: "smoke-wkr"

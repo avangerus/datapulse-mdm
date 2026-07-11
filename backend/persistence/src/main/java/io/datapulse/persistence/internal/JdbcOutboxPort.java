@@ -92,7 +92,9 @@ public final class JdbcOutboxPort implements OutboxReadPort {
 
     @Override
     public void recordAttempt(TenantId tenantId, UUID eventId, String consumer, int attempt, String status, String errorCode) {
-        db.inTransaction(null, connection -> {
+        // V0015 moves record_delivery_attempt to the least-privilege worker role (REVOKEd from
+        // app_runtime), so acknowledgements must go through the worker pool, like claim().
+        workerDb.inTransaction(null, connection -> {
             var sql = "SELECT mdm_api.record_delivery_attempt(?, ?, ?, ?, ?)";
             try (var statement = connection.prepareStatement(sql)) {
                 statement.setObject(1, tenantId.value());

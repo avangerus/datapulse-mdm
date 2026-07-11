@@ -1,4 +1,4 @@
-// Pre-install integrity check for a human installing the audit-5 poka-yoke
+// Pre-install integrity check for a human installing the audit-6 poka-yoke
 // bundle from tools/proposed/. Run this BEFORE copying any proposed file over
 // its active counterpart (see tools/proposed/README.md for the copy steps).
 //
@@ -12,6 +12,14 @@
 //     this bundle was finalised and reviewed. A mismatch means a proposed
 //     file was edited after review/hashing — the bundle must be re-reviewed
 //     (and this manifest regenerated) before installing.
+//  3. (Audit-6, requirement 8) `git rev-parse HEAD` equals an EXPECTED
+//     reviewed commit SHA passed as argv[2]. A human review happens
+//     out-of-band (outside this repo/tooling); that review is only meaningful
+//     if the bundle is installed at the EXACT commit that was reviewed — not
+//     "whatever HEAD happens to be right now". Without a valid 40-hex-char
+//     SHA argument, or with one that does not match HEAD, this refuses to
+//     proceed. This is intentionally independent of check 1 (git-clean): a
+//     clean tree at the WRONG commit is still not what was reviewed.
 //
 // This file cannot literally embed the sha256 of its OWN bytes (a value that
 // changes the bytes whose hash it records is not a fixed point). Its own
@@ -22,7 +30,7 @@
 // (including the MANIFEST's structure, the other five hashes, and all the
 // logic below), just not of the literal digest string itself.
 //
-// Usage: node tools/proposed/verify-bundle.mjs
+// Usage: node tools/proposed/verify-bundle.mjs <expected-HEAD-sha>
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -38,12 +46,12 @@ const SELF_NAME = "verify-bundle.mjs";
 // there is no separate generator script; the values below were computed with
 // the same sha256Of/selfHash functions this file uses to verify them.
 const MANIFEST = {
-  "full-gate.mjs": "cb267685ae4d72d46862b86676052e83034672823c0a64d2243a20744497f2fe",
-  "quality-gate.mjs": "e426dbf22f60cca1c531a064677aebb1c8a16d622e008367e19f6415a9e64e1f",
-  "pre-tool.mjs": "a4400dd4ab373dd0837fad68d593984d6e260b57b086f342a7138c3da435a27d",
+  "full-gate.mjs": "1f1655491c08393cbe275f775391a691c934cc9b9b4b7713338ba3ab163286ba",
+  "quality-gate.mjs": "9ad3df8ae82390d7d70e408c752c53d9086645ebf1866655365169d6397e3113",
+  "pre-tool.mjs": "182de27d2760903919b34e731aa194d2bacacd1cc46f0d75c1569037404b6c83",
   "settings.json": "b5e65b7cb8c4231d00324bfac35200fbc5f85ef7d6a255ab96381c5248d6f183",
-  "README.md": "e6de6ffa65985db1949497e319e7a336cb17c1afb0a5a0979298cb1661126268",
-  [SELF_NAME]: "0c41ac646b612591acc9fac7157008c26fcff4bdf35dc829785ddca937ec132a",
+  "README.md": "57091c27a675c88c8dfa4158fd530cd2e1b2a68f887433dcf80bece30593e2e6",
+  [SELF_NAME]: "959fb561f2edd9bfdfa3ddb674f5983d762e437fed51c0fe789a45cca8e36a4c",
 };
 
 function sha256Of(path) {
@@ -63,6 +71,42 @@ function selfHash() {
 }
 
 let failed = false;
+
+// Audit-6, requirement 8: the human installer must pass the reviewed commit
+// SHA (out-of-band reviewed, e.g. approved in a PR or a signed-off note) and
+// this must equal `git rev-parse HEAD` right now. This is deliberately a
+// separate, mandatory check from checkGitClean(): a clean tree sitting on a
+// commit that was never reviewed is not safe to install from either.
+function checkReviewedCommit() {
+  const expected = process.argv[2];
+  if (!expected) {
+    console.error("FAIL reviewed-commit: no reviewed commit SHA supplied.");
+    console.error("       Usage: node tools/proposed/verify-bundle.mjs <expected-HEAD-sha>");
+    console.error("       <expected-HEAD-sha> must be the exact commit a human reviewed out-of-band.");
+    failed = true;
+    return;
+  }
+  if (!/^[0-9a-f]{40}$/i.test(expected)) {
+    console.error(`FAIL reviewed-commit: "${expected}" is not a full 40-hex-character git commit SHA.`);
+    failed = true;
+    return;
+  }
+  const result = spawnSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" });
+  if (result.error || result.status !== 0) {
+    console.error(`FAIL reviewed-commit: could not run "git rev-parse HEAD" (${result.error?.message ?? result.stderr})`);
+    failed = true;
+    return;
+  }
+  const actual = result.stdout.trim();
+  if (actual.toLowerCase() !== expected.toLowerCase()) {
+    console.error("FAIL reviewed-commit: HEAD does not match the reviewed commit; refusing to install.");
+    console.error(`       reviewed (expected) : ${expected}`);
+    console.error(`       HEAD (actual)       : ${actual}`);
+    failed = true;
+  } else {
+    console.log(`PASS reviewed-commit: HEAD matches the reviewed commit ${actual}`);
+  }
+}
 
 function checkGitClean() {
   const result = spawnSync("git", ["status", "--porcelain"], { cwd: root, encoding: "utf8" });
@@ -104,6 +148,7 @@ function checkManifest() {
   }
 }
 
+checkReviewedCommit();
 checkGitClean();
 checkManifest();
 

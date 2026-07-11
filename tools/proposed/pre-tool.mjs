@@ -31,13 +31,25 @@
 //    (Bash), which routes any command mentioning them through the same
 //    allowlist-or-deny logic that already protects the other gate tools.
 //
+// Audit-6 hardening on top of the above:
+//  - tools/full-gate.mjs's cross-process lock file (a fixed, distinctive name,
+//    `datapulse-full-gate.lock`, under the OS temp dir) is now protected too:
+//    Edit/Write targeting its resolved OS-temp path is denied exactly like the
+//    other frozen artifacts, and its filename is folded into
+//    PROTECTED_NAME_PATTERN so any Bash command naming it (`>`, `tee`, `rm`,
+//    `sed -i`, `cp`, `mv`, Set-Content, Remove-Item, ...) is denied unless it
+//    is the allowlisted single-line gate-tool exec form (which never mentions
+//    the lock file). The lock must be managed only by full-gate.mjs's own
+//    acquire/release, never hand-edited or hand-deleted.
+//
 // Honest limit (unfixable inside a textual hook): a command that never names the
 // protected path (runtime string building, a self-written helper script) still
 // bypasses it. Durable enforcement needs managed permissions / a protected branch
 // with required CI + CODEOWNERS. Backups of frozen files must live OUTSIDE the repo.
 
 import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 
 let raw = "";
 for await (const chunk of process.stdin) raw += chunk;
@@ -84,7 +96,13 @@ const PROTECTED_PATHS = [
 ];
 const PROTECTED_DIR_PREFIXES = [".claude/hooks/", "frontend/src/generated/"];
 const CHECKSUMS_PATH = "database/migrations/checksums.json";
-const PROTECTED_NAME_PATTERN = /(?:quality-gate\.mjs|full-gate\.mjs|render-contracts\.mjs|migration-checksum\.mjs|e2e-phase1\.mjs|probe-runner\.mjs|probe-concurrency\.mjs|probes-v14\.sql|pre-tool\.mjs|stop-gate\.mjs|verify-invariants\.sql|quality-gates\.yml|settings\.json|checksums\.json)|\.claude[\\/]|frontend[\\/]src[\\/]generated/i;
+// Audit-6: the full-gate cross-process lock file's fixed, distinctive name.
+// It lives under the OS temp dir (outside the repo), so it cannot be listed
+// in PROTECTED_PATHS (which are resolved against HOOK_ROOT); it is instead
+// resolved directly against tmpdir() below and folded into the Bash name
+// pattern like every other frozen artifact.
+const LOCK_FILE_NAME = "datapulse-full-gate.lock";
+const PROTECTED_NAME_PATTERN = /(?:quality-gate\.mjs|full-gate\.mjs|render-contracts\.mjs|migration-checksum\.mjs|e2e-phase1\.mjs|probe-runner\.mjs|probe-concurrency\.mjs|probes-v14\.sql|pre-tool\.mjs|stop-gate\.mjs|verify-invariants\.sql|quality-gates\.yml|settings\.json|checksums\.json|datapulse-full-gate\.lock)|\.claude[\\/]|frontend[\\/]src[\\/]generated/i;
 
 // Normalise to forward slashes AFTER resolve() — on win32 resolve() emits
 // backslashes, which would defeat the forward-slash path checks below.
@@ -122,10 +140,14 @@ function canonicalCandidates(rawPath) {
 const protectedAbs = PROTECTED_PATHS.map((p) => canonicalize(resolve(HOOK_ROOT, p)));
 const protectedPrefixAbs = PROTECTED_DIR_PREFIXES.map((p) => canonicalize(resolve(HOOK_ROOT, p)));
 const checksumsAbs = canonicalize(resolve(HOOK_ROOT, CHECKSUMS_PATH));
+// Audit-6: the lock file's real, canonical OS-temp location (NOT relative to
+// HOOK_ROOT — it deliberately lives outside the repo).
+const lockFileAbs = canonicalize(join(tmpdir(), LOCK_FILE_NAME));
 
 function isProtectedPath(rawPath) {
   return canonicalCandidates(rawPath).some((candidate) =>
     protectedAbs.includes(candidate) ||
+    candidate === lockFileAbs ||
     protectedPrefixAbs.some((prefix) => candidate === prefix || candidate.startsWith(`${prefix}/`)));
 }
 

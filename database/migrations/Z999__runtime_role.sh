@@ -7,9 +7,18 @@ if [ -z "${APP_DB_PASSWORD:-}" ]; then
 fi
 
 # app_worker authenticates the least-privilege pool for the global cross-tenant pipeline
-# functions. It gets its own secret when provided, otherwise it falls back to the app_runtime
-# secret so a minimal deployment still boots (distinct secrets are the production posture).
-APP_WORKER_PASSWORD="${APP_WORKER_DB_PASSWORD:-$APP_DB_PASSWORD}"
+# functions. Audit-6: its secret is MANDATORY and must be DISTINCT from the app_runtime secret —
+# a shared password would collapse the least-privilege boundary (a leaked app_runtime secret would
+# also grant the worker capabilities, and vice versa). There is no fallback to APP_DB_PASSWORD.
+if [ -z "${APP_WORKER_DB_PASSWORD:-}" ]; then
+  echo "APP_WORKER_DB_PASSWORD is required (app_worker must have its own secret; no fallback to APP_DB_PASSWORD)" >&2
+  exit 1
+fi
+if [ "$APP_WORKER_DB_PASSWORD" = "$APP_DB_PASSWORD" ]; then
+  echo "APP_WORKER_DB_PASSWORD must differ from APP_DB_PASSWORD (distinct least-privilege secrets)" >&2
+  exit 1
+fi
+APP_WORKER_PASSWORD="$APP_WORKER_DB_PASSWORD"
 
 psql --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" \
   --set=runtime_password="$APP_DB_PASSWORD" \

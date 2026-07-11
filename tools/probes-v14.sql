@@ -36,9 +36,14 @@ SELECT :'section' = 'probe7'         AS s_probe7         \gset
 -- under the same (tenant, key) collides with 23505.
 -- =============================================================================
 \if :s_probe5
+-- audit-6: the mutation asserts the passed (tenant, actor) against the session
+-- GUCs, so establish the session identity from the -v vars first.
+SELECT set_config('datapulse.tenant_id', :'tenant', false),
+       set_config('datapulse.actor_id', :'actor', false);
 DO $probe5$
 DECLARE
-  v_t   uuid := gen_random_uuid();
+  v_t   uuid := current_setting('datapulse.tenant_id')::uuid;
+  v_act text := mdm_security.current_actor();
   v_key uuid := gen_random_uuid();
   v_id1 uuid; v_id2 uuid; v_id3 uuid;
   v_sqlstate text; v_msg text;
@@ -46,8 +51,8 @@ BEGIN
   RAISE NOTICE '=== PROBE 5: request/correlation excluded from idempotency hash ===';
 
   -- Identical business args + key, DIFFERENT request id and correlation id.
-  v_id1 := mdm_api.register_ingestion_batch(v_t, 'ingest-bot', gen_random_uuid(), gen_random_uuid(), v_key, 'crm', 100, 'same business reason');
-  v_id2 := mdm_api.register_ingestion_batch(v_t, 'ingest-bot', gen_random_uuid(), gen_random_uuid(), v_key, 'crm', 100, 'same business reason');
+  v_id1 := mdm_api.register_ingestion_batch(v_t, v_act, gen_random_uuid(), gen_random_uuid(), v_key, 'crm', 100, 'same business reason');
+  v_id2 := mdm_api.register_ingestion_batch(v_t, v_act, gen_random_uuid(), gen_random_uuid(), v_key, 'crm', 100, 'same business reason');
   IF v_id1 IS DISTINCT FROM v_id2 THEN
     RAISE EXCEPTION 'PROBE 5 FAILED: same key + business args but different request/correlation ids did not replay (% vs %)', v_id1, v_id2;
   END IF;
@@ -55,7 +60,7 @@ BEGIN
 
   -- Same key, GENUINELY different business arg (reason) -> 23505.
   BEGIN
-    v_id3 := mdm_api.register_ingestion_batch(v_t, 'ingest-bot', gen_random_uuid(), gen_random_uuid(), v_key, 'crm', 100, 'a DIFFERENT business reason');
+    v_id3 := mdm_api.register_ingestion_batch(v_t, v_act, gen_random_uuid(), gen_random_uuid(), v_key, 'crm', 100, 'a DIFFERENT business reason');
     RAISE EXCEPTION 'PROBE 5 FAILED: reusing the key with a different business reason should have raised 23505 (got %)', v_id3;
   EXCEPTION WHEN OTHERS THEN
     GET STACKED DIAGNOSTICS v_sqlstate = RETURNED_SQLSTATE, v_msg = MESSAGE_TEXT;
@@ -188,6 +193,10 @@ SELECT set_config('probe.tenant',       :'tenant',       false),
        set_config('probe.base_version', :'base_version', false),
        set_config('probe.event',        :'event',        false),
        set_config('probe.role',         :'role',         false);
+-- audit-6: record_lifecycle_approval asserts the passed (tenant, actor) against
+-- the session GUCs, so mirror the approver identity into the session here.
+SELECT set_config('datapulse.tenant_id', :'tenant', false),
+       set_config('datapulse.actor_id',  :'actor',  false);
 DO $probe6$
 DECLARE
   v_sqlstate text; v_msg text;
@@ -225,6 +234,9 @@ SELECT set_config('probe.tenant',       :'tenant',       false),
        set_config('probe.base_version', :'base_version', false),
        set_config('probe.event',        :'event',        false),
        set_config('probe.role',         :'role',         false);
+-- audit-6: mirror the approver identity into the session GUCs (see probe6).
+SELECT set_config('datapulse.tenant_id', :'tenant', false),
+       set_config('datapulse.actor_id',  :'actor',  false);
 DO $probe7$
 DECLARE
   v_sqlstate text; v_msg text;

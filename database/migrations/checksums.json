@@ -14,6 +14,7 @@
     "database/migrations/V0011__approvals_atomic_quality.sql": "3e139998fe542b3e0609f19d020b6dfdd3ffc34ddeab9d5242b8ad1ce3f60d91",
     "database/migrations/V0012__concurrency_idempotency_guards.sql": "2b6d13625433ba4cd4614c2ec7aee6784ffe99b0ebb12e72b2d87f4b867153e5",
     "database/migrations/V0013__audit4_idempotency_sod_locks.sql": "f568716e276e05d49c443d2ff163b46f4f62ce7b433427651b843f16bab84cc4",
-    "database/migrations/V0014__audit5_least_privilege_idempotency.sql": "42c6c5d1b8e5e2534d810dbdecc88a6b26179db076f8a5b70c7daea1189b8706"
+    "database/migrations/V0014__audit5_least_privilege_idempotency.sql": "42c6c5d1b8e5e2534d810dbdecc88a6b26179db076f8a5b70c7daea1189b8706",
+    "database/migrations/V0015__audit6_canonical_idempotency_identity_origin.sql": "bf080d83d6b3c265f284743a4f0a793f517ffe7ef4d3d566124820cdf9194aa2"
   }
 }

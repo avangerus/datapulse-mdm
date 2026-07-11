@@ -22,7 +22,7 @@ public final class JdbcAtomicMutationStore implements AtomicMutationStore {
 
     @Override
     public CommitReceipt commit(AtomicMutation mutation) {
-        var results = db.inTransaction(mutation.context().tenantId(), connection -> {
+        var results = db.inTransaction(mutation.context().tenantId(), mutation.context().actorId(), connection -> {
             var ids = new ArrayList<UUID>();
             for (var change : mutation.changes().values()) {
                 var binding = FunctionRegistry.forOperation(change.operation());

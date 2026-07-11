@@ -66,25 +66,36 @@ export function startDatabase({ password = PG_PW } = {}) {
     "-e", "POSTGRES_DB=datapulse",
     POSTGRES_IMAGE]);
 
-  let ready = false;
-  for (let attempt = 0; attempt < 60; attempt++) {
-    const probe = dockerCapture(["exec", container, "pg_isready", "-U", "postgres", "-d", "datapulse"], { allowFail: true });
-    if (probe.status === 0) { ready = true; break; }
-    sleep(1000);
-  }
-  if (!ready) {
-    dockerCapture(["rm", "-f", container], { allowFail: true });
-    throw new Error("throwaway postgres did not become ready in 60s");
-  }
+  // Self-clean: from here on, ANY failure (readiness timeout, migration apply
+  // error, etc.) must `docker rm -f` the container we created before rethrowing,
+  // so a failed build never leaks a throwaway container.
+  try {
+    // TCP-only readiness: the role probes connect over 127.0.0.1:5432, so wait
+    // for the TCP listener (not the local unix socket) to accept connections.
+    let ready = false;
+    for (let attempt = 0; attempt < 60; attempt++) {
+      const probe = dockerCapture(
+        ["exec", container, "pg_isready", "-h", "127.0.0.1", "-p", "5432", "-U", "postgres", "-d", "datapulse"],
+        { allowFail: true });
+      if (probe.status === 0) { ready = true; break; }
+      sleep(1000);
+    }
+    if (!ready) {
+      throw new Error("throwaway postgres did not become ready in 60s");
+    }
 
-  const migrations = readdirSync(join(ROOT, "database", "migrations"))
-    .filter((name) => /^V\d{4}__.+\.sql$/.test(name))
-    .sort();
-  for (const migration of migrations) {
-    dockerRun(["cp", join(ROOT, "database", "migrations", migration), `${container}:/tmp/apply.sql`]);
-    dockerRun(["exec", container, "psql", "-q", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "datapulse", "-f", "/tmp/apply.sql"]);
+    const migrations = readdirSync(join(ROOT, "database", "migrations"))
+      .filter((name) => /^V\d{4}__.+\.sql$/.test(name))
+      .sort();
+    for (const migration of migrations) {
+      dockerRun(["cp", join(ROOT, "database", "migrations", migration), `${container}:/tmp/apply.sql`]);
+      dockerRun(["exec", container, "psql", "-q", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "datapulse", "-f", "/tmp/apply.sql"]);
+    }
+    return container;
+  } catch (error) {
+    dockerCapture(["rm", "-f", container], { allowFail: true });
+    throw error;
   }
-  return container;
 }
 
 export function stopDatabase(container) {
@@ -250,10 +261,18 @@ export const sha256Hex = (text) => createHash("sha256").update(text).digest("hex
 // Fails loudly (throws) if B did not block, if the uuids differ, if either
 // session errored, or if more than one business row was created.
 // ----------------------------------------------------------------------------
-export async function runIdempotencyBarrier(container, { label, url, callSql, businessCountSql, expectedCount = 1 }) {
+export async function runIdempotencyBarrier(container, { label, url, callSql, businessCountSql, expectedCount = 1, tenant, actor }) {
   const A = new PsqlSession(container, url, { label: `${label}-A` });
   const B = new PsqlSession(container, url, { label: `${label}-B` });
   try {
+    // audit-6 identity contract: mutation functions no longer self-set the session
+    // GUCs; they assert the passed (tenant, actor) against them. Each real backend
+    // must therefore establish the session identity once (persists across the tx).
+    if (tenant && actor) {
+      const setId = `SET datapulse.tenant_id = '${tenant}'; SET datapulse.actor_id = '${actor}';`;
+      await A.runTo(setId);
+      await B.runTo(setId);
+    }
     // Leader begins, records its backend pid, and executes the call (holds lock).
     await A.runTo("BEGIN;");
     const pidA = lastLine(await A.runTo("SELECT pg_backend_pid();"));

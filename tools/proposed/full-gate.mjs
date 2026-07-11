@@ -34,6 +34,52 @@
 // `docker compose down -v` below removes only THIS run's isolated volumes; it
 // runs via spawnSync (not the Claude Bash tool), so the pre-tool rule does not
 // apply.
+//
+// Audit-6 hardening on top of the above:
+//  1. The stage-4 readiness probe now forces the FULL TCP form
+//     (`pg_isready -h 127.0.0.1 -p 5432 -U postgres -d datapulse`), not just
+//     `-h` alone, so a stray socket-only listener cannot satisfy it. NOTE:
+//     tools/probe-runner.mjs and tools/probe-concurrency.mjs (active files,
+//     out of scope for this bundle) manage their OWN throwaway database and
+//     their own readiness probe independently -- this gate does not stand up
+//     or probe a database for the probes stage (see stageProbes() below), so
+//     this fix only covers stageDatabase()'s own throwaway postgres.
+//  2. startThrowawayPostgres() now self-cleans: the container name is known
+//     the instant `docker run` returns, and everything after that (the
+//     readiness loop / timeout) is wrapped in its own try/catch that issues
+//     `docker rm -f` and re-throws on ANY failure, so this function alone
+//     never leaks a container -- it does not depend on the caller's finally.
+//     stageDatabase()'s own try/finally is kept as a second, redundant layer
+//     that also removes the container on a later migration/verify failure
+//     (harmless double `docker rm -f`).
+//  3. activeResources gains `dbContainerNamePrefixes`: a list of container
+//     NAME PREFIXES (not exact names, since this process does not create or
+//     know the exact throwaway container name tools/probe-runner.mjs /
+//     tools/probe-concurrency.mjs pick internally) that are live during the
+//     probes stage. teardownActiveResources() now also does a best-effort
+//     `docker ps -a --filter name=<prefix>` sweep + `docker rm -f` for each
+//     matching name, so a SIGINT/SIGTERM during the probes stage also tears
+//     down whatever throwaway DB the child script had up at that moment (its
+//     containers are named `probe-v14-db-*`, confirmed from
+//     tools/probe-concurrency.mjs's own startDatabase()). The e2e stage
+//     already registered its exact compose project ("datapulse-e2e") in
+//     `activeResources.compose` since audit-5; that is unchanged.
+//  4. releaseLock() is tightened to a strict allow-list check: it deletes the
+//     lock file ONLY when it can read back a token whose uuid equals this
+//     process's ownerToken. Previously it also deleted on an unreadable/null
+//     token (the "not ours anymore" comment covered the wrong-owner case but
+//     fell through to unlink on a parse failure); that could unlink a lock
+//     that a legitimate concurrent holder is still mid-write on. Now it is a
+//     pure allow-list: no match -> no delete, ever.
+//  5. Runtime stage receipts: this run's `runId` is stamped into a receipts
+//     file (named by runId, so concurrent runs never collide) each time a
+//     mandatory stage (probes, probe-concurrency, e2e) actually completes.
+//     After all 7 stages succeed, this process re-invokes
+//     tools/quality-gate.mjs with FULL_GATE_RUN_ID=<runId> so its
+//     MANDATORY_STAGES gate can verify those receipts -- proof the stages
+//     truly executed in THIS run, not merely that their source still calls
+//     the right subprocess. The receipts file is removed in the top-level
+//     finally regardless of outcome.
 
 import { randomUUID } from "node:crypto";
 import { readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
@@ -47,13 +93,36 @@ const lockFile = join(tmpdir(), "datapulse-full-gate.lock");
 const ownerToken = randomUUID();
 let holdsLock = false;
 
-// Exact-resource tracking for signal-safe teardown (audit-5, requirement 2).
-// Stages run strictly serially, so at most one compose stack and one
-// throwaway DB container are ever "live" at a time; this object is the single
-// source of truth for what a SIGINT/SIGTERM handler must tear down.
+// Audit-6, requirement 7: a run id for this full-gate invocation, and the
+// receipts file it writes stage-completion proofs to. Named by runId so two
+// concurrent runs (waiting on the serialize-only lock, one after another)
+// never share or clobber a receipts file.
+const runId = randomUUID();
+const receiptsFile = join(tmpdir(), `datapulse-full-gate-receipts-${runId}.json`);
+
+function appendReceipt(stage) {
+  let receipts = [];
+  try {
+    receipts = JSON.parse(readFileSync(receiptsFile, "utf8"));
+    if (!Array.isArray(receipts)) receipts = [];
+  } catch {
+    receipts = [];
+  }
+  receipts.push({ stage, runId, pid: process.pid, timestamp: new Date().toISOString() });
+  writeFileSync(receiptsFile, JSON.stringify(receipts));
+  log("receipt", `stage "${stage}" completed -- receipt recorded for run ${runId}`);
+}
+
+// Exact-resource tracking for signal-safe teardown (audit-5, requirement 2;
+// extended by audit-6, requirement 3). Stages run strictly serially, so at
+// most one compose stack, one throwaway DB container the gate itself created,
+// and one set of "unknown-name" prefixes belonging to a child script are ever
+// "live" at a time; this object is the single source of truth for what a
+// SIGINT/SIGTERM handler must tear down.
 const activeResources = {
   compose: null, // { projectName: string, composeFiles: string[], env: object } | null
   dbContainerName: null, // string | null
+  dbContainerNamePrefixes: [], // string[] -- best-effort name-prefix sweep for child-owned containers
 };
 
 function log(stage, message) {
@@ -148,11 +217,18 @@ function acquireOrWait() {
   throw new Error(`timed out waiting for the full-gate lock (${lockFile}); if a run crashed, remove it manually`);
 }
 
+// Audit-6, requirement 4: a strict allow-list check, not a deny-list. The lock
+// file is deleted ONLY when it can be read back AND its uuid equals this
+// process's ownerToken. An unreadable/null/partially-written token, or a
+// token whose uuid does not match, both result in NO delete -- never an
+// unconditional unlink. `holdsLock` is still cleared either way so this
+// process stops treating itself as the owner.
 function releaseLock() {
   if (!holdsLock) return;
   const token = readToken(lockFile);
-  if (token && token.uuid !== ownerToken) return; // not ours anymore
-  try { rmSync(lockFile, { force: true }); } catch { /* best effort */ }
+  if (token && token.uuid === ownerToken) {
+    try { rmSync(lockFile, { force: true }); } catch { /* best effort */ }
+  }
   holdsLock = false;
 }
 
@@ -160,7 +236,7 @@ function releaseLock() {
 // `activeResources`, which stage functions update as they create/release
 // resources, so a signal mid-stage sees precisely what's live right now.
 function teardownActiveResources() {
-  const { compose, dbContainerName } = activeResources;
+  const { compose, dbContainerName, dbContainerNamePrefixes } = activeResources;
   if (compose) {
     spawnSync(
       "docker",
@@ -172,6 +248,20 @@ function teardownActiveResources() {
   if (dbContainerName) {
     spawnSync("docker", ["rm", "-f", dbContainerName], { stdio: "ignore" });
     activeResources.dbContainerName = null;
+  }
+  // Audit-6, requirement 3: best-effort sweep for containers a child stage
+  // (tools/probe-runner.mjs / tools/probe-concurrency.mjs) created under its
+  // own name that this process never learns exactly -- only the prefix it is
+  // documented to use. `docker ps -a --filter name=<prefix>` lists every
+  // container whose name CONTAINS the prefix; each is force-removed. This is
+  // deliberately best-effort: if docker itself is unreachable during teardown
+  // this must not throw out of a signal handler.
+  for (const prefix of dbContainerNamePrefixes ?? []) {
+    const list = spawnSync("docker", ["ps", "-a", "--filter", `name=${prefix}`, "--format", "{{.Names}}"], { encoding: "utf8" });
+    const names = (list.stdout ?? "").split(/\r?\n/).map((name) => name.trim()).filter(Boolean);
+    for (const name of names) {
+      spawnSync("docker", ["rm", "-f", name], { stdio: "ignore" });
+    }
   }
 }
 
@@ -227,6 +317,13 @@ function applyMigrations(container) {
   }
 }
 
+// Audit-6, requirement 1 + 2: the readiness probe forces the FULL TCP form
+// (`-h 127.0.0.1 -p 5432`), and (requirement 2) this function self-cleans:
+// the container name is fixed the instant `docker run` returns, and
+// everything after that is wrapped in its own try/catch that force-removes
+// the container and re-throws on ANY failure (readiness timeout, or any
+// other exception raised while waiting). This function alone never leaks a
+// container; it does not rely on stageDatabase()'s finally to clean up.
 function startThrowawayPostgres(container) {
   run("docker", [
     "run", "-d", "--name", container,
@@ -234,13 +331,18 @@ function startThrowawayPostgres(container) {
     "-e", "POSTGRES_DB=datapulse",
     `postgres:${versions.postgres}-alpine${versions.alpine}`,
   ]);
-  let ready = false;
-  for (let attempt = 0; attempt < 60; attempt++) {
-    const probe = spawnSync("docker", ["exec", container, "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "datapulse"], { encoding: "utf8" });
-    if (probe.status === 0) { ready = true; break; }
-    sleep(1000);
+  try {
+    let ready = false;
+    for (let attempt = 0; attempt < 60; attempt++) {
+      const probe = spawnSync("docker", ["exec", container, "pg_isready", "-h", "127.0.0.1", "-p", "5432", "-U", "postgres", "-d", "datapulse"], { encoding: "utf8" });
+      if (probe.status === 0) { ready = true; break; }
+      sleep(1000);
+    }
+    if (!ready) throw new Error(`throwaway postgres ${container} did not become ready in 60s`);
+  } catch (error) {
+    spawnSync("docker", ["rm", "-f", container], { stdio: "ignore" });
+    throw error;
   }
-  if (!ready) throw new Error(`throwaway postgres ${container} did not become ready in 60s`);
 }
 
 function stageDatabase() {
@@ -253,6 +355,10 @@ function stageDatabase() {
     run("docker", ["cp", join(root, "database", "verify-invariants.sql"), `${container}:/tmp/verify.sql`]);
     run("docker", ["exec", container, "psql", "-q", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "datapulse", "-f", "/tmp/verify.sql"]);
   } finally {
+    // Redundant with startThrowawayPostgres()'s own catch (requirement 2) for
+    // the readiness-timeout case, but this is the layer that also covers a
+    // later migration/verify failure. A second `docker rm -f` on an
+    // already-removed container is a harmless no-op.
     spawnSync("docker", ["rm", "-f", container], { stdio: "ignore" });
     activeResources.dbContainerName = null;
   }
@@ -271,13 +377,28 @@ function stageProbes() {
   // is expected to follow the same self-contained pattern: stand up its own
   // throwaway DB, apply migrations, run each probes-v14.sql section under the
   // role it requires, tear its DB down, and exit non-zero on any probe failure.
-  // This gate therefore does NOT stand up or hand over a database of its own
-  // for this stage — unlike stageDatabase()/stageComposeSmoke(), there is no
-  // `activeResources` entry to populate here, because this gate does not own
-  // any resource during this stage; each child script owns and tears down its
-  // own container independently of this process.
-  run(process.execPath, [join(root, "tools", "probe-runner.mjs")]);
-  run(process.execPath, [join(root, "tools", "probe-concurrency.mjs")]);
+  // This gate does NOT stand up or hand over a database of its own for this
+  // stage — unlike stageDatabase()/stageComposeSmoke(), there is no exact
+  // container name to record. Audit-6, requirement 3: register the KNOWN NAME
+  // PREFIX each child uses for its own throwaway container
+  // (`probe-v14-db-*`, confirmed from tools/probe-concurrency.mjs's own
+  // startDatabase()) so a SIGINT/SIGTERM during this stage still triggers a
+  // best-effort sweep-and-remove of whatever throwaway DB the child had up at
+  // that moment (see teardownActiveResources()). Cleared in `finally` once
+  // both children have exited (successfully or not) and their own
+  // stopDatabase()/error-path cleanup has already run.
+  activeResources.dbContainerNamePrefixes = ["probe-v14-db-"];
+  try {
+    run(process.execPath, [join(root, "tools", "probe-runner.mjs")]);
+    // Audit-6, requirement 7: a runtime receipt proves this stage actually
+    // completed in THIS run, not merely that full-gate.mjs's source still
+    // calls it.
+    appendReceipt("probes");
+    run(process.execPath, [join(root, "tools", "probe-concurrency.mjs")]);
+    appendReceipt("probe-concurrency");
+  } finally {
+    activeResources.dbContainerNamePrefixes = [];
+  }
 }
 
 function stageComposeSmoke() {
@@ -342,12 +463,30 @@ function stageE2E() {
   activeResources.compose = { projectName: project, composeFiles: files, env: process.env };
   try {
     run(process.execPath, [join(root, "tools", "e2e-phase1.mjs")]);
+    // Audit-6, requirement 7: runtime receipt for the final mandatory stage.
+    appendReceipt("e2e");
   } finally {
     activeResources.compose = null;
   }
 }
 
+// Audit-6, requirement 7: after every mandatory stage has actually completed
+// and left its receipt, re-invoke tools/quality-gate.mjs with
+// FULL_GATE_RUN_ID=<runId> so its MANDATORY_STAGES gate reads THIS run's
+// receipts file and confirms probes / probe-concurrency / e2e all genuinely
+// ran -- the authoritative, non-regex check. This intentionally runs the
+// whole quality-gate.mjs again (cheap: no docker, no network); the earlier
+// stagePolicy() call (stage 1/7) deliberately did NOT pass a run id, since at
+// that point in the run no mandatory-stage receipts exist yet.
+function verifyMandatoryStageReceipts() {
+  log("mandatory-stages", `verifying runtime receipts for run ${runId} (probes, probe-concurrency, e2e)`);
+  run(process.execPath, [join(root, "tools", "quality-gate.mjs")], {
+    env: { ...process.env, FULL_GATE_RUN_ID: runId },
+  });
+}
+
 const startedAt = Date.now();
+log("start", `run id ${runId}`);
 acquireOrWait();
 
 try {
@@ -358,10 +497,12 @@ try {
   stageProbes();
   stageComposeSmoke();
   stageE2E();
+  verifyMandatoryStageReceipts();
   process.stdout.write(`\nALL QUALITY GATES PASSED (${Math.round((Date.now() - startedAt) / 1000)}s)\n`);
 } catch (error) {
   process.stderr.write(`\nFULL GATE FAILED: ${error.message}\n`);
   process.exitCode = 1;
 } finally {
   releaseLock();
+  try { rmSync(receiptsFile, { force: true }); } catch { /* best effort */ }
 }

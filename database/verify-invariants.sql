@@ -225,6 +225,74 @@ BEGIN
             FROM pg_proc WHERE proname = 'claim_pipeline_events') THEN
     RAISE EXCEPTION 'claim_pipeline_events must enforce the server-side consumer_event_policy';
   END IF;
+
+  -- V0015: canonical named-JSON idempotency, DB actor trust boundary (assert, not self-set),
+  -- data-author origin carried across transitions, immutable manual-override authorship,
+  -- real validationPassed, closed guard registry, delivery-attempt worker-only.
+  IF NOT EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'idem_hash' AND pronamespace = 'mdm_api'::regnamespace)
+     OR NOT EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'assert_caller_identity' AND pronamespace = 'mdm_api'::regnamespace)
+     OR NOT EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'evaluate_blocking_quality' AND pronamespace = 'mdm_api'::regnamespace) THEN
+    RAISE EXCEPTION 'V0015 helpers idem_hash/assert_caller_identity/evaluate_blocking_quality are missing';
+  END IF;
+  -- idem_hash is the canonical named-JSON hash (jsonb object, explicit nulls, actor included).
+  IF NOT (SELECT bool_or(prosrc LIKE '%jsonb_build_object%' AND prosrc LIKE '%current_actor%')
+            FROM pg_proc WHERE proname = 'idem_hash') THEN
+    RAISE EXCEPTION 'idem_hash must build a canonical named jsonb object including the actor';
+  END IF;
+  -- Representative mutation functions route their hash through idem_hash and assert the caller
+  -- identity instead of self-setting the actor GUC (DB is the trust boundary, not the identity source).
+  IF NOT (SELECT bool_or(prosrc LIKE '%mdm_api.idem_hash%' AND prosrc LIKE '%assert_caller_identity%'
+                     AND prosrc NOT LIKE '%set_config(''datapulse.actor_id''%')
+            FROM pg_proc WHERE proname = 'append_source_record' AND pronargs = 14) THEN
+    RAISE EXCEPTION 'mutation functions must hash via idem_hash and assert_caller_identity (no self actor set_config)';
+  END IF;
+  -- assert_caller_identity rejects an actor that differs from the authenticated session identity.
+  IF NOT (SELECT bool_or(prosrc LIKE '%current_actor%' AND prosrc LIKE '%42501%')
+            FROM pg_proc WHERE proname = 'assert_caller_identity') THEN
+    RAISE EXCEPTION 'assert_caller_identity must reject a mismatched actor with 42501';
+  END IF;
+  -- transition_lifecycle carries the data author forward and evaluates validation live.
+  IF NOT (SELECT bool_or(prosrc LIKE '%golden_version_override_author%'
+                     AND prosrc LIKE '%evaluate_blocking_quality%'
+                     AND prosrc LIKE '%v_initiator%')
+            FROM pg_proc WHERE proname = 'transition_lifecycle') THEN
+    RAISE EXCEPTION 'transition_lifecycle must carry origin forward, copy override authorship, and evaluate validation live';
+  END IF;
+  -- Immutable manual-override authorship binding table; app_runtime cannot write it.
+  IF to_regclass('mdm_audit.golden_version_override_author') IS NULL THEN
+    RAISE EXCEPTION 'golden_version_override_author table is missing';
+  END IF;
+  IF has_table_privilege('app_runtime', 'mdm_audit.golden_version_override_author', 'INSERT')
+     OR has_table_privilege('app_runtime', 'mdm_audit.golden_version_override_author', 'UPDATE')
+     OR has_table_privilege('app_runtime', 'mdm_audit.golden_version_override_author', 'DELETE') THEN
+    RAISE EXCEPTION 'app_runtime must not write golden_version_override_author directly';
+  END IF;
+  -- record_lifecycle_approval consults the immutable authorship binding for the base version.
+  IF NOT (SELECT bool_or(prosrc LIKE '%golden_version_override_author%')
+            FROM pg_proc WHERE proname = 'record_lifecycle_approval') THEN
+    RAISE EXCEPTION 'record_lifecycle_approval must consult the immutable override-authorship binding';
+  END IF;
+  -- publish_model_version rejects an unknown lifecycle guard (closed registry).
+  IF NOT (SELECT bool_or(prosrc LIKE '%unknown lifecycle guard%')
+            FROM pg_proc WHERE proname = 'publish_model_version') THEN
+    RAISE EXCEPTION 'publish_model_version must reject an unknown lifecycle guard';
+  END IF;
+  -- append_source_record_batched records the ingesting actor.
+  IF NOT (SELECT bool_or(prosrc LIKE '%ingested_by%')
+            FROM pg_proc WHERE proname = 'append_source_record_batched') THEN
+    RAISE EXCEPTION 'append_source_record_batched must record ingested_by';
+  END IF;
+  -- record_delivery_attempt is worker-only and validates the event + consumer/event-type pair.
+  IF has_function_privilege('app_runtime', 'mdm_api.record_delivery_attempt(uuid,uuid,text,text,text)', 'EXECUTE') THEN
+    RAISE EXCEPTION 'record_delivery_attempt must not be executable by app_runtime';
+  END IF;
+  IF NOT has_function_privilege('app_worker', 'mdm_api.record_delivery_attempt(uuid,uuid,text,text,text)', 'EXECUTE') THEN
+    RAISE EXCEPTION 'record_delivery_attempt must be executable by app_worker';
+  END IF;
+  IF NOT (SELECT bool_or(prosrc LIKE '%consumer_event_policy%' AND prosrc LIKE '%outbox_event%')
+            FROM pg_proc WHERE proname = 'record_delivery_attempt') THEN
+    RAISE EXCEPTION 'record_delivery_attempt must verify the event exists and the consumer/event-type pair is permitted';
+  END IF;
 END
 $verify$;
 

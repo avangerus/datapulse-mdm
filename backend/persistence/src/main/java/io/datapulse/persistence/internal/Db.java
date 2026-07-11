@@ -44,21 +44,40 @@ public final class Db implements AutoCloseable {
     }
 
     public <T> T inTransaction(TenantId tenantId, SqlWork<T> work) {
+        return inTransaction(tenantId, null, work);
+    }
+
+    // Sets both the tenant and the actor session GUCs once per transaction from the
+    // verified request context. The mdm_api functions no longer set the actor themselves
+    // (V0015): the app_runtime connection is the trust boundary, and each function asserts
+    // its p_actor_id equals mdm_security.current_actor() — so the actor a caller passes can
+    // no longer differ from the authenticated session identity set here.
+    public <T> T inTransaction(TenantId tenantId, String actorId, SqlWork<T> work) {
         var connection = borrow();
         try {
-            return executeTransaction(connection, tenantId, work);
+            return executeTransaction(connection, tenantId, actorId, work);
         } finally {
             release(connection);
         }
     }
 
     public static <T> T executeTransaction(Connection connection, TenantId tenantId, SqlWork<T> work) {
+        return executeTransaction(connection, tenantId, null, work);
+    }
+
+    public static <T> T executeTransaction(Connection connection, TenantId tenantId, String actorId, SqlWork<T> work) {
         var committed = false;
         try {
             connection.setAutoCommit(false);
             if (tenantId != null) {
                 try (var statement = connection.prepareStatement("SELECT set_config('datapulse.tenant_id', ?, true)")) {
                     statement.setString(1, tenantId.value().toString());
+                    statement.execute();
+                }
+            }
+            if (actorId != null) {
+                try (var statement = connection.prepareStatement("SELECT set_config('datapulse.actor_id', ?, true)")) {
+                    statement.setString(1, actorId);
                     statement.execute();
                 }
             }

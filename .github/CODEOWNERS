@@ -8,6 +8,7 @@
 /tools/e2e-phase1.mjs @datapulse/architecture @datapulse/security
 /tools/probes-v13.sql @datapulse/database @datapulse/security
 /tools/probes-v14.sql @datapulse/database @datapulse/security
+/tools/probes-v15.sql @datapulse/database @datapulse/security
 /tools/probe-runner.mjs @datapulse/database @datapulse/security
 /tools/probe-concurrency.mjs @datapulse/database @datapulse/security
 /tools/proposed/ @datapulse/architecture @datapulse/security

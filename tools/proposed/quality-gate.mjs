@@ -19,14 +19,44 @@
 //    markers for tools/probes-v14.sql, tools/probe-runner.mjs and
 //    tools/probe-concurrency.mjs in the installed pre-tool.mjs.
 //
+// Audit-6 adds two more things on top of that:
+//  - gateAutomation (requirement 6) now requires ALL SEVEN mandatory CI job
+//    markers (policy:, backend:, database:, probes:, containers:,
+//    compose-smoke:, e2e:) — the prior version only checked four — plus the
+//    exact mandatory run-commands the workflow must invoke: `node
+//    tools/quality-gate.mjs`, `node tools/probe-runner.mjs`, `node
+//    tools/probe-concurrency.mjs`, `node tools/e2e-phase1.mjs`, and the
+//    verify-invariants.sql apply (`-f database/verify-invariants.sql`). A
+//    silent CI weakening (job removed, or a job kept but its mandatory
+//    command quietly dropped) now fails this gate.
+//  - gateMandatoryStagesPresent (requirement 7) is no longer a pure static
+//    grep. It still runs the structural spawn-target check from audit-5 (a
+//    tripwire against literal deletion of the stage-invoking code), but that
+//    alone is no longer treated as proof of execution. The AUTHORITATIVE
+//    check is now a RUNTIME RECEIPT: tools/full-gate.mjs stamps a receipt
+//    (stage name + its own run id + a timestamp) into a receipts file under
+//    the OS temp dir, named by that run id, each time a mandatory stage
+//    (probes, probe-concurrency, e2e) actually completes. When this gate is
+//    invoked with FULL_GATE_RUN_ID=<runId> in its environment (which
+//    tools/full-gate.mjs does exactly once, after all seven of its own stages
+//    succeed), it reads that run's receipts file and fails unless every one
+//    of the three mandatory stages left a receipt for THAT run id — proving
+//    the stages truly executed, not merely that they appear in source text.
+//    When invoked WITHOUT a run id (a plain `node tools/quality-gate.mjs`,
+//    e.g. from the PostToolUse hook or a human), it can only perform the
+//    structural check and says so explicitly; it does not and cannot claim
+//    the stages ran.
+//
 // The proposed files are a SINGLE install unit: settings.json (absolute hook
 // commands), pre-tool.mjs (extended protection set), full-gate.mjs (serialize-only
-// lock + probes stage + E2E stage) and this quality-gate.mjs (absolute-command
-// HOOK_INTEGRITY + mandatory-stage tripwire). Copying only a subset leaves
-// HOOK_INTEGRITY or MANDATORY_STAGES red — that is the intended tripwire.
+// lock + probes stage + E2E stage + runtime receipts) and this quality-gate.mjs
+// (absolute-command HOOK_INTEGRITY + mandatory-stage tripwire + receipt check).
+// Copying only a subset leaves HOOK_INTEGRITY or MANDATORY_STAGES red — that is
+// the intended tripwire.
 
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, extname, join, relative, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
@@ -302,7 +332,18 @@ function spawnsAsSubprocess(source, filename) {
   return pattern.test(source);
 }
 
+// Audit-6, requirement 7: the mandatory-stage names tools/full-gate.mjs must
+// leave a runtime receipt for, and where its receipts file for a given run id
+// lives (OS temp dir, named by that run id — mirrors tools/full-gate.mjs's own
+// `receiptsFile` path exactly).
+const MANDATORY_STAGE_NAMES = ["probes", "probe-concurrency", "e2e"];
+const receiptsPathForRun = (runId) => join(tmpdir(), `datapulse-full-gate-receipts-${runId}.json`);
+
 function gateMandatoryStagesPresent() {
+  // Structural tripwire (kept from audit-5): prove the mandatory stages are
+  // still real subprocess targets in tools/full-gate.mjs's source. This alone
+  // is NOT proof of execution — see the runtime-receipt check below — but a
+  // literal deletion of the spawn call must still go red immediately.
   const fullGate = read("tools/full-gate.mjs");
   const requiredSpawnTargets = ["tools/e2e-phase1.mjs", "tools/probe-runner.mjs", "tools/probe-concurrency.mjs"];
   for (const target of requiredSpawnTargets) {
@@ -311,6 +352,37 @@ function gateMandatoryStagesPresent() {
       fail("MANDATORY_STAGES", `tools/full-gate.mjs does not spawn ${target} as a real subprocess target`);
     }
   }
+
+  const runId = process.env.FULL_GATE_RUN_ID ?? "";
+  if (!runId) {
+    // Static invocation (no run id): this gate cannot see whether the stages
+    // actually ran in any particular full-gate execution — it can only
+    // confirm the invoking code is still present. Say so explicitly rather
+    // than implying a stronger guarantee than this invocation can provide.
+    console.log("NOTE MANDATORY_STAGES: no FULL_GATE_RUN_ID supplied; this is only the structural (source-presence) check. The authoritative check is the runtime-receipt verification tools/full-gate.mjs performs on itself (via FULL_GATE_RUN_ID) after all of its own stages succeed.");
+  } else {
+    // Runtime invocation: tools/full-gate.mjs passed its own run id after
+    // every one of its stages succeeded. Read back THAT run's receipts file
+    // and require a receipt for every mandatory stage name — proof each
+    // stage genuinely executed in this run, not a structural inference.
+    const receiptsFile = receiptsPathForRun(runId);
+    let receipts = [];
+    let readable = true;
+    try {
+      const parsed = JSON.parse(readFileSync(receiptsFile, "utf8"));
+      receipts = Array.isArray(parsed) ? parsed : [];
+    } catch (error) {
+      readable = false;
+      fail("MANDATORY_STAGES", `no readable runtime receipts file for run ${runId} (${receiptsFile}): ${error.message}`);
+    }
+    if (readable) {
+      const seen = new Set(receipts.filter((entry) => entry && entry.runId === runId && typeof entry.stage === "string").map((entry) => entry.stage));
+      for (const stage of MANDATORY_STAGE_NAMES) {
+        if (!seen.has(stage)) fail("MANDATORY_STAGES", `no runtime receipt for mandatory stage "${stage}" in run ${runId}; it did not provably execute`);
+      }
+    }
+  }
+
   if (!failures.some((entry) => entry.startsWith("MANDATORY_STAGES:"))) ok("MANDATORY_STAGES");
 }
 
@@ -340,8 +412,21 @@ function gateAutomation() {
   for (const match of workflow.matchAll(/uses:\s*([^\s]+)@([^\s]+)/g)) {
     if (!/^[a-f0-9]{40}$/.test(match[2])) fail("AUTOMATION", `GitHub Action is not SHA-pinned: ${match[0]}`);
   }
-  ["policy:", "backend:", "database:", "containers:"]
+  // Audit-6, requirement 6: all SEVEN mandatory CI jobs (the prior version
+  // only checked four, silently allowing probes/compose-smoke/e2e to be
+  // dropped from the workflow without this gate noticing).
+  ["policy:", "backend:", "database:", "probes:", "containers:", "compose-smoke:", "e2e:"]
     .filter((job) => !workflow.includes(job)).forEach((job) => fail("AUTOMATION", `mandatory CI job missing: ${job}`));
+  // Audit-6, requirement 6: the exact mandatory run-commands each job must
+  // invoke — guards against a job kept for appearances while its real command
+  // is quietly weakened or removed.
+  [
+    "node tools/quality-gate.mjs",
+    "node tools/probe-runner.mjs",
+    "node tools/probe-concurrency.mjs",
+    "node tools/e2e-phase1.mjs",
+    "-f database/verify-invariants.sql",
+  ].filter((command) => !workflow.includes(command)).forEach((command) => fail("AUTOMATION", `mandatory CI run-command missing: ${command}`));
   const claude = json(".claude/settings.json");
   for (const event of ["PreToolUse", "PostToolUse", "Stop"]) {
     if (!(claude.hooks?.[event]?.length > 0)) fail("AUTOMATION", `Claude mechanical hook missing: ${event}`);

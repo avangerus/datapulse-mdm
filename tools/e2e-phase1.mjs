@@ -27,6 +27,9 @@ const env = {
   ...process.env,
   POSTGRES_PASSWORD: `example_${randomUUID().replaceAll("-", "")}`,
   APP_DB_PASSWORD: `example_${randomUUID().replaceAll("-", "")}`,
+  // Audit-6: app_worker must have its own secret, distinct from APP_DB_PASSWORD and never a
+  // fallback to it (Z999 refuses to boot otherwise). The e2e pipeline runs under app_worker.
+  APP_WORKER_DB_PASSWORD: `example_worker_${randomUUID().replaceAll("-", "")}`,
   // app_admin owns the out-of-band role-binding provisioning (V0014): app_runtime
   // cannot write actor_role_binding, so lifecycle approvers must be granted their
   // role through mdm_api.grant_actor_role under the app_admin login.
@@ -120,9 +123,13 @@ function dbQuery(sql) {
 // DB-authoritative actor_role_binding table the V0014 SoD checks consult.
 function adminGrantRole(subject, role) {
   const dsn = `postgresql://app_admin:${env.APP_ADMIN_DB_PASSWORD}@127.0.0.1:5432/datapulse`;
+  // V0015: mdm_api functions no longer set the actor/tenant GUCs themselves — the caller (the app,
+  // per transaction) does, and each function asserts p_actor_id/p_tenant_id equal the session
+  // identity. So the provisioning session must set both GUCs to match the arguments it passes.
   return capture("docker", ["compose", "-p", project, ...files, "exec", "-T", "database",
     "psql", "-tA", dsn, "-c",
-    `SELECT mdm_api.grant_actor_role('${tenantId}', 'role-provisioner', gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), '${subject}', '${role}', 'e2e role provisioning')`]).trim();
+    `SET datapulse.tenant_id = '${tenantId}'; SET datapulse.actor_id = 'role-provisioner'; `
+    + `SELECT mdm_api.grant_actor_role('${tenantId}', 'role-provisioner', gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), '${subject}', '${role}', 'e2e role provisioning')`]).trim();
 }
 
 const canonical = (value) => {
