@@ -5,7 +5,8 @@ import { readContext } from "../../platform/session";
 import { sessionIdentity } from "../../platform/session";
 import type { ChangeRequestPage, MatchCasePage, ModelPage } from "../../shared/api-types";
 import { useApiQuery } from "../../shared/use-api";
-import { Badge, EmptyState, Glossary, Panel, QueryView } from "../../shared/ui/primitives";
+import { right } from "../../shared/i18n";
+import { Badge, EmptyState, Glossary, Panel, QueryView, TechnicalDetails } from "../../shared/ui/primitives";
 
 export type OverviewScreenProps = Readonly<{ route: Route }>;
 
@@ -73,14 +74,14 @@ export function OverviewScreen(_props: OverviewScreenProps) {
       <Panel title="Состояние системы">
         <dl className="dp-kv">
           <dt>Пользователь</dt>
-          <dd>{identity === undefined ? "—" : identity.subject}</dd>
+          <dd>{identity === undefined ? "—" : identity.displayName}</dd>
           <dt>Права доступа</dt>
           <dd>
             {identity === undefined || identity.scopes.length === 0
               ? "—"
               : identity.scopes.map((scope) => (
                   <Badge key={scope} tone="info">
-                    {scope}
+                    {right(scope)}
                   </Badge>
                 ))}
           </dd>
@@ -95,6 +96,15 @@ export function OverviewScreen(_props: OverviewScreenProps) {
             )}
           </dd>
         </dl>
+        {identity === undefined ? null : (
+          <TechnicalDetails
+            entries={[
+              { label: "subject (sub)", value: identity.subject },
+              { label: "scope", value: identity.scopes.join(" ") },
+              ...(identity.username === "" ? [] : [{ label: "preferred_username", value: identity.username }]),
+            ]}
+          />
+        )}
       </Panel>
 
       <Panel title="Показатели">

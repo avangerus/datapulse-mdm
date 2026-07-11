@@ -15,7 +15,7 @@ import {
   TechnicalDetails,
   statusTone,
 } from "../../shared/ui/primitives";
-import { formatDateTime, formatValue } from "../../shared/format";
+import { formatDateTime, formatValue, humanActor } from "../../shared/format";
 
 export type ChangeRequestDetailProps = Readonly<{ changeRequestId: string }>;
 
@@ -79,12 +79,12 @@ export function ChangeRequestDetail(props: ChangeRequestDetailProps) {
               <Panel title="Свойства заявки">
                 <div className="dp-meta">
                   <Badge tone={statusTone(detail.status)}>{label("changeRequestStatus", detail.status)}</Badge> Базовая
-                  версия: {detail.baseVersion} · Автор: {detail.requestedBy} · Создана:{" "}
+                  версия: {detail.baseVersion} · Автор: {humanActor(detail.requestedBy)} · Создана:{" "}
                   {formatDateTime(detail.createdAt)}
                 </div>
                 {detail.decidedBy === undefined && detail.decidedAt === undefined ? null : (
                   <div className="dp-meta">
-                    Решение: {detail.decidedBy ?? "—"} · {formatDateTime(detail.decidedAt)}
+                    Решение: {humanActor(detail.decidedBy)} · {formatDateTime(detail.decidedAt)}
                   </div>
                 )}
                 <div className="dp-meta">Причина: {detail.reason}</div>
@@ -92,6 +92,8 @@ export function ChangeRequestDetail(props: ChangeRequestDetailProps) {
                   entries={[
                     { label: "changeRequestId", value: detail.changeRequestId },
                     { label: "entityId", value: detail.entityId },
+                    { label: "Автор (subject)", value: detail.requestedBy },
+                    ...(detail.decidedBy === undefined ? [] : [{ label: "Решение (subject)", value: detail.decidedBy }]),
                   ]}
                 />
               </Panel>

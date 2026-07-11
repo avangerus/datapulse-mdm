@@ -6,7 +6,8 @@
 
 ## Текущая координата
 
-- Текущий этап: `P2-I3` — Product UX и onboarding закрыт (DONE).
+- Текущий этап: `P2-I3` — Product UX и onboarding, PARTIAL (UX закрыт в рамках доступных API; полное
+  соответствие требует нового backend — см. раздел P2-I3).
 - Зафиксированный baseline: `fd2529c` — reviewed poka-yoke bundle активирован; поверх него P2-I2
   добавил воспроизводимый локальный staging, а P2-I3 — русскоязычное рабочее место MDM (Обзор,
   понятная навигация, выбор вместо ручного ввода UUID, объяснение терминов, browser acceptance),
@@ -48,7 +49,7 @@ Exit gate: ...
 | `P1-CLOSEOUT` | MDM foundation и poka-yoke | V0001–V0017, probes, upgrade, E2E и установленный full-gate зелёные | DONE |
 | `P2-I1` | Внешняя защита репозитория | Protected `master`, no force-push, CODEOWNERS и все CI jobs required | PARTIAL/DEFERRED |
 | `P2-I2` | Production-like staging | Реальные IdP/DB roles/secrets; deploy, migrate, smoke и E2E воспроизводимы | DONE |
-| `P2-I3` | Product UX и onboarding | Русское рабочее место MDM: Обзор, навигация, выбор вместо UUID, объяснения, browser acceptance | DONE |
+| `P2-I3` | Product UX и onboarding | Русское рабочее место MDM: Обзор, навигация, выбор вместо UUID, объяснения, browser acceptance | PARTIAL |
 | `P2-I4` | Operations readiness | Метрики, логи, алерты, backup/restore и проверенные runbooks | PLANNED |
 | `P2-I5` | NFR и security | Load/soak, concurrency, tenant penetration, dependency/license checks | PLANNED |
 | `P3-I1` | UAT и пилот | Реальная модель и данные; бизнес-сценарии приняты пилотной группой | PLANNED |
@@ -151,7 +152,22 @@ Backend-гэпы (обойдены честно; кандидаты для бу�
 - нет get-one-model API → события ЖЦ берутся из канонического набора FSM;
 - quality-issues доступны только per-entity.
 
-Статус: `DONE`.
+Remediation по независимому UX-review (отдельный commit): человекочитаемая identity (имя из JWT
+`preferred_username`/`name`, а не subject UUID; права по-русски; subject/scope-коды в «Технических
+сведениях»; realm-mappers добавлены); настоящий logout через OIDC end-session (Keycloak SSO завершается,
+без бесшумного re-login); `entityType`/`modelId`/`requestedBy` не выдаются за имена (коды/subject — в
+«Технических сведениях»); простая key/value загрузка вместо обязательного JSON (raw JSON — раскрываемый
+режим интегратора); lifecycle-события без ложной гарантии допустимости; усиленный browser acceptance
+(реальная загрузка новой записи → появление → открытие → заявка; настоящий logout; отсутствие UUID/raw-scope
+на Обзоре; fail-loud). Усиленный acceptance — обязательная команда staging-гейта.
+
+Статус: **PARTIAL**. Полностью закрыть требует нового backend API (реализованы честные срезы, не фейки):
+- display-name API для моделей и пользователей (сейчас `entityType`/`modelId` — коды, `requestedBy` —
+  subject; человекочитаемых имён нет);
+- get-one-model (lifecycle.transitions) — без него точный список допустимых lifecycle-событий недоступен;
+- реестр source systems (list/create) — «Источники» остаются экраном загрузки + session-local список;
+- tenant-wide count/summary API — показатели Обзора считаются по одной странице; часть помечена «недоступно».
+Шесть исходных пользовательских замечаний закрыты в рамках доступных API.
 
 ## Следующая итерация: P2-I4 (operations readiness)
 

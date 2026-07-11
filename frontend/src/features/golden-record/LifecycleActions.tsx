@@ -61,6 +61,10 @@ export function LifecycleActions(props: LifecycleActionsProps) {
           <LifecycleEventSelect value={event} onChange={setEvent} />
         </Field>
       </div>
+      <p className="dp-caption">
+        Точный список допустимых переходов для этой модели недоступен без отдельного API описания модели.
+        Показаны типовые события; допустимость выбранного проверит сервер и отклонит недопустимое.
+      </p>
       <ReasonField value={reason} onChange={setReason} />
       <div className="dp-actions">
         <button className="dp-button secondary" disabled={!canSubmit} onClick={handleApprove}>
