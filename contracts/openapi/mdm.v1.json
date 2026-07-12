@@ -458,6 +458,7 @@
         "security": [{ "oidc": ["mdm:read"] }],
         "parameters": [
           { "name": "entityType", "in": "query", "required": false, "schema": { "$ref": "#/components/schemas/Identifier" } },
+          { "name": "entityId", "in": "query", "required": false, "schema": { "$ref": "#/components/schemas/Uuid" } },
           { "name": "status", "in": "query", "required": false, "schema": { "$ref": "#/components/schemas/MatchCaseStatus" } },
           { "name": "minScore", "in": "query", "required": false, "schema": { "type": "number" } },
           { "$ref": "#/components/parameters/PageSize" },

@@ -31,6 +31,20 @@ public final class JdbcStewardshipReadPort implements StewardshipReadPort {
                 conditions.add("entity_type = ?");
                 params.add(entityType);
             });
+            // Scope to a single master entity: keep only match cases whose left or right source record is a
+            // current member of that entity's cluster. entity_membership is tenant-isolated by RLS just like
+            // match_case, so the subquery cannot leak another tenant's records.
+            filter.entityId().ifPresent(entityId -> {
+                conditions.add("""
+                        (left_source_record_id IN (
+                            SELECT source_record_id FROM mdm_data.entity_membership
+                             WHERE master_entity_id = ? AND removed_at IS NULL)
+                         OR right_source_record_id IN (
+                            SELECT source_record_id FROM mdm_data.entity_membership
+                             WHERE master_entity_id = ? AND removed_at IS NULL))""");
+                params.add(entityId);
+                params.add(entityId);
+            });
             filter.status().ifPresent(status -> {
                 conditions.add("status = ?");
                 params.add(status);
@@ -46,6 +60,7 @@ public final class JdbcStewardshipReadPort implements StewardshipReadPort {
                 var index = 1;
                 for (var param : params) {
                     if (param instanceof BigDecimal decimal) statement.setBigDecimal(index++, decimal);
+                    else if (param instanceof UUID uuid) statement.setObject(index++, uuid);
                     else statement.setString(index++, (String) param);
                 }
                 statement.setInt(index++, pageSize + 1);

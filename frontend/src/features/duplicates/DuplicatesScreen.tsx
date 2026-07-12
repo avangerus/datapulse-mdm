@@ -26,14 +26,27 @@ export function DuplicatesScreen(props: DuplicatesScreenProps) {
     };
     return <DuplicateComparisonScreen route={detailRoute} />;
   }
-  return <DuplicatesList initialEntityType={props.route.query["entityType"] ?? ""} />;
+  // Entity-scoped context comes from the URL so refresh/back keep it. Keying the list on entityId gives
+  // a clean state reset when the scope changes (open a record's duplicates -> reset to the full queue).
+  const entityId = props.route.query["entityId"] ?? "";
+  return (
+    <DuplicatesList
+      key={entityId === "" ? "all" : entityId}
+      initialEntityType={props.route.query["entityType"] ?? ""}
+      entityId={entityId}
+      entityName={props.route.query["name"] ?? ""}
+    />
+  );
 }
 
 const STATUS_OPTIONS: readonly MatchCaseStatus[] = ["open", "merged", "rejected", "superseded"];
 
 type Filters = Readonly<{ entityType: string; status: MatchCaseStatus; minScore: string }>;
 
-function DuplicatesList(props: Readonly<{ initialEntityType: string }>) {
+function DuplicatesList(
+  props: Readonly<{ initialEntityType: string; entityId: string; entityName: string }>,
+) {
+  const scoped = props.entityId !== "";
   const initial: Filters = { entityType: props.initialEntityType, status: "open", minScore: "" };
   const [filters, setFilters] = useState<Filters>(initial);
   const [applied, setApplied] = useState<Filters>(initial);
@@ -46,6 +59,7 @@ function DuplicatesList(props: Readonly<{ initialEntityType: string }>) {
     const requestQuery: QueryParams = {
       pageSize: 50,
       status: applied.status,
+      ...(scoped ? { entityId: props.entityId } : {}),
       ...(applied.entityType !== "" ? { entityType: applied.entityType } : {}),
       ...(minScoreValue !== undefined && !Number.isNaN(minScoreValue) ? { minScore: minScoreValue } : {}),
       ...(pageToken !== undefined ? { pageToken } : {}),
@@ -82,6 +96,16 @@ function DuplicatesList(props: Readonly<{ initialEntityType: string }>) {
           </p>
         </div>
       </div>
+      {scoped ? (
+        <div className="dp-scope-chip">
+          <span>
+            Показаны дубли записи: <b>{props.entityName === "" ? "выбранная запись" : props.entityName}</b>
+          </span>
+          <button className="dp-button secondary" type="button" onClick={() => navigate("/duplicates")}>
+            Показать всю очередь
+          </button>
+        </div>
+      ) : null}
       <Panel>
       <div className="dp-filters">
         <Field label="Тип сущности">

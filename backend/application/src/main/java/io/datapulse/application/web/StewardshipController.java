@@ -48,6 +48,7 @@ public class StewardshipController {
     public MatchCasePageResponse listMatchCases(
             @AuthenticationPrincipal Jwt jwt,
             @RequestParam(required = false) String entityType,
+            @RequestParam(required = false) UUID entityId,
             @RequestParam(required = false) String status,
             @RequestParam(required = false) BigDecimal minScore,
             @RequestParam(required = false) Integer pageSize,
@@ -58,6 +59,7 @@ public class StewardshipController {
         var offset = resolveOffset(pageToken);
         var filter = new StewardshipReadPort.MatchCaseFilter(
                 Optional.ofNullable(entityType),
+                Optional.ofNullable(entityId),
                 Optional.ofNullable(status),
                 Optional.ofNullable(minScore)
         );

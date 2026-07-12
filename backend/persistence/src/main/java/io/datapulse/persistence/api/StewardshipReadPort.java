@@ -16,6 +16,7 @@ public interface StewardshipReadPort {
 
     record MatchCaseFilter(
             Optional<String> entityType,
+            Optional<UUID> entityId,
             Optional<String> status,
             Optional<BigDecimal> minScore
     ) {

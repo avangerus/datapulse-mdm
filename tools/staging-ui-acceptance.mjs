@@ -291,14 +291,88 @@ async function run() {
     const newValueTag = await newValueControl.evaluate((el) => el.tagName.toLowerCase());
     if (!["input", "select", "textarea"].includes(newValueTag)) fail(`поле «Новое значение» не редактор значения (тег ${newValueTag})`);
     check("field-control формы заявки: атрибут=select, текущее=read-only, новое=редактор значения", true, `новое значение = <${newValueTag}>`);
+    // Unique reason so the created request is unambiguously identifiable in the persistent «Активные
+    // заявки» list (the success toast is transient — it is dropped when onCreated reloads the card — so
+    // we assert the durable list row instead of racing the toast).
+    const crReason = `приёмка UI ${vektor.extId}`;
     await newValueControl.fill(`${vektor.name} (проверено)`);
-    await cr.locator("textarea").fill("приёмка UI: сквозной сценарий ответственного за данные");
+    await cr.locator("textarea").fill(crReason);
     // The primary form must NOT expose JSON Patch fields (op/path); the JSON is only in a collapsed block.
     const crText = await cr.evaluate((el) => el.innerText);
     if (/"op"|"path"|JSON Patch(?!\))/.test(crText) && !/Технический режим/.test(crText)) fail("форма заявки показывает JSON Patch вне технического режима");
-    await cr.getByRole("button", { name: "Создать заявку", exact: true }).click();
-    await page.getByText("Заявка создана", { exact: false }).first().waitFor({ timeout: 15000 });
-    check("создание заявки через обычную человекочитаемую форму", true, "«Заявка создана» подтверждена в UI");
+    const submitCr = cr.getByRole("button", { name: "Создать заявку", exact: true });
+    await submitCr.waitFor({ state: "visible", timeout: 10000 });
+    for (let i = 0; i < 50 && (await submitCr.isDisabled()); i++) await sleep(100);
+    if (await submitCr.isDisabled()) fail("кнопка «Создать заявку» осталась недоступной (новое значение/причина не приняты)");
+    await submitCr.click();
+    await page.getByText(crReason, { exact: false }).first().waitFor({ timeout: 25000 });
+    check("создание заявки через обычную человекочитаемую форму", true, "новая заявка видна в списке активных");
+
+    // ---- P3-I1-R2 negative probes: restricted routes + entity-scoped duplicate context --------------
+    const setHash = async (h) => {
+      await page.evaluate((x) => { window.location.hash = x; }, h);
+      await page.waitForLoadState("networkidle");
+    };
+    const waitHash = async (expected, timeoutMs = 10000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if ((await page.evaluate(() => window.location.hash)) === expected) return;
+        await sleep(150);
+      }
+      const actual = await page.evaluate(() => window.location.hash);
+      fail(`ожидался redirect на ${expected}, но hash=${actual}`);
+    };
+
+    // R2-1..3. Direct #/ingestion MUST NOT open the technical form; steward is redirected to Обзор.
+    await setHash("#/ingestion");
+    await waitHash("#/overview");
+    const afterIngestion = await visibleText(page);
+    if (/Загрузить запись|Массовая загрузка|Технический JSON|ID партии|Система-источник|Внешний ID/.test(afterIngestion))
+      fail("прямой #/ingestion открыл техническую форму загрузки");
+    check("прямой #/ingestion недоступен стюарду (redirect на Обзор, без технической формы)", true, "redirect -> #/overview");
+
+    // R2-4..5. Direct #/publications MUST NOT show the dead-end placeholder; redirect to Обзор.
+    await setHash("#/publications");
+    await waitHash("#/overview");
+    const afterPublications = await visibleText(page);
+    if (/Раздел в разработке|Публикаци/.test(afterPublications)) fail("прямой #/publications показал тупик «Раздел в разработке»");
+    check("прямой #/publications недоступен (redirect на Обзор, без тупика)", true, "redirect -> #/overview");
+
+    // R2-6..8,12. Open a record's Дубли tab -> scoped queue with a visible filter chip naming the record; no UUID.
+    await searchAndOpen(page, "Вектор");
+    await page.getByRole("button", { name: "Дубли", exact: true }).click();
+    await page.getByRole("button", { name: "Показать дубли этой записи", exact: true }).click();
+    await page.waitForURL(/entityId=/u, { timeout: 10000 });
+    await page.getByText("Показаны дубли записи", { exact: false }).first().waitFor({ timeout: 10000 });
+    await page.locator("table tbody tr").first().waitFor({ timeout: 15000 })
+      .catch(() => fail("очередь дублей выбранной записи пуста — контекст сущности не применился"));
+    const scopedText = await visibleText(page);
+    if (!/ООО Вектор/.test(scopedText)) fail("в фильтре не показано имя выбранного поставщика");
+    if (UUID_RE.test(scopedText)) fail(`в scoped-очереди виден UUID: ${scopedText.match(UUID_RE)?.[0]}`);
+    check("очередь дублей в контексте выбранного поставщика (видимый фильтр, без UUID)", true, "chip «Показаны дубли записи»");
+
+    // R2-11. Refresh preserves the entity context via the URL.
+    await page.reload({ waitUntil: "networkidle" });
+    await page.getByText("Показаны дубли записи", { exact: false }).first().waitFor({ timeout: 10000 });
+    check("refresh сохраняет контекст сущности (URL несёт entityId)", true, "chip остался после перезагрузки");
+
+    // R2-10. Reset -> full queue (chip gone, cases present).
+    await page.getByRole("button", { name: "Показать всю очередь", exact: true }).click();
+    await page.waitForURL(/#\/duplicates$/u, { timeout: 10000 });
+    await page.locator("table tbody tr").first().waitFor({ timeout: 15000 })
+      .catch(() => fail("после сброса фильтра общая очередь пуста"));
+    check("сброс фильтра возвращает общую очередь", true, "chip снят, дела видны");
+
+    // R2-9. A DIFFERENT record's scope excludes foreign cases: «Каскад» shares no blocking key with the
+    // Вектор pair, so its scoped queue must be empty — proving filtering is by entity, not cosmetic.
+    await searchAndOpen(page, "Каскад");
+    await page.getByRole("button", { name: "Дубли", exact: true }).click();
+    await page.getByRole("button", { name: "Показать дубли этой записи", exact: true }).click();
+    await page.waitForURL(/entityId=/u, { timeout: 10000 });
+    await page.getByText("Показаны дубли записи", { exact: false }).first().waitFor({ timeout: 10000 });
+    await page.getByText(/Кандидатов в дубликаты нет/, { exact: false }).first().waitFor({ timeout: 10000 });
+    if ((await page.locator("table tbody tr").count()) !== 0) fail("scoped-очередь другого поставщика показала чужие дела о дубликатах");
+    check("контекст сущности исключает чужие match cases", true, "у «Каскад» дублей нет — фильтр по записи корректен");
 
     // 11. Clean session: no console/page errors, failed requests or unexpected 4xx/5xx.
     if (consoleErrors.length) fail(`console errors: ${consoleErrors.slice(0, 3).join(" | ")}`);

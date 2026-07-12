@@ -1,10 +1,9 @@
 import { StrictMode, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { useRoute } from "./platform/router";
+import { navigate, useRoute } from "./platform/router";
 import type { Route } from "./platform/router";
 import "./shared/ui/base.css";
 import { OverviewScreen } from "./features/overview/OverviewScreen";
-import { IngestionScreen } from "./features/ingestion/IngestionScreen";
 import { SearchScreen } from "./features/search/SearchScreen";
 import { GoldenRecordScreen } from "./features/golden-record/GoldenRecordScreen";
 import { LineageScreen } from "./features/lineage/LineageScreen";
@@ -12,7 +11,6 @@ import { QualityScreen } from "./features/quality/QualityScreen";
 import { DuplicatesScreen } from "./features/duplicates/DuplicatesScreen";
 import { DuplicateComparisonScreen } from "./features/duplicates/DuplicateComparisonScreen";
 import { ChangeRequestsScreen } from "./features/change-requests/ChangeRequestsScreen";
-import { PublicationsScreen } from "./features/publications/PublicationsScreen";
 import { beginLogin, completeLogin, isAuthenticated, logout } from "./platform/auth";
 import { sessionIdentity } from "./platform/session";
 import { translateMessage } from "./shared/i18n";
@@ -58,15 +56,32 @@ function activeMatch(route: Route): string {
   return head;
 }
 
+// Client-side redirect for routes that are not part of the steward's allowed surface. This is a UX
+// guard, NOT a security boundary — the backend scope/tenant checks remain authoritative. «Источники и
+// загрузки» (integration/Postman-like form) and «Публикации» (no delivery read model yet) have no
+// reliable steward-distinct role in the current identity setup, so per P3-I1-R2 their routes are
+// removed for everyone until P3-I2; a direct hash navigation lands on the Обзор instead of a technical
+// or dead-end screen. There is no code path that renders those screens, so query/hash/localStorage
+// tampering cannot reach them.
+const RESTRICTED_ROUTES: ReadonlySet<string> = new Set(["ingestion", "publications"]);
+
+function Redirect(props: Readonly<{ to: string }>) {
+  useEffect(() => {
+    navigate(props.to);
+  }, [props.to]);
+  return <div className="dp-empty">Перенаправление…</div>;
+}
+
 function Screen() {
   const route = useRoute();
   const [head] = route.segments;
+  if (head !== undefined && RESTRICTED_ROUTES.has(head)) {
+    return <Redirect to="/overview" />;
+  }
   switch (head) {
     case undefined:
     case "overview":
       return <OverviewScreen route={route} />;
-    case "ingestion":
-      return <IngestionScreen route={route} />;
     case "search":
       return <SearchScreen route={route} />;
     case "entities":
@@ -80,8 +95,6 @@ function Screen() {
       return <DuplicateComparisonScreen route={route} />;
     case "change-requests":
       return <ChangeRequestsScreen route={route} />;
-    case "publications":
-      return <PublicationsScreen route={route} />;
     default:
       return <div className="dp-empty">Страница не найдена: {route.path}</div>;
   }
