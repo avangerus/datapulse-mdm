@@ -117,7 +117,7 @@ async function run() {
   writeFileSync(csvPath, csv, "utf8");
 
   // ---- API negative probes -----------------------------------------------------------------------
-  const stewardCreate = await api(steward, "POST", "/source-systems", { name: "steward attempt", connectionType: "csv-file" });
+  const stewardCreate = await api(steward, "POST", "/source-systems", { name: "steward attempt", connectionType: "csv-file", reason: "приёмка настройки" });
   if (stewardCreate.status !== 403) fail(`steward without mdm:configure got ${stewardCreate.status} on admin API, expected 403`);
   check("steward без mdm:configure получает 403 на admin API (backend-boundary)", true, "POST /source-systems -> 403");
 
@@ -126,11 +126,11 @@ async function run() {
   check("steward не может даже читать admin-контур (403)", true, "GET /source-systems -> 403");
 
   const idemKey = randomUUID();
-  const first = await api(integ, "POST", "/source-systems", { name: `Idem ${runId}`, connectionType: "csv-file" }, idemKey);
+  const first = await api(integ, "POST", "/source-systems", { name: `Idem ${runId}`, connectionType: "csv-file", reason: "приёмка настройки" }, idemKey);
   if (first.status !== 202) fail(`integration create -> ${first.status}: ${JSON.stringify(first.body)}`);
-  const replaySame = await api(integ, "POST", "/source-systems", { name: `Idem ${runId}`, connectionType: "csv-file" }, idemKey);
+  const replaySame = await api(integ, "POST", "/source-systems", { name: `Idem ${runId}`, connectionType: "csv-file", reason: "приёмка настройки" }, idemKey);
   if (replaySame.status !== 202 || replaySame.body.commandId !== first.body.commandId) fail("idempotent replay with same key+body did not return the same id");
-  const replayDiff = await api(integ, "POST", "/source-systems", { name: `Idem CHANGED ${runId}`, connectionType: "csv-file" }, idemKey);
+  const replayDiff = await api(integ, "POST", "/source-systems", { name: `Idem CHANGED ${runId}`, connectionType: "csv-file", reason: "приёмка настройки" }, idemKey);
   if (replayDiff.status < 400) fail(`materially-different replay with same idempotency key was accepted (${replayDiff.status}), expected a conflict`);
   check("идемпотентность: тот же ключ+тело -> тот же id; другое тело -> конфликт", true, `replay-diff -> ${replayDiff.status}`);
 
@@ -145,20 +145,20 @@ async function run() {
   check("некорректный целевой тип отклонён валидацией (400)", true, `-> ${badMapping.status}`);
 
   // ---- Fail-closed server-side mapping validation + privacy (create a real source object first) --------
-  const sys = await api(integ, "POST", "/source-systems", { name: `Валидатор ${runId}`, connectionType: "csv-file" }, randomUUID());
+  const sys = await api(integ, "POST", "/source-systems", { name: `Валидатор ${runId}`, connectionType: "csv-file", reason: "приёмка настройки" }, randomUUID());
   const sysId = sys.body.commandId;
   // Send a SENSITIVE sample value; the server must strip it (privacy: no CSV content in Control Plane).
   const secret = `SENSITIVE-${runId}-SECRET`;
   const obj = await api(integ, "POST", `/source-systems/${sysId}/objects`,
-    { name: "Контрагенты", columns: [{ name: "c_id", type: "string", samples: [secret] }, { name: "c_name", type: "string" }, { name: "c_tax", type: "string" }] }, randomUUID());
+    { name: "Контрагенты", columns: [{ name: "c_id", type: "string", samples: [secret] }, { name: "c_name", type: "string" }, { name: "c_tax", type: "string" }], reason: "приёмка настройки" }, randomUUID());
   const objId = obj.body.commandId;
   const objList = await api(integ, "GET", `/source-systems/${sysId}/objects`);
   if (JSON.stringify(objList.body).includes(secret)) fail("sensitive CSV sample value is stored/returned in the Control Plane");
   check("privacy: образец CSV-значения не сохраняется в Control Plane (strip samples)", true, "sample отсутствует в объекте");
 
-  const goodTarget = { targetEntityType: "supplier" };
+  const goodTarget = { targetEntityType: "supplier", reason: "приёмка настройки" };
   const cases = [
-    ["несуществующая модель", { sourceObjectId: objId, targetEntityType: "ghosttype", mappings: [{ sourceColumn: "c_id", targetAttribute: "__externalId__" }] }],
+    ["несуществующая модель", { sourceObjectId: objId, targetEntityType: "ghosttype", reason: "приёмка настройки", mappings: [{ sourceColumn: "c_id", targetAttribute: "__externalId__" }] }],
     ["несуществующий source column", { sourceObjectId: objId, ...goodTarget, mappings: [{ sourceColumn: "nope", targetAttribute: "__externalId__" }] }],
     ["несуществующий target attribute", { sourceObjectId: objId, ...goodTarget, mappings: [{ sourceColumn: "c_id", targetAttribute: "__externalId__" }, { sourceColumn: "c_name", targetAttribute: "ghostAttr" }] }],
     ["недопустимое преобразование", { sourceObjectId: objId, ...goodTarget, mappings: [{ sourceColumn: "c_id", targetAttribute: "__externalId__", transform: "evilScript" }] }],
@@ -173,7 +173,7 @@ async function run() {
 
   // Materially-different retry with the same idempotency key on a mapping is a conflict.
   const mapKey = randomUUID();
-  const okMap = { sourceObjectId: objId, targetEntityType: "supplier", mappings: [{ sourceColumn: "c_id", targetAttribute: "__externalId__" }, { sourceColumn: "c_name", targetAttribute: "legalName", transform: "trim" }, { sourceColumn: "c_tax", targetAttribute: "taxId", transform: "trim" }] };
+  const okMap = { sourceObjectId: objId, targetEntityType: "supplier", reason: "приёмка настройки", mappings: [{ sourceColumn: "c_id", targetAttribute: "__externalId__" }, { sourceColumn: "c_name", targetAttribute: "legalName", transform: "trim" }, { sourceColumn: "c_tax", targetAttribute: "taxId", transform: "trim" }] };
   const m1 = await api(integ, "POST", "/mappings", okMap, mapKey);
   if (m1.status !== 202) fail(`valid mapping save -> ${m1.status}: ${JSON.stringify(m1.body)}`);
   // A DIFFERENT but still-valid body (upper vs trim) under the same key must conflict at the idempotency
@@ -211,6 +211,10 @@ async function run() {
     page.on("console", (m) => { if (m.type() === "error") consoleErrors.push(m.text()); });
     page.on("response", (r) => { const u = r.url(); if (u.startsWith(APP) && r.status() >= 400 && !u.includes("/mappings/active")) badResponses.push(`${r.status()} ${r.request().method()} ${u}`); });
     await login(page, "integration-user", "INTEGRATION_USER_PASSWORD");
+    // Integration specialist lands in their own workspace («Настройка данных»), not the steward overview.
+    for (let i = 0; i < 40 && !(await page.evaluate(() => window.location.hash)).startsWith("#/onboarding"); i++) await sleep(150);
+    if (!(await page.evaluate(() => window.location.hash)).startsWith("#/onboarding")) fail("integration specialist не попал в «Настройка данных» после входа");
+    check("integration specialist попадает в подходящее рабочее место (Настройка данных)", true, "landing -> #/onboarding");
 
     await page.getByRole("link", { name: "Источники", exact: true }).click();
     await page.waitForLoadState("networkidle");
@@ -218,6 +222,7 @@ async function run() {
 
     await page.getByRole("button", { name: "Создать источник", exact: true }).click();
     await page.getByLabel("Название *").fill("1С ERP");
+    await page.getByLabel("Причина настройки *").fill("приёмка: первичное подключение 1С ERP");
     await page.getByRole("button", { name: "Далее", exact: true }).click();
     check("создание источника «1С ERP»", true, "шаг 1 пройден");
 
@@ -226,6 +231,7 @@ async function run() {
     const colsText = await visibleText(page);
     if (!/external_id/.test(colsText) || !/legalName/.test(colsText) || !/taxId/.test(colsText)) fail("автоопределённые колонки не показаны");
     check("реальный CSV загружен, колонки обнаружены автоматически", true, "external_id/legalName/taxId");
+    await page.getByPlaceholder("Контрагенты").fill("Контрагенты");
     await page.getByRole("button", { name: "Далее", exact: true }).click();
 
     // Target type «Поставщик» (localized) from published models. Wait for the option to populate (models
@@ -312,6 +318,13 @@ async function run() {
     await page.getByRole("button", { name: "Найти", exact: true }).click();
     await page.getByText(new RegExp(supplierName), { exact: false }).first().waitFor({ timeout: 15000 });
     check("переход к созданной мастер-записи из результата загрузки", true, `«${supplierName}» найдена`);
+
+    // Source rows in «Источники» must be openable — a configured source is not a dead-end row.
+    await page.getByRole("link", { name: "Источники", exact: true }).click();
+    await page.waitForLoadState("networkidle");
+    await page.getByText("1С ERP", { exact: false }).first().click();
+    await page.getByText("Контрагенты", { exact: false }).first().waitFor({ timeout: 10000 });
+    check("строку источника можно открыть — виден его объект", true, "1С ERP → Контрагенты");
 
     // No raw UUID/JSON on the onboarding pages the user saw.
     const finalText = await visibleText(page);

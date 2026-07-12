@@ -443,6 +443,63 @@ PASS**; `full-gate` — **ALL QUALITY GATES PASSED (271s)**; чистая уст
 построению; `git diff --check` / no-secrets — чисто; скриншоты 1366×768 и 1920×1080. Статус: **READY FOR
 REVIEW**. Отдельный remediation-коммит поверх 0997c90, без push.
 
+## P3-I2-R2 — Source onboarding DB trust boundary & operator honesty (поверх 0e6f000)
+
+Независимый re-audit 0e6f000 дал **REJECT** (0e6f000 не пушим): валидация в контроллере не закрывала
+доверенную границу БД, SECURITY DEFINER-функции всё ещё принадлежали `postgres`, партия могла остаться
+открытой на частичном сбое, idempotency-ключи терялись при reload, причина операции была захардкожена, а
+заполненный upgrade и сквозной браузерный путь не были независимо воспроизведены. Remediation добавляет
+append-only миграцию **V0020** (`CREATE OR REPLACE` функций V0018/V0019 + `ALTER … OWNER`; V0001–V0019 не
+тронуты) и правит фронтенд/бэкенд. Статус **READY FOR REVIEW**.
+
+Finding → решение → negative evidence:
+1. **Доверенная граница БД** (прямой вызов под `app_runtime` принимал ghost-тип/несуществующие поля/
+   transform-shell — валидация жила только в контроллере) → новая SECURITY DEFINER
+   `mdm_api.validate_source_mapping`, вызываемая **внутри** `save_mapping_version` после
+   `assert_caller_identity`: проверяет опубликованную модель, колонки объекта, target ∈ атрибутов ∪
+   внешний ID, transform ∈ реестра, отсутствие дублей, наличие внешнего ID и обязательных атрибутов —
+   всё → **22023**. Evidence: db-probe BOUNDARY ghost model / ghost attribute / transform shell → 22023.
+2. **Least-privilege ownership** (новые функции принадлежали `postgres` → обход RLS суперпользователем) →
+   `ALTER FUNCTION … OWNER TO app_owner` для `validate_source_mapping`, `create_source_system`,
+   `create_source_object`, `save_mapping_version`, `activate_mapping_version` + явные GRANT. Evidence:
+   db-probe OWNER (функции исполняются как `app_owner`, RLS в силе); в staging `pg_proc.proowner =
+   app_owner` для всех трёх.
+3. **Терминальная партия без клиентской арифметики** (rejected считался вычитанием переданного числа;
+   партия могла остаться открытой) → `close` считает accepted из `source_record_version` и rejected из
+   `source_record_rejection` **на сервере**, submitted = accepted + rejected; клиент шлёт явные rejections
+   отдельным списком; при частичном сбое партия закрывается как `failed`. Evidence: acceptance «Завершена»,
+   всего 3 = принято 2 + отклонено 1, отклонённая строка (пустой внешний ID) учтена (rejected ≥ 1).
+4. **Устойчивость operation identity** (idempotency-ключи терялись при reload/навигации) → OpKeys
+   персистятся в `sessionStorage` (`loadOrCreateKeys`/`clearKeys`), переживают reload и уход со страницы,
+   очищаются при выходе из мастера и после успешной загрузки. Evidence: идемпотентные API-пробы (тот же
+   ключ → тот же id) + сквозной браузерный путь без дублей.
+5. **Структурно некорректный JSON** (SQL принимал колонку/маппинг не-объектом) → `create_source_object`
+   проверяет, что каждая колонка — объект с непустыми name/type; `validate_source_mapping` — что каждая
+   строка маппинга объект с валидными полями → **22023**. Evidence: db-probe BOUNDARY structural JSON / bad
+   column struct → 22023.
+6. **Причина операции вводится оператором** (была захардкожена) → шаг 1 мастера содержит обязательное поле
+   «Причина настройки *» (≥3 символов), причина протягивается во все мутации; бэкенд требует `reason`
+   (`@NotBlank`) на создании источника/объекта/маппинга, активации и партии. Evidence: acceptance
+   заполняет поле в браузере и передаёт reason во всех API-телах (иначе bean-validation → 400).
+7. **Заполненный upgrade доказан независимо** → db-probe UPGRADE засевает конфигурацию Control Plane на
+   схеме V0018, затем применяет V0019+V0020 и проверяет, что строки `source_system` сохранились и
+   `validate_source_mapping` присутствует. Evidence: db-probe UPGRADE PASS (source_system rows 1==1).
+8. **Сквозной браузерный путь воспроизведён** (ранее integration specialist попадал на обзор стюарда, а
+   строки источников не открывались) → post-auth effect уводит носителя `mdm:configure` на `#/onboarding`;
+   строки списка источников кликабельны и открывают `SourceDetail` с объектами. Evidence: acceptance
+   landing → `#/onboarding`; клик по «1С ERP» → виден объект «Контрагенты»; скриншоты 1366×768 и 1920×1080.
+
+Подтверждено ранее (R1) и сохранено: подделка session-принципала переданным actor ID → **42501**;
+образцы CSV не попадают в Control Plane/audit/outbox.
+
+Проверки: frontend typecheck ✓; backend build+тесты ✓ (в full-gate); **`tools/onboarding-db-probes.mjs`** —
+**ALL PASS** (identity / owner / privacy×3 / boundary×5 / immutability×2 / status / idempotency /
+concurrency / upgrade); `staging-onboarding-acceptance` — **25/25 PASS**; `staging-ui-acceptance` (steward
+регресс) — **18/18 PASS**; `staging-acceptance` — **7/7 PASS**; `full-gate` — **ALL QUALITY GATES PASSED
+(270s)** (включая DATABASE-гейт: checksums для V0019/V0020 совпадают, чистая установка V1–V20); `git diff
+--check` / no-secrets — чисто; скриншоты 1366×768 и 1920×1080. Статус: **READY FOR REVIEW** (не ACCEPT —
+самоотчёт не заменяет независимый аудит). Отдельный remediation-коммит поверх 0e6f000, без push.
+
 ## Следующая итерация: P2-I4 (operations readiness)
 
 Метрики, логи, алерты, backup/restore и проверенные runbooks.

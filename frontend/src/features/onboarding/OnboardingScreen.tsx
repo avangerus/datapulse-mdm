@@ -9,6 +9,7 @@ import type {
   IngestionBatch,
   MappingRow,
   ModelDefinition,
+  SourceObjectPage,
   SourceSystemPage,
 } from "../../shared/api-types";
 import { useApiQuery } from "../../shared/use-api";
@@ -62,8 +63,32 @@ function freshKeys(): OpKeys {
   };
 }
 
+// Persist the operation keys for the current wizard run in sessionStorage, so a page reload or a
+// navigation away-and-back keeps the SAME keys — a retry then dedupes on the server instead of creating
+// a second source/object/mapping/batch. Cleared when the run finishes or is abandoned.
+const KEYS_STORAGE = "datapulse.onboarding.keys";
+function loadOrCreateKeys(): OpKeys {
+  try {
+    const raw = window.sessionStorage.getItem(KEYS_STORAGE);
+    if (raw !== null) {
+      const parsed = JSON.parse(raw) as Partial<OpKeys>;
+      const ids = ["source", "object", "mapping", "activate", "batch", "bulk", "close"] as const;
+      if (ids.every((id) => typeof parsed[id] === "string")) return parsed as OpKeys;
+    }
+  } catch {
+    /* fall through to a fresh set */
+  }
+  const keys = freshKeys();
+  window.sessionStorage.setItem(KEYS_STORAGE, JSON.stringify(keys));
+  return keys;
+}
+function clearKeys(): void {
+  window.sessionStorage.removeItem(KEYS_STORAGE);
+}
+
 type WizardState = {
   keys: OpKeys;
+  reason: string;
   name: string;
   description: string;
   connectionType: ConnectionType;
@@ -84,6 +109,7 @@ type WizardState = {
 
 const EMPTY: WizardState = {
   keys: freshKeys(),
+  reason: "",
   name: "",
   description: "",
   connectionType: "csv-file",
@@ -101,8 +127,10 @@ const EMPTY: WizardState = {
   rejectedCount: 0,
 };
 
+type View = Readonly<{ kind: "list" } | { kind: "wizard" } | { kind: "detail"; id: string; name: string }>;
+
 export function OnboardingScreen(_props: OnboardingScreenProps) {
-  const [mode, setMode] = useState<"list" | "wizard">("list");
+  const [view, setView] = useState<View>({ kind: "list" });
 
   return (
     <div>
@@ -115,18 +143,20 @@ export function OnboardingScreen(_props: OnboardingScreenProps) {
             Это административный раздел — обычному специалисту по данным он не нужен.
           </p>
         </div>
-        {mode === "list" ? (
-          <button className="dp-button" type="button" onClick={() => setMode("wizard")}>
+        {view.kind === "list" ? (
+          <button className="dp-button" type="button" onClick={() => setView({ kind: "wizard" })}>
             Создать источник
           </button>
         ) : null}
       </div>
-      {mode === "list" ? <SourcesList /> : <Wizard onExit={() => setMode("list")} />}
+      {view.kind === "list" ? <SourcesList onOpen={(id, name) => setView({ kind: "detail", id, name })} /> : null}
+      {view.kind === "wizard" ? <Wizard onExit={() => setView({ kind: "list" })} /> : null}
+      {view.kind === "detail" ? <SourceDetail id={view.id} name={view.name} onBack={() => setView({ kind: "list" })} /> : null}
     </div>
   );
 }
 
-function SourcesList() {
+function SourcesList(props: Readonly<{ onOpen: (id: string, name: string) => void }>) {
   const query = useApiQuery(() => invoke<SourceSystemPage>("listSourceSystems", readContext(), {}), []);
   return (
     <Panel>
@@ -150,7 +180,7 @@ function SourcesList() {
                 </thead>
                 <tbody>
                   {page.items.map((item) => (
-                    <tr key={item.id}>
+                    <tr key={item.id} className="clickable" onClick={() => props.onOpen(item.id, item.name)}>
                       <td>
                         <b>{item.name}</b>
                         <small className="dp-source-chip" style={{ display: "block" }}>код {item.code}</small>
@@ -174,8 +204,51 @@ function SourcesList() {
   );
 }
 
+function SourceDetail(props: Readonly<{ id: string; name: string; onBack: () => void }>) {
+  const objects = useApiQuery(
+    () => invoke<SourceObjectPage>("listSourceObjects", readContext(), { params: { sourceSystemId: props.id } }),
+    [props.id],
+  );
+  return (
+    <div>
+      <div className="dp-actions" style={{ marginTop: 0, marginBottom: 12 }}>
+        <button className="dp-button secondary" type="button" onClick={props.onBack}>← К источникам</button>
+      </div>
+      <Panel title={`Источник: ${props.name}`}>
+        <p className="dp-caption">Объекты источника (например, файлы или ресурсы) и обнаруженные в них колонки.</p>
+        <QueryView state={objects.state}>
+          {(page) =>
+            page.items.length === 0 ? (
+              <EmptyState title="Объектов пока нет" message="Добавьте объект источника через мастер создания." />
+            ) : (
+              <div className="dp-table-scroll">
+                <table className="dp-table">
+                  <thead><tr><th>Объект</th><th>Колонки</th><th>Создан</th></tr></thead>
+                  <tbody>
+                    {page.items.map((object) => (
+                      <tr key={object.id}>
+                        <td>{object.name}</td>
+                        <td>{object.columns.map((column) => column.name).join(", ")}</td>
+                        <td>{new Date(object.createdAt).toLocaleString("ru-RU")}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )
+          }
+        </QueryView>
+      </Panel>
+    </div>
+  );
+}
+
 function Wizard(props: Readonly<{ onExit: () => void }>) {
-  const [state, setState] = useState<WizardState>(() => ({ ...EMPTY, keys: freshKeys() }));
+  const [state, setState] = useState<WizardState>(() => ({ ...EMPTY, keys: loadOrCreateKeys() }));
+  function exit() {
+    clearKeys();
+    props.onExit();
+  }
   const [step, setStep] = useState<Step>(1);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -190,10 +263,11 @@ function Wizard(props: Readonly<{ onExit: () => void }>) {
   async function submitSource() {
     setError("");
     if (state.name.trim() === "") return fail("Укажите название источника");
+    if (state.reason.trim().length < 3) return fail("Укажите причину настройки (не менее 3 символов)");
     setBusy(true);
     try {
       const created = await invoke<AcceptedCommand>("createSourceSystem", mutationContextWithKey(state.keys.source), {
-        body: { name: state.name, description: state.description, connectionType: state.connectionType },
+        body: { name: state.name, description: state.description, connectionType: state.connectionType, reason: state.reason },
       });
       const list = await invoke<SourceSystemPage>("listSourceSystems", readContext(), {});
       const mine = list.items.find((item) => item.id === created.commandId);
@@ -233,6 +307,7 @@ function Wizard(props: Readonly<{ onExit: () => void }>) {
           // are never stored in the Control Plane.
           name: state.objectName,
           columns: state.columnDrafts.map((column) => ({ name: column.name, type: column.type })),
+          reason: state.reason,
         },
       });
       patch({ sourceObjectId: created.commandId });
@@ -269,10 +344,11 @@ function Wizard(props: Readonly<{ onExit: () => void }>) {
     setBusy(true);
     try {
       const saved = await invoke<AcceptedCommand>("saveMapping", mutationContextWithKey(state.keys.mapping), {
-        body: { sourceObjectId: state.sourceObjectId, targetEntityType: state.targetType, mappings: state.rows },
+        body: { sourceObjectId: state.sourceObjectId, targetEntityType: state.targetType, mappings: state.rows, reason: state.reason },
       });
       await invoke<AcceptedCommand>("activateMapping", mutationContextWithKey(state.keys.activate), {
         params: { mappingVersionId: saved.commandId },
+        body: { reason: state.reason },
       });
       patch({ mappingVersionId: saved.commandId });
       setBusy(false);
@@ -288,12 +364,14 @@ function Wizard(props: Readonly<{ onExit: () => void }>) {
     setError("");
     if (state.parsed === undefined) return;
     setBusy(true);
+    const built = state.parsed.rows
+      .map((row) => rowValues(state.parsed!.columns, row))
+      .map((values) => buildRecord(values, state.rows, state.attributes));
+    const ready = built.filter((record) => record.status !== "rejected");
+    const dropped = built.filter((record) => record.status === "rejected");
+    const submittedTotal = built.length;
+    let createdBatchId = "";
     try {
-      const built = state.parsed.rows
-        .map((row) => rowValues(state.parsed!.columns, row))
-        .map((values) => buildRecord(values, state.rows, state.attributes));
-      const ready = built.filter((record) => record.status !== "rejected");
-      const submittedTotal = built.length;
       const records = await Promise.all(
         ready.map(async (record) => ({
           sourceSystem: state.sourceCode,
@@ -304,21 +382,42 @@ function Wizard(props: Readonly<{ onExit: () => void }>) {
           checksum: await checksumOf(record.payload),
         })),
       );
+      // Client-rejected rows are sent as EXPLICIT rejections so the server records and counts them — the
+      // batch's rejected total is server-authoritative, not derived from a client number.
+      const rejections = dropped.map((record) => ({
+        sourceSystem: state.sourceCode,
+        sourceEntityType: state.targetType,
+        externalId: record.externalId === "" ? undefined : record.externalId,
+        errorCode: "mapping-rejected",
+        errorMessage: record.fieldErrors[0]?.message ?? "строка не прошла проверку сопоставления",
+      }));
       const batch = await invoke<AcceptedCommand>("createIngestionBatch", mutationContextWithKey(state.keys.batch), {
-        body: { sourceSystem: state.sourceCode, expectedRecordCount: submittedTotal },
+        body: { sourceSystem: state.sourceCode, expectedRecordCount: submittedTotal, reason: state.reason },
       });
+      createdBatchId = batch.commandId;
       await invoke<AcceptedCommand>("appendSourceRecordsBulk", mutationContextWithKey(state.keys.bulk), {
-        body: { batchId: batch.commandId, records },
+        body: { batchId: batch.commandId, records, rejections },
       });
-      // Close the batch to a terminal, consistent state; the server counts accepted itself and derives
-      // rejected from the submitted total, so accepted + rejected == submitted.
+      // Close to a terminal, consistent state; the server counts accepted and rejected itself.
       await invoke<AcceptedCommand>("closeIngestionBatch", mutationContextWithKey(state.keys.close), {
         params: { batchId: batch.commandId },
-        body: { submittedCount: submittedTotal },
+        body: { status: "closed", reason: state.reason },
       });
-      patch({ batchId: batch.commandId, submittedCount: submittedTotal, rejectedCount: submittedTotal - ready.length });
+      patch({ batchId: batch.commandId, submittedCount: submittedTotal, rejectedCount: dropped.length });
+      clearKeys();
       setBusy(false);
     } catch (exception) {
+      // Never leave the batch open on a partial failure — close it as failed (best effort).
+      if (createdBatchId !== "") {
+        try {
+          await invoke<AcceptedCommand>("closeIngestionBatch", mutationContextWithKey(state.keys.close), {
+            params: { batchId: createdBatchId },
+            body: { status: "failed", reason: state.reason },
+          });
+        } catch {
+          /* best effort */
+        }
+      }
       fail(messageOf(exception));
     }
   }
@@ -350,8 +449,16 @@ function Wizard(props: Readonly<{ onExit: () => void }>) {
               </select>
             </Field>
           </div>
+          <Field label="Причина настройки *">
+            <input
+              value={state.reason}
+              placeholder="Например: первичное подключение 1С ERP"
+              onChange={(event) => patch({ reason: event.target.value })}
+            />
+            <span className="dp-field-hint">Причина сохраняется в истории для всех операций этой настройки.</span>
+          </Field>
           <div className="dp-actions">
-            <button className="dp-button secondary" type="button" onClick={props.onExit}>Отмена</button>
+            <button className="dp-button secondary" type="button" onClick={exit}>Отмена</button>
             <button className="dp-button" type="button" disabled={busy} onClick={submitSource}>Далее</button>
           </div>
         </div>

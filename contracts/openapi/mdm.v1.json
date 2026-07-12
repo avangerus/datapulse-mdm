@@ -118,8 +118,11 @@
           "content": { "application/json": { "schema": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["submittedCount"],
-            "properties": { "submittedCount": { "type": "integer", "minimum": 0 } }
+            "required": ["reason"],
+            "properties": {
+              "status": { "type": "string", "enum": ["closed", "failed"] },
+              "reason": { "type": "string", "minLength": 3, "maxLength": 2000 }
+            }
           } } }
         },
         "responses": {
@@ -851,11 +854,12 @@
           "content": { "application/json": { "schema": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["name", "connectionType"],
+            "required": ["name", "connectionType", "reason"],
             "properties": {
               "name": { "type": "string", "minLength": 1, "maxLength": 200 },
               "description": { "type": "string", "maxLength": 2000 },
-              "connectionType": { "type": "string", "enum": ["csv-file", "rest-api"] }
+              "connectionType": { "type": "string", "enum": ["csv-file", "rest-api"] },
+              "reason": { "type": "string", "minLength": 3, "maxLength": 2000 }
             }
           } } }
         },
@@ -903,10 +907,11 @@
           "content": { "application/json": { "schema": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["name", "columns"],
+            "required": ["name", "columns", "reason"],
             "properties": {
               "name": { "type": "string", "minLength": 1, "maxLength": 200 },
-              "columns": { "type": "array", "minItems": 1, "items": { "type": "object" } }
+              "columns": { "type": "array", "minItems": 1, "items": { "type": "object" } },
+              "reason": { "type": "string", "minLength": 3, "maxLength": 2000 }
             }
           } } }
         },
@@ -937,11 +942,12 @@
           "content": { "application/json": { "schema": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["sourceObjectId", "targetEntityType", "mappings"],
+            "required": ["sourceObjectId", "targetEntityType", "mappings", "reason"],
             "properties": {
               "sourceObjectId": { "$ref": "#/components/schemas/Uuid" },
               "targetEntityType": { "$ref": "#/components/schemas/Identifier" },
-              "mappings": { "type": "array", "minItems": 1, "items": { "type": "object" } }
+              "mappings": { "type": "array", "minItems": 1, "items": { "type": "object" } },
+              "reason": { "type": "string", "minLength": 3, "maxLength": 2000 }
             }
           } } }
         },
@@ -987,6 +993,15 @@
           { "$ref": "#/components/parameters/IdempotencyKey" },
           { "$ref": "#/components/parameters/CorrelationId" }
         ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["reason"],
+            "properties": { "reason": { "type": "string", "minLength": 3, "maxLength": 2000 } }
+          } } }
+        },
         "responses": {
           "202": { "description": "Accepted", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AcceptedCommand" } } } },
           "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
@@ -1054,16 +1069,33 @@
             "minItems": 1,
             "maxItems": 500,
             "items": { "$ref": "#/components/schemas/AppendSourceRecord" }
+          },
+          "rejections": {
+            "type": "array",
+            "maxItems": 500,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["sourceSystem", "sourceEntityType", "errorCode", "errorMessage"],
+              "properties": {
+                "sourceSystem": { "$ref": "#/components/schemas/Identifier" },
+                "sourceEntityType": { "$ref": "#/components/schemas/Identifier" },
+                "externalId": { "type": "string", "maxLength": 255 },
+                "errorCode": { "type": "string", "maxLength": 100 },
+                "errorMessage": { "type": "string", "maxLength": 2000 }
+              }
+            }
           }
         }
       },
       "CreateIngestionBatch": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["sourceSystem"],
+        "required": ["sourceSystem", "reason"],
         "properties": {
           "sourceSystem": { "$ref": "#/components/schemas/Identifier" },
-          "expectedRecordCount": { "type": "integer", "minimum": 0 }
+          "expectedRecordCount": { "type": "integer", "minimum": 0 },
+          "reason": { "type": "string", "minLength": 3, "maxLength": 2000 }
         }
       },
       "IngestionBatch": {
