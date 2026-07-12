@@ -1,7 +1,7 @@
 import type { Route } from "../../platform/router";
 import { navigate } from "../../platform/router";
 import { invoke } from "../../platform/http";
-import { readContext } from "../../platform/session";
+import { canConfigureSources, readContext } from "../../platform/session";
 import type { ChangeRequestPage, MatchCasePage, ModelPage } from "../../shared/api-types";
 import { useApiQuery } from "../../shared/use-api";
 import type { QueryState } from "../../shared/use-api";
@@ -47,6 +47,17 @@ export function OverviewScreen(_props: OverviewScreenProps) {
           Найти поставщика
         </button>
       </div>
+
+      {canConfigureSources() ? (
+        <div className="dp-scope-chip">
+          <span>
+            Вы отвечаете за <b>настройку данных</b>: подключение источников, сопоставление полей и загрузку.
+          </span>
+          <button className="dp-button" type="button" onClick={() => navigate("/onboarding")}>
+            Перейти к настройке данных
+          </button>
+        </div>
+      ) : null}
 
       <div className="dp-hero">
         <div className="dp-eyebrow">Что требует внимания</div>

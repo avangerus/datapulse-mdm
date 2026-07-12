@@ -19,6 +19,8 @@ public interface SourceConfigReadPort {
 
     List<SourceObjectView> listSourceObjects(TenantId tenantId, UUID sourceSystemId);
 
+    Optional<SourceObjectView> sourceObject(TenantId tenantId, UUID id);
+
     List<MappingView> listMappings(TenantId tenantId);
 
     Optional<MappingVersionView> mappingVersion(TenantId tenantId, UUID mappingVersionId);

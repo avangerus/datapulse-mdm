@@ -2,7 +2,7 @@ import { useState } from "react";
 import type { Route } from "../../platform/router";
 import { navigate } from "../../platform/router";
 import { invoke } from "../../platform/http";
-import { mutationContext, readContext } from "../../platform/session";
+import { mutationContextWithKey, readContext } from "../../platform/session";
 import type {
   AcceptedCommand,
   ConnectionType,
@@ -37,7 +37,33 @@ const CONNECTION_LABELS: Record<ConnectionType, string> = {
 
 type Step = 1 | 2 | 3 | 4 | 5;
 
+// One stable idempotency key per logical operation, generated once per wizard run. A user/network retry
+// of the same step reuses its key, so the server dedupes instead of creating a second source/object/
+// mapping/batch.
+type OpKeys = Readonly<{
+  source: string;
+  object: string;
+  mapping: string;
+  activate: string;
+  batch: string;
+  bulk: string;
+  close: string;
+}>;
+
+function freshKeys(): OpKeys {
+  return {
+    source: crypto.randomUUID(),
+    object: crypto.randomUUID(),
+    mapping: crypto.randomUUID(),
+    activate: crypto.randomUUID(),
+    batch: crypto.randomUUID(),
+    bulk: crypto.randomUUID(),
+    close: crypto.randomUUID(),
+  };
+}
+
 type WizardState = {
+  keys: OpKeys;
   name: string;
   description: string;
   connectionType: ConnectionType;
@@ -57,6 +83,7 @@ type WizardState = {
 };
 
 const EMPTY: WizardState = {
+  keys: freshKeys(),
   name: "",
   description: "",
   connectionType: "csv-file",
@@ -84,7 +111,7 @@ export function OnboardingScreen(_props: OnboardingScreenProps) {
           <div className="dp-eyebrow">Настройка данных</div>
           <h1>Источники</h1>
           <p>
-            Подключение источников, сопоставление их полей с типами MDM и загрузка данных в общий конвейер.
+            Подключение источников, сопоставление их полей с типами мастер-данных и загрузка данных в систему.
             Это административный раздел — обычному специалисту по данным он не нужен.
           </p>
         </div>
@@ -124,7 +151,10 @@ function SourcesList() {
                 <tbody>
                   {page.items.map((item) => (
                     <tr key={item.id}>
-                      <td>{item.name}</td>
+                      <td>
+                        <b>{item.name}</b>
+                        <small className="dp-source-chip" style={{ display: "block" }}>код {item.code}</small>
+                      </td>
                       <td>{CONNECTION_LABELS[item.connectionType] ?? item.connectionType}</td>
                       <td>
                         <Badge tone={item.status === "active" ? "ok" : "warn"}>
@@ -145,7 +175,7 @@ function SourcesList() {
 }
 
 function Wizard(props: Readonly<{ onExit: () => void }>) {
-  const [state, setState] = useState<WizardState>(EMPTY);
+  const [state, setState] = useState<WizardState>(() => ({ ...EMPTY, keys: freshKeys() }));
   const [step, setStep] = useState<Step>(1);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -162,7 +192,7 @@ function Wizard(props: Readonly<{ onExit: () => void }>) {
     if (state.name.trim() === "") return fail("Укажите название источника");
     setBusy(true);
     try {
-      const created = await invoke<AcceptedCommand>("createSourceSystem", mutationContext(), {
+      const created = await invoke<AcceptedCommand>("createSourceSystem", mutationContextWithKey(state.keys.source), {
         body: { name: state.name, description: state.description, connectionType: state.connectionType },
       });
       const list = await invoke<SourceSystemPage>("listSourceSystems", readContext(), {});
@@ -196,11 +226,13 @@ function Wizard(props: Readonly<{ onExit: () => void }>) {
     if (state.objectName.trim() === "") return fail("Укажите название объекта источника");
     setBusy(true);
     try {
-      const created = await invoke<AcceptedCommand>("createSourceObject", mutationContext(), {
+      const created = await invoke<AcceptedCommand>("createSourceObject", mutationContextWithKey(state.keys.object), {
         params: { sourceSystemId: state.sourceSystemId },
         body: {
+          // Only structural metadata (name/type) is sent — sample CSV cell values stay in the browser and
+          // are never stored in the Control Plane.
           name: state.objectName,
-          columns: state.columnDrafts.map((column) => ({ name: column.name, type: column.type, samples: column.samples })),
+          columns: state.columnDrafts.map((column) => ({ name: column.name, type: column.type })),
         },
       });
       patch({ sourceObjectId: created.commandId });
@@ -236,10 +268,10 @@ function Wizard(props: Readonly<{ onExit: () => void }>) {
     setError("");
     setBusy(true);
     try {
-      const saved = await invoke<AcceptedCommand>("saveMapping", mutationContext(), {
+      const saved = await invoke<AcceptedCommand>("saveMapping", mutationContextWithKey(state.keys.mapping), {
         body: { sourceObjectId: state.sourceObjectId, targetEntityType: state.targetType, mappings: state.rows },
       });
-      await invoke<AcceptedCommand>("activateMapping", mutationContext(), {
+      await invoke<AcceptedCommand>("activateMapping", mutationContextWithKey(state.keys.activate), {
         params: { mappingVersionId: saved.commandId },
       });
       patch({ mappingVersionId: saved.commandId });
@@ -261,7 +293,7 @@ function Wizard(props: Readonly<{ onExit: () => void }>) {
         .map((row) => rowValues(state.parsed!.columns, row))
         .map((values) => buildRecord(values, state.rows, state.attributes));
       const ready = built.filter((record) => record.status !== "rejected");
-      const rejectedCount = built.length - ready.length;
+      const submittedTotal = built.length;
       const records = await Promise.all(
         ready.map(async (record) => ({
           sourceSystem: state.sourceCode,
@@ -272,13 +304,19 @@ function Wizard(props: Readonly<{ onExit: () => void }>) {
           checksum: await checksumOf(record.payload),
         })),
       );
-      const batch = await invoke<AcceptedCommand>("createIngestionBatch", mutationContext(), {
-        body: { sourceSystem: state.sourceCode, expectedRecordCount: records.length },
+      const batch = await invoke<AcceptedCommand>("createIngestionBatch", mutationContextWithKey(state.keys.batch), {
+        body: { sourceSystem: state.sourceCode, expectedRecordCount: submittedTotal },
       });
-      await invoke<AcceptedCommand>("appendSourceRecordsBulk", mutationContext(), {
+      await invoke<AcceptedCommand>("appendSourceRecordsBulk", mutationContextWithKey(state.keys.bulk), {
         body: { batchId: batch.commandId, records },
       });
-      patch({ batchId: batch.commandId, submittedCount: records.length, rejectedCount });
+      // Close the batch to a terminal, consistent state; the server counts accepted itself and derives
+      // rejected from the submitted total, so accepted + rejected == submitted.
+      await invoke<AcceptedCommand>("closeIngestionBatch", mutationContextWithKey(state.keys.close), {
+        params: { batchId: batch.commandId },
+        body: { submittedCount: submittedTotal },
+      });
+      patch({ batchId: batch.commandId, submittedCount: submittedTotal, rejectedCount: submittedTotal - ready.length });
       setBusy(false);
     } catch (exception) {
       fail(messageOf(exception));
@@ -521,7 +559,7 @@ function DryRun(props: Readonly<{ state: WizardState }>) {
       {open ? (
         <div className="dp-table-scroll">
           <table className="dp-table">
-            <thead><tr><th>Строка</th><th>Внешний ID</th><th>Канонический результат</th><th>Статус</th></tr></thead>
+            <thead><tr><th>Строка</th><th>Внешний ID</th><th>Итоговое значение</th><th>Статус</th></tr></thead>
             <tbody>
               {records.slice(0, 15).map((record, index) => (
                 <tr key={index}>
@@ -548,7 +586,7 @@ function LoadStep(props: Readonly<{ state: WizardState; busy: boolean; onRun: ()
 
   return (
     <div>
-      <p className="dp-field-hint">Сопоставление активировано. Запустите загрузку — записи пройдут через реальный конвейер (сопоставление и расчёт мастер-записей).</p>
+      <p className="dp-field-hint">Сопоставление активировано. Запустите загрузку — записи пройдут обработку (поиск дублей и расчёт мастер-записей).</p>
       {state.batchId === "" ? (
         <div className="dp-actions">
           <button className="dp-button" type="button" disabled={props.busy} onClick={props.onRun}>Запустить загрузку</button>
@@ -559,16 +597,19 @@ function LoadStep(props: Readonly<{ state: WizardState; busy: boolean; onRun: ()
             <span className="dp-task-icon ok" aria-hidden="true">✓</span>
             <div>
               <b>Загрузка запущена</b>
-              <small>Партия создана; данные обрабатываются конвейером. Мастер-записи появляются после сопоставления.</small>
+              <small>Партия создана; данные обрабатываются. Мастер-записи появляются после поиска дублей.</small>
             </div>
           </div>
-          <div className="dp-metrics">
-            <Metric value={String(state.submittedCount)} label="Отправлено в конвейер" />
-            <Metric value={String(state.rejectedCount)} label="Отклонено при проверке" />
-            <QueryView state={batchQuery.state}>
-              {(batch) => <Metric value={batch === null ? "—" : batch.status === "open" ? "Обрабатывается" : batch.status} label="Партия" />}
-            </QueryView>
-          </div>
+          <QueryView state={batchQuery.state}>
+            {(batch) => (
+              <div className="dp-metrics">
+                <Metric value={String(batch === null ? state.submittedCount : batch.submittedCount)} label="Всего строк" />
+                <Metric value={String(batch === null ? state.submittedCount - state.rejectedCount : batch.acceptedCount)} label="Принято" />
+                <Metric value={String(batch === null ? state.rejectedCount : batch.rejectedCount)} label="Отклонено" />
+                <Metric value={batch === null ? "—" : batch.status === "closed" ? "Завершена" : batch.status} label="Партия" />
+              </div>
+            )}
+          </QueryView>
           <div className="dp-actions">
             <button className="dp-button" type="button" onClick={() => navigate("/entities")}>Открыть мастер-записи</button>
             <button className="dp-button secondary" type="button" onClick={() => batchQuery.reload()}>Обновить результат</button>
