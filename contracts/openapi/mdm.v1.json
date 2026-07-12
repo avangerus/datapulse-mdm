@@ -1385,6 +1385,8 @@
           "manualOverride": { "type": "boolean", "default": false },
           "selectedAt": { "type": "string", "format": "date-time" },
           "selectedValue": {},
+          "sourceSystem": { "type": "string" },
+          "sourceExternalId": { "type": "string" },
           "alternatives": {
             "type": "array",
             "items": { "$ref": "#/components/schemas/AttributeAlternative" }

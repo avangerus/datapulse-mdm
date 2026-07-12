@@ -5,7 +5,7 @@ import { invoke, invokeWithMeta } from "../../platform/http";
 import { readContext } from "../../platform/session";
 import type { ChangeRequestPage, GoldenRecord } from "../../shared/api-types";
 import { useApiQuery } from "../../shared/use-api";
-import { label } from "../../shared/i18n";
+import { entityTypeLabel, label } from "../../shared/i18n";
 import { Badge, EmptyState, Panel, QueryView, TechnicalDetails, statusTone } from "../../shared/ui/primitives";
 import { formatDateTime, formatPercent, formatValue, humanActor } from "../../shared/format";
 import { AttributeTable } from "./AttributeTable";
@@ -100,7 +100,7 @@ function GoldenRecordScreenBody(props: BodyProps) {
                       <div className="dp-entity-sub">
                         {taxId === undefined ? null : <span>ИНН {taxId}</span>}
                         <span>·</span>
-                        <span>Тип: {golden.entityType}</span>
+                        <span>{entityTypeLabel(golden.entityType)}</span>
                         <span>·</span>
                         <Badge tone={statusTone(golden.lifecycleState)}>
                           {label("lifecycleState", golden.lifecycleState)}
@@ -138,22 +138,17 @@ function GoldenRecordScreenBody(props: BodyProps) {
               </Panel>
 
               {tab === "overview" ? (
-                <Panel title="Golden Record">
+                <Panel title="Эталонная запись">
                   <div className="dp-golden-banner">
                     <span className="dp-task-icon ok" aria-hidden="true">
                       ✓
                     </span>
                     <div>
-                      <b>Эталонная запись рассчитана по правилам отбора (survivorship)</b>
-                      <small>Для каждого значения показаны правило отбора и достоверность.</small>
+                      <b>Единая проверенная запись собрана из данных источников</b>
+                      <small>Для каждого значения показано, из какой системы оно взято и по какому правилу выбрано.</small>
                     </div>
                   </div>
                   <AttributeTable provenance={golden.provenance} payload={golden.payload} />
-                  <p className="dp-caption">
-                    Система-источник для конкретного значения по названию пока недоступна без отдельного API
-                    (provenance хранит версию исходной записи, но не её систему). Список связанных систем — во
-                    вкладке «Исходные записи».
-                  </p>
                 </Panel>
               ) : null}
 
@@ -166,14 +161,21 @@ function GoldenRecordScreenBody(props: BodyProps) {
               ) : null}
 
               {tab === "duplicates" ? (
-                <Panel title="Дубли">
-                  <EmptyState
-                    title="Дубли по конкретной записи открываются в общей очереди"
-                    message="Отдельного API «дубли этой записи» нет; кандидаты в дубликаты разбираются в общем разделе «Проверка дублей»."
-                    hint="Там доступны сравнение записей, объяснение правил и итоговая схожесть."
-                    actionHref="#/duplicates"
-                    actionLabel="Перейти к проверке дублей"
-                  />
+                <Panel title="Возможные дубли">
+                  <p className="dp-caption">
+                    Кандидаты в дубликаты по типу «{entityTypeLabel(golden.entityType)}» разбираются в очереди
+                    «Проверка дублей»: там видно сравнение записей, понятное объяснение совпадения и предполагаемый
+                    результат объединения.
+                  </p>
+                  <div className="dp-actions">
+                    <button
+                      className="dp-button"
+                      type="button"
+                      onClick={() => navigate(`/duplicates?entityType=${encodeURIComponent(golden.entityType)}`)}
+                    >
+                      Открыть очередь дублей по этому типу
+                    </button>
+                  </div>
                 </Panel>
               ) : null}
 
@@ -254,7 +256,7 @@ function GoldenRecordScreenBody(props: BodyProps) {
                   />
 
                   <details className="dp-tech">
-                    <summary>Действия с жизненным циклом и ручные фиксации (для стюарда)</summary>
+                    <summary>Действия с жизненным циклом и ручные фиксации (для ответственного за данные)</summary>
                     <LifecycleActions
                       entityType={props.entityType}
                       entityId={props.entityId}
@@ -265,6 +267,7 @@ function GoldenRecordScreenBody(props: BodyProps) {
                     <OverridesPanel
                       entityType={props.entityType}
                       entityId={props.entityId}
+                      payload={golden.payload}
                       onChanged={goldenQuery.reload}
                     />
                   </details>

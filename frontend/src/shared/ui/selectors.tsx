@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 import { useModels } from "../use-models";
-import { label } from "../i18n";
+import { entityTypeLabel, label } from "../i18n";
 
 // Entity-type <select> populated from GET /models. No модель id is ever hand-typed.
 // When `autoSelect` is on (default) and no value is set yet, the first published model
@@ -37,7 +37,7 @@ export function EntityTypeSelect(
       {props.includeAny ? <option value="">любой</option> : props.value === "" ? <option value="">—</option> : null}
       {models.map((model) => (
         <option key={model.modelId} value={model.modelId}>
-          {model.modelId}
+          {entityTypeLabel(model.modelId)}
           {model.status === "published" ? "" : ` (${label("modelStatus", model.status)})`}
         </option>
       ))}

@@ -25,7 +25,7 @@ export function SourcesPanel(props: SourcesPanelProps) {
   const mutation = useApiMutation((sourceRecordId: string) =>
     invoke<AcceptedCommand>("unmergeEntity", mutationContext(), {
       params: { entityType: props.entityType, entityId: props.entityId },
-      body: { sourceRecordIds: [sourceRecordId], reason: "Отделено стюардом из карточки" },
+      body: { sourceRecordIds: [sourceRecordId], reason: "Отделено ответственным за данные из карточки" },
     }),
   );
 

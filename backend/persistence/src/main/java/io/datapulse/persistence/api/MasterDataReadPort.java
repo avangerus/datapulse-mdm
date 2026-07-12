@@ -58,7 +58,9 @@ public interface MasterDataReadPort {
             String selectionRuleId,
             BigDecimal confidence,
             boolean manualOverride,
-            Instant selectedAt
+            Instant selectedAt,
+            String sourceSystem,
+            String sourceExternalId
     ) {
     }
 

@@ -215,7 +215,9 @@ public class MasterDataController {
                 view.confidence(),
                 view.manualOverride(),
                 view.selectedAt(),
-                view.selectedValue()
+                view.selectedValue(),
+                view.sourceSystem(),
+                view.sourceExternalId()
         );
     }
 
@@ -288,7 +290,9 @@ public class MasterDataController {
             BigDecimal confidence,
             boolean manualOverride,
             Instant selectedAt,
-            Object selectedValue
+            Object selectedValue,
+            String sourceSystem,
+            String sourceExternalId
     ) {
     }
 

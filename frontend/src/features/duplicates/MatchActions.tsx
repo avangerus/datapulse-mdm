@@ -13,7 +13,7 @@ export type MatchActionsProps = Readonly<{
 type ActionKind = "merge" | "no-match" | "cannot-link" | "defer";
 
 const CONFIRM: Readonly<Record<ActionKind, string | undefined>> = {
-  merge: "Записи будут объединены в один кластер, Golden Record пересчитается. Исходные записи сохранятся, но связь можно будет разорвать только вручную.",
+  merge: "Записи будут объединены в один кластер, эталонная запись пересчитается. Исходные записи сохранятся, но связь можно будет разорвать только вручную.",
   "cannot-link": "Эти записи больше никогда не будут предлагаться как дубли друг друга. Отменить запрет можно только вручную.",
   "no-match": undefined,
   defer: undefined,

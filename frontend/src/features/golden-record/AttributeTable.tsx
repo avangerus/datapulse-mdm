@@ -1,5 +1,6 @@
 import type { AttributeProvenance } from "../../shared/api-types";
 import { Badge, EmptyState, TechnicalDetails } from "../../shared/ui/primitives";
+import { attributeLabel, confidenceLabel, selectionRuleLabel } from "../../shared/i18n";
 import { formatDateTime, formatPercent, formatValue } from "../../shared/format";
 
 export type AttributeTableProps = Readonly<{
@@ -7,6 +8,16 @@ export type AttributeTableProps = Readonly<{
   payload: Record<string, unknown>;
 }>;
 
+function sourceText(entry: AttributeProvenance): string {
+  if (entry.sourceSystem === undefined || entry.sourceSystem === "") return "—";
+  return entry.sourceExternalId === undefined || entry.sourceExternalId === ""
+    ? entry.sourceSystem
+    : `${entry.sourceSystem} · ${entry.sourceExternalId}`;
+}
+
+// Golden attributes in business language: human attribute name, chosen value, WHERE it came from
+// (source system + source record), a plain-language selection rule and a plain-word confidence.
+// Raw attribute paths, rule ids, version UUIDs and exact percentages live only in the technical block.
 export function AttributeTable(props: AttributeTableProps) {
   if (props.provenance.length === 0) {
     return <EmptyState title="Атрибутов нет" message="Для этой мастер-записи ещё не рассчитаны атрибуты." />;
@@ -20,10 +31,9 @@ export function AttributeTable(props: AttributeTableProps) {
             <tr>
               <th>Атрибут</th>
               <th>Значение</th>
-              <th>Правило отбора</th>
+              <th>Источник</th>
+              <th>Правило выбора</th>
               <th>Достоверность</th>
-              <th>Ручное</th>
-              <th>Когда</th>
             </tr>
           </thead>
           <tbody>
@@ -31,16 +41,29 @@ export function AttributeTable(props: AttributeTableProps) {
               const pathKey = entry.attributePath.startsWith("/")
                 ? entry.attributePath.slice(1)
                 : entry.attributePath;
-              const fallbackValue = props.payload[pathKey];
-              const value = entry.selectedValue ?? fallbackValue;
+              const value = entry.selectedValue ?? props.payload[pathKey];
               return (
                 <tr key={`${entry.attributePath}-${entry.sourceRecordVersionId}`}>
-                  <td>{entry.attributePath}</td>
-                  <td>{formatValue(value)}</td>
-                  <td>{entry.selectionRuleId}</td>
-                  <td>{formatPercent(entry.confidence)}</td>
-                  <td>{entry.manualOverride === true ? <Badge tone="warn">ручное</Badge> : "—"}</td>
-                  <td>{formatDateTime(entry.selectedAt)}</td>
+                  <td>{attributeLabel(entry.attributePath)}</td>
+                  <td>
+                    <b>{formatValue(value)}</b>
+                  </td>
+                  <td>
+                    <span className="dp-source-chip">
+                      <i className="dp-source-dot" aria-hidden="true" />
+                      {sourceText(entry)}
+                    </span>
+                  </td>
+                  <td>
+                    {selectionRuleLabel(entry.selectionRuleId, entry.manualOverride)}
+                    {entry.manualOverride === true ? (
+                      <>
+                        {" "}
+                        <Badge tone="warn">вручную</Badge>
+                      </>
+                    ) : null}
+                  </td>
+                  <td>{confidenceLabel(entry.confidence)}</td>
                 </tr>
               );
             })}
@@ -48,11 +71,14 @@ export function AttributeTable(props: AttributeTableProps) {
         </table>
       </div>
       <TechnicalDetails
-        title="Технические сведения (источники значений)"
-        entries={props.provenance.map((entry) => ({
-          label: entry.attributePath,
-          value: entry.sourceRecordVersionId,
-        }))}
+        title="Технические сведения (пути, правила, источники значений)"
+        entries={props.provenance.flatMap((entry) => [
+          { label: `Путь · ${attributeLabel(entry.attributePath)}`, value: entry.attributePath },
+          { label: `Правило · ${attributeLabel(entry.attributePath)}`, value: entry.selectionRuleId },
+          { label: `Достоверность · ${attributeLabel(entry.attributePath)}`, value: formatPercent(entry.confidence) },
+          { label: `Версия источника · ${attributeLabel(entry.attributePath)}`, value: entry.sourceRecordVersionId },
+          { label: `Выбрано · ${attributeLabel(entry.attributePath)}`, value: formatDateTime(entry.selectedAt) },
+        ])}
       />
     </>
   );

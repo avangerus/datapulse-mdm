@@ -3,9 +3,9 @@ import { EmptyState, Panel } from "../../shared/ui/primitives";
 
 export type PublicationsScreenProps = Readonly<{ route: Route }>;
 
-// Publications distribute published master records to downstream consumers (procurement,
-// ERP, analytics). The current build has no delivery/publications read API, so this screen
-// honestly states that instead of showing invented consumers or SLA figures.
+// Publications distribute published master records to downstream consumers. This section is not
+// part of the main steward navigation yet — it is deferred to a later iteration. The route stays
+// reachable for deep links, but shows a neutral placeholder (no invented consumers or SLA figures).
 export function PublicationsScreen(_props: PublicationsScreenProps) {
   return (
     <div>
@@ -13,18 +13,15 @@ export function PublicationsScreen(_props: PublicationsScreenProps) {
         <div>
           <div className="dp-eyebrow">Распространение</div>
           <h1>Публикации</h1>
-          <p>
-            Публикации доставляют опубликованные мастер-записи потребителям: закупочной системе, ERP,
-            аналитике. Каждый потребитель получает нужную проекцию одной мастер-записи.
-          </p>
+          <p>Раздел распространения мастер-записей потребителям появится в следующей итерации.</p>
         </div>
       </div>
 
       <Panel>
         <EmptyState
-          title="Данных о публикациях пока нет"
-          message="В текущей сборке нет отдельного API публикаций и потребителей, поэтому реальный список здесь не показывается."
-          hint="Это честная пометка об отсутствии API, а не пустой результат. Публикация мастер-записи выполняется в её карточке (жизненный цикл и заявки); распространение по потребителям появится после добавления delivery-API."
+          title="Раздел в разработке"
+          message="Публикация мастер-записи выполняется в её карточке — на вкладках жизненного цикла и заявок."
+          hint="Распространение по потребителям будет добавлено позже."
         />
       </Panel>
     </div>

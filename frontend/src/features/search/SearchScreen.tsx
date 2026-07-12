@@ -72,7 +72,7 @@ export function SearchScreen(_props: SearchScreenProps) {
     <div>
       <div className="dp-page-head">
         <div>
-          <div className="dp-eyebrow">Golden Records</div>
+          <div className="dp-eyebrow">Эталонные записи</div>
           <h1>Мастер-данные поставщиков</h1>
           <p>
             Единые проверенные записи о поставщиках с происхождением каждого значения. Найдите поставщика по
@@ -122,9 +122,7 @@ export function SearchScreen(_props: SearchScreenProps) {
               <EmptyState
                 title="Поставщики не найдены"
                 message="По заданным условиям мастер-записей нет."
-                hint="Измените условия поиска. Новые записи появляются после загрузки данных из источников и расчёта мастер-записи."
-                actionHref="#/ingestion"
-                actionLabel="Загрузить данные"
+                hint="Измените условия поиска или выберите другой тип объекта."
               />
             ) : (
               <>

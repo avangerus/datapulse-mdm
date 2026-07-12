@@ -60,7 +60,7 @@ function ChangeRequestsQueue() {
     <div>
       <div className="dp-page-head">
         <div>
-          <div className="dp-eyebrow">Change Requests</div>
+          <div className="dp-eyebrow">Согласование изменений</div>
           <h1>Заявки на изменения</h1>
           <p>
             Заявка — предлагаемое изменение мастер-записи, проходящее согласование. Опубликованные записи не
