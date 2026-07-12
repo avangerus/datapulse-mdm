@@ -105,7 +105,7 @@ public class MappingController {
         // attribute is rejected before anything is persisted.
         validateMapping(tenant, request.sourceObjectId(), request.targetEntityType(), request.mappings());
         var context = requestContexts.commandContext(jwt, correlationId);
-        var reason = "save mapping version";
+        var reason = request.reason();
         var checksum = Digests.sha256Hex(CanonicalJson.write(request.mappings()));
         var payload = new HashMap<String, Object>();
         payload.put("sourceObjectId", request.sourceObjectId());
@@ -125,10 +125,11 @@ public class MappingController {
             @AuthenticationPrincipal Jwt jwt,
             @RequestHeader("Idempotency-Key") UUID idempotencyKey,
             @RequestHeader("X-Correlation-Id") UUID correlationId,
-            @PathVariable UUID mappingVersionId
+            @PathVariable UUID mappingVersionId,
+            @Valid @RequestBody ActivateMappingRequest request
     ) {
         var context = requestContexts.commandContext(jwt, correlationId);
-        var reason = "activate mapping version";
+        var reason = request.reason();
         var payload = new HashMap<String, Object>();
         payload.put("mappingVersionId", mappingVersionId);
         payload.put("reason", reason);
@@ -232,8 +233,12 @@ public class MappingController {
     public record SaveMappingRequest(
             @NotNull UUID sourceObjectId,
             @NotBlank @Pattern(regexp = IDENTIFIER_PATTERN) String targetEntityType,
-            @NotEmpty @Size(max = 500) List<@NotNull Map<String, Object>> mappings
+            @NotEmpty @Size(max = 500) List<@NotNull Map<String, Object>> mappings,
+            @NotBlank @Size(min = 3, max = 2000) String reason
     ) {
+    }
+
+    public record ActivateMappingRequest(@NotBlank @Size(min = 3, max = 2000) String reason) {
     }
 
     @JsonInclude(JsonInclude.Include.NON_NULL)

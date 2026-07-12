@@ -111,6 +111,24 @@ public class IngestionController {
                 );
             }
         }
+        // Rows the caller could not build (e.g. no external id / failed a required field) are recorded as
+        // real, server-persisted rejections, so the batch's rejected count is authoritative and no row
+        // vanishes silently.
+        var rejections = request.rejections() == null ? List.<SourceRecordRejectionRequest>of() : request.rejections();
+        for (var index = 0; index < rejections.size(); index++) {
+            var rejection = rejections.get(index);
+            var rejectKey = UUID.nameUUIDFromBytes((idempotencyKey + "|explicit-reject|" + index).getBytes(StandardCharsets.UTF_8));
+            ingestion.rejectSourceRecord(
+                    context,
+                    rejectKey,
+                    request.batchId(),
+                    rejection.sourceSystem(),
+                    rejection.sourceEntityType(),
+                    rejection.externalId(),
+                    rejection.errorCode(),
+                    rejection.errorMessage()
+            );
+        }
         return ResponseEntity.accepted().body(new AcceptedCommand(idempotencyKey, "accepted"));
     }
 
@@ -123,7 +141,7 @@ public class IngestionController {
             @Valid @RequestBody CreateIngestionBatchRequest request
     ) {
         var context = requestContexts.commandContext(jwt, correlationId);
-        var reason = "ingestion batch registration";
+        var reason = request.reason();
         var payload = new HashMap<String, Object>();
         payload.put("sourceSystem", request.sourceSystem());
         if (request.expectedRecordCount() != null) {
@@ -154,19 +172,21 @@ public class IngestionController {
             @Valid @RequestBody CloseIngestionBatchRequest request
     ) {
         var tenant = requestContexts.tenantOf(jwt);
-        // Accepted is server-authoritative (counted from persisted source-record versions); rejected is
-        // whatever of the submitted total did not land, so the closed batch's totals are consistent.
+        // Both counts are server-authoritative (counted from persisted source-record versions and
+        // rejections); submitted = accepted + rejected, so the closed batch is internally consistent and
+        // no client-supplied number is trusted. status is 'closed' on success or 'failed' on a partial run.
         var accepted = batches.acceptedRecordCount(tenant, batchId);
-        var submitted = request.submittedCount();
-        var rejected = Math.max(0, submitted - accepted);
+        var rejected = batches.rejectedRecordCount(tenant, batchId);
+        var submitted = accepted + rejected;
+        var status = "failed".equals(request.status()) ? "failed" : "closed";
         var context = requestContexts.commandContext(jwt, correlationId);
-        var reason = "ingestion batch close";
+        var reason = request.reason();
         var payload = new HashMap<String, Object>();
         payload.put("batchId", batchId);
         payload.put("submittedCount", submitted);
         payload.put("acceptedCount", accepted);
         payload.put("rejectedCount", rejected);
-        payload.put("status", "closed");
+        payload.put("status", status);
         payload.put("reason", reason);
         var commandId = gateway.execute(new CommandGateway.Command(
                 context, "close-ingestion-batch", "ingestion-batch", batchId,
@@ -202,19 +222,33 @@ public class IngestionController {
     ) {
     }
 
+    public record SourceRecordRejectionRequest(
+            @NotBlank @Pattern(regexp = IDENTIFIER_PATTERN) String sourceSystem,
+            @NotBlank @Pattern(regexp = IDENTIFIER_PATTERN) String sourceEntityType,
+            @Size(max = 255) String externalId,
+            @NotBlank @Size(max = 100) String errorCode,
+            @NotBlank @Size(max = 2000) String errorMessage
+    ) {
+    }
+
     public record AppendSourceRecordsBulkRequest(
             UUID batchId,
-            @NotEmpty @Size(min = 1, max = 500) List<@Valid AppendSourceRecordRequest> records
+            @NotEmpty @Size(min = 1, max = 500) List<@Valid AppendSourceRecordRequest> records,
+            @Size(max = 500) List<@Valid SourceRecordRejectionRequest> rejections
     ) {
     }
 
     public record CreateIngestionBatchRequest(
             @NotBlank @Pattern(regexp = IDENTIFIER_PATTERN) String sourceSystem,
-            @Min(0) Long expectedRecordCount
+            @Min(0) Long expectedRecordCount,
+            @NotBlank @Size(min = 3, max = 2000) String reason
     ) {
     }
 
-    public record CloseIngestionBatchRequest(@Min(0) long submittedCount) {
+    public record CloseIngestionBatchRequest(
+            @Pattern(regexp = "^(closed|failed)$") String status,
+            @NotBlank @Size(min = 3, max = 2000) String reason
+    ) {
     }
 
     @JsonInclude(JsonInclude.Include.NON_NULL)

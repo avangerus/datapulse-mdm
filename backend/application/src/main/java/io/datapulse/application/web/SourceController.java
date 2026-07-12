@@ -71,7 +71,7 @@ public class SourceController {
             @Valid @RequestBody CreateSourceSystemRequest request
     ) {
         var context = requestContexts.commandContext(jwt, correlationId);
-        var reason = "create source system";
+        var reason = request.reason();
         var payload = new HashMap<String, Object>();
         payload.put("name", request.name());
         payload.put("description", request.description() == null ? "" : request.description());
@@ -101,7 +101,7 @@ public class SourceController {
             @Valid @RequestBody CreateSourceObjectRequest request
     ) {
         var context = requestContexts.commandContext(jwt, correlationId);
-        var reason = "add source object";
+        var reason = request.reason();
         var payload = new HashMap<String, Object>();
         payload.put("sourceSystemId", sourceSystemId);
         payload.put("name", request.name());
@@ -126,7 +126,8 @@ public class SourceController {
     public record CreateSourceSystemRequest(
             @NotBlank @Size(min = 1, max = 200) String name,
             @Size(max = 2000) String description,
-            @NotBlank @Pattern(regexp = "^(csv-file|rest-api)$") String connectionType
+            @NotBlank @Pattern(regexp = "^(csv-file|rest-api)$") String connectionType,
+            @NotBlank @Size(min = 3, max = 2000) String reason
     ) {
     }
 
@@ -134,7 +135,8 @@ public class SourceController {
     // straight into the jsonb column; the SQL function validates the array shape.
     public record CreateSourceObjectRequest(
             @NotBlank @Size(min = 1, max = 200) String name,
-            @NotEmpty @Size(max = 500) List<@NotNull Map<String, Object>> columns
+            @NotEmpty @Size(max = 500) List<@NotNull Map<String, Object>> columns,
+            @NotBlank @Size(min = 3, max = 2000) String reason
     ) {
     }
 

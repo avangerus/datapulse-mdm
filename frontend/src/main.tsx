@@ -191,7 +191,19 @@ function App() {
   const [authError, setAuthError] = useState("");
   useEffect(() => {
     completeLogin()
-      .then(() => setAuth(isAuthenticated() ? "authenticated" : "anonymous"))
+      .then(() => {
+        const authed = isAuthenticated();
+        setAuth(authed ? "authenticated" : "anonymous");
+        // An integration specialist's primary workspace is «Настройка данных»: on a fresh landing (no
+        // explicit route) send them there instead of the steward overview. Explicit navigation to Обзор
+        // is untouched.
+        if (authed) {
+          const hash = window.location.hash.replace(/^#/, "");
+          if ((hash === "" || hash === "/" || hash === "/overview") && canConfigureSources()) {
+            navigate("/onboarding");
+          }
+        }
+      })
       .catch((error: unknown) => {
         setAuthError(translateMessage(error instanceof Error ? error.message : "OIDC login failed"));
         setAuth("error");
