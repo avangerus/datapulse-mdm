@@ -952,6 +952,8 @@ summary:focus-visible {
 }
 
 .dp-golden-banner small {
+  display: block;
+  margin-top: 3px;
   color: #3f7a5b;
 }
 
@@ -969,6 +971,22 @@ summary:focus-visible {
   border-radius: 50%;
   background: var(--dp-accent);
   display: inline-block;
+}
+
+/* Entity-scoped duplicate-queue context chip (with a reset to the full queue). */
+.dp-scope-chip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  margin-bottom: 12px;
+  border: 1px solid var(--dp-border);
+  border-left: 3px solid var(--dp-accent);
+  border-radius: 8px;
+  background: var(--dp-surface, #fff);
+  font-size: 14px;
 }
 
 /* Plain-language duplicate reasons list. */

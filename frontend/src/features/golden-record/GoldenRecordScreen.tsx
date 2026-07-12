@@ -163,17 +163,23 @@ function GoldenRecordScreenBody(props: BodyProps) {
               {tab === "duplicates" ? (
                 <Panel title="Возможные дубли">
                   <p className="dp-caption">
-                    Кандидаты в дубликаты по типу «{entityTypeLabel(golden.entityType)}» разбираются в очереди
-                    «Проверка дублей»: там видно сравнение записей, понятное объяснение совпадения и предполагаемый
-                    результат объединения.
+                    Кандидаты в дубликаты именно для «{title}» открываются в очереди «Проверка дублей» с фильтром по
+                    этой записи: там видно сравнение, понятное объяснение совпадения и предполагаемый результат
+                    объединения. Фильтр можно снять и вернуться ко всей очереди.
                   </p>
                   <div className="dp-actions">
                     <button
                       className="dp-button"
                       type="button"
-                      onClick={() => navigate(`/duplicates?entityType=${encodeURIComponent(golden.entityType)}`)}
+                      onClick={() =>
+                        navigate(
+                          `/duplicates?entityId=${encodeURIComponent(golden.entityId)}` +
+                            `&entityType=${encodeURIComponent(golden.entityType)}` +
+                            `&name=${encodeURIComponent(title)}`,
+                        )
+                      }
                     >
-                      Открыть очередь дублей по этому типу
+                      Показать дубли этой записи
                     </button>
                   </div>
                 </Panel>
@@ -187,7 +193,7 @@ function GoldenRecordScreenBody(props: BodyProps) {
                       type="button"
                       onClick={() => navigate(`/entities/${props.entityType}/${props.entityId}/lineage`)}
                     >
-                      Полная история происхождения (lineage)
+                      Полная история происхождения
                     </button>
                   </div>
                   <HistoryPanel entityType={props.entityType} entityId={props.entityId} />

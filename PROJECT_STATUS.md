@@ -6,8 +6,10 @@
 
 ## Текущая координата
 
-- Текущий этап: `P3-I1` — Supplier Stewardship Vertical Slice, PARTIAL (сквозной рабочий контур
-  data steward по домену «Поставщик» на реальных API; часть IA требует нового backend — см. раздел P3-I1).
+- Текущий этап: `P3-I1` — Supplier Stewardship Vertical Slice, **ACCEPT** после двух раундов независимого
+  UX-аудита (R1 — устранение протечек техдеталей, R2 — закрытие прямых маршрутов и контекст поставщика;
+  см. разделы P3-I1, P3-I1-R1, P3-I1-R2). Часть возможностей (Публикации, онбординг источников) планово
+  вынесена в P3-I2 — это scope следующей итерации, а не открытые дефекты.
 - Зафиксированный baseline: `fd2529c` — reviewed poka-yoke bundle активирован; поверх него P2-I2
   добавил воспроизводимый локальный staging, P2-I3 — русскоязычное рабочее место MDM, а P3-I1 —
   первый настоящий пользовательский контур для data steward (Обзор, Мастер-данные, Проверка дублей,
@@ -52,7 +54,7 @@ Exit gate: ...
 | `P2-I3` | Product UX и onboarding | Русское рабочее место MDM: Обзор, навигация, выбор вместо UUID, объяснения, browser acceptance | PARTIAL |
 | `P2-I4` | Operations readiness | Метрики, логи, алерты, backup/restore и проверенные runbooks | PLANNED |
 | `P2-I5` | NFR и security | Load/soak, concurrency, tenant penetration, dependency/license checks | PLANNED |
-| `P3-I1` | Supplier Stewardship vertical slice | Рабочий контур data steward (Обзор, Мастер-данные, Проверка дублей, Заявки, Качество, Публикации) на реальных API; браузерная приёмка проходит сквозной путь; UAT/пилот на реальных данных — следующим шагом | PARTIAL |
+| `P3-I1` | Supplier Stewardship vertical slice | Рабочий контур ответственного за данные (Обзор, Мастер-данные, Проверка дублей, Заявки, Качество) на реальных API; два раунда независимого UX-аудита пройдены (R1, R2); Публикации и онбординг источников вынесены в P3-I2 | ACCEPT |
 | `P3-I2` | Release Candidate | Freeze, tag `v0.1.0-rc.1`, SBOM, pinned/signed images, upgrade rehearsal | PLANNED |
 | `P3-I3` | Production rollout | Backup, миграция, canary, go/no-go и проверенный rollback | PLANNED |
 | `P4-I1` | Post-release stabilization | 24–72 часа наблюдения, triage и подтверждённые SLO | PLANNED |
@@ -291,6 +293,47 @@ field-control формы заявки — утечек нет.
 соответствие (Публикации, онбординг источников, enum/pattern в редакторах, per-record дубли,
 display-name) требует нового backend и вынесено в P3-I2. Отдельный remediation-коммит поверх 3239077,
 без push.
+
+## P3-I1-R2 — Route closure and entity context (поверх 4422b53)
+
+Повторный независимый Playwright-аудит: **ACCEPT WITH CHANGES**. Основной steward-UX принят; закрыты три
+остаточных дефекта без переработки принятых экранов.
+
+1. Технические/незавершённые экраны недоступны через прямые hash-маршруты. Скрытия пункта меню
+   недостаточно — маршруты `#/ingestion` (Postman-подобная форма со свободным вводом source
+   system/schema version/attribute name/JSON/batch UUID) и `#/publications` (тупик «Раздел в
+   разработке») **удалены для всех ролей**: в текущей identity-конфигурации staging любой пользователь
+   получает все scope, поэтому надёжной steward-отличимой роли для integration-формы нет — по условию
+   маршруты сняты до P3-I2. Прямой переход даёт понятный redirect на «Обзор»; техническая форма и тупик
+   не рендерятся ни при каком query/hash/localStorage (нет кодового пути к ним). Это UX-гейт, не security
+   boundary: backend-scope/tenant-проверки остаются обязательными (`appendSourceRecord` по-прежнему
+   требует `mdm:ingest` на сервере). Фиктивный реестр источников не создавался.
+2. Контекст поставщика сохраняется в дублях. Из карточки «Дубли» → «Показать дубли этой записи»
+   открывает очередь с фильтром именно этой сущности (`#/duplicates?entityId=…&name=…`): виден чип
+   «Показаны дубли записи: <название>», чужие match cases не отображаются, «Показать всю очередь»
+   сбрасывает фильтр, URL несёт контекст (refresh/back работают), ручной ввод UUID не требуется.
+   Реализация: минимальный tenant-safe read-only параметр `entityId` у `GET /match-cases` (клиентская
+   фильтрация невозможна — summary не содержит source record id). SQL сужает выборку до дел, чей левый
+   или правый source record — текущий член кластера сущности (join `entity_membership`, RLS сохраняет
+   tenant isolation). Миграций нет; ответ/операции не менялись — `contracts.ts` не затронут.
+3. Мелкие дефекты: отступ в зелёном provenance-баннере; «lineage» в заголовке заменён на «Полная история
+   происхождения» (технический термин остаётся во вкладке и «Технических сведениях»).
+
+Playwright negative-пробы (реальный Keycloak под data steward, 1366×768 и 1920×1080): прямой
+`#/ingestion` → нет формы, redirect на «Обзор»; прямой `#/publications` → нет тупика, redirect; карточка
+→ «Дубли» → scoped-очередь с видимым фильтром записи; у другого поставщика чужих дел нет; сброс →
+общая очередь; refresh сохраняет контекст; UUID в UI отсутствует; 0 console/page/failed-request и
+неожиданных 4xx/5xx. Security: гейт нельзя обойти client-side, backend-негативы (SoD/tenant/idempotency)
+продолжают проходить.
+
+Проверки: frontend typecheck+build ✓; backend build с тестами ✓ (API-параметр добавлен; StewardshipSecurity
+и e2e SoD/tenant-негативы проходят); `staging-ui-acceptance` — **18/18 PASS** (включая R2 negative-пробы);
+`staging-acceptance` — **7/7 PASS**; `full-gate` — **ALL QUALITY GATES PASSED (230s)** (GENERATED зелёный —
+`contracts.ts` не тронут добавлением query-параметра); `git diff --check` чисто, no-secrets — чисто.
+Скриншоты (1366×768 и 1920×1080) сняты и просмотрены: entity-scoped очередь с чипом, исправленный
+provenance-баннер. Роли с доступом к ingestion-форме: **нет** (маршрут снят для всех до P3-I2). Статус:
+**ACCEPT** — три остаточных дефекта закрыты и проверены браузером; прямые технические/незавершённые
+маршруты недоступны, контекст поставщика сохранён в URL. Отдельный remediation-коммит поверх 4422b53, без push.
 
 ## Следующая итерация: P2-I4 (operations readiness)
 
