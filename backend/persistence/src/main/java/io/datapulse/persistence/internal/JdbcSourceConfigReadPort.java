@@ -63,6 +63,20 @@ public final class JdbcSourceConfigReadPort implements SourceConfigReadPort {
     }
 
     @Override
+    public Optional<SourceObjectView> sourceObject(TenantId tenantId, UUID id) {
+        return db.inTransaction(tenantId, connection -> {
+            var sql = "SELECT id, source_system_id, code, name, columns, created_at "
+                    + "FROM mdm_control.source_object WHERE id = ?";
+            try (var statement = connection.prepareStatement(sql)) {
+                statement.setObject(1, id);
+                try (var rs = statement.executeQuery()) {
+                    return rs.next() ? Optional.of(readObject(rs)) : Optional.<SourceObjectView>empty();
+                }
+            }
+        });
+    }
+
+    @Override
     public List<MappingView> listMappings(TenantId tenantId) {
         return db.inTransaction(tenantId, connection -> {
             var sql = """

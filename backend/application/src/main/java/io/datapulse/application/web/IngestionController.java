@@ -144,6 +144,36 @@ public class IngestionController {
         return ResponseEntity.accepted().body(new AcceptedCommand(commandId, "accepted"));
     }
 
+    @PostMapping("/ingestion-batches/{batchId}/close")
+    @PreAuthorize("hasAuthority('SCOPE_mdm:ingest')")
+    public ResponseEntity<AcceptedCommand> closeIngestionBatch(
+            @AuthenticationPrincipal Jwt jwt,
+            @RequestHeader("Idempotency-Key") UUID idempotencyKey,
+            @RequestHeader("X-Correlation-Id") UUID correlationId,
+            @PathVariable UUID batchId,
+            @Valid @RequestBody CloseIngestionBatchRequest request
+    ) {
+        var tenant = requestContexts.tenantOf(jwt);
+        // Accepted is server-authoritative (counted from persisted source-record versions); rejected is
+        // whatever of the submitted total did not land, so the closed batch's totals are consistent.
+        var accepted = batches.acceptedRecordCount(tenant, batchId);
+        var submitted = request.submittedCount();
+        var rejected = Math.max(0, submitted - accepted);
+        var context = requestContexts.commandContext(jwt, correlationId);
+        var reason = "ingestion batch close";
+        var payload = new HashMap<String, Object>();
+        payload.put("batchId", batchId);
+        payload.put("submittedCount", submitted);
+        payload.put("acceptedCount", accepted);
+        payload.put("rejectedCount", rejected);
+        payload.put("status", "closed");
+        payload.put("reason", reason);
+        var commandId = gateway.execute(new CommandGateway.Command(
+                context, "close-ingestion-batch", "ingestion-batch", batchId,
+                "ingestion.batch-closed.v1", idempotencyKey, 0, reason, payload));
+        return ResponseEntity.accepted().body(new AcceptedCommand(commandId, "accepted"));
+    }
+
     @GetMapping("/ingestion-batches/{batchId}")
     @PreAuthorize("hasAuthority('SCOPE_mdm:read')")
     public IngestionBatchResponse getIngestionBatch(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID batchId) {
@@ -182,6 +212,9 @@ public class IngestionController {
             @NotBlank @Pattern(regexp = IDENTIFIER_PATTERN) String sourceSystem,
             @Min(0) Long expectedRecordCount
     ) {
+    }
+
+    public record CloseIngestionBatchRequest(@Min(0) long submittedCount) {
     }
 
     @JsonInclude(JsonInclude.Include.NON_NULL)

@@ -104,6 +104,30 @@
         }
       }
     },
+    "/ingestion-batches/{batchId}/close": {
+      "post": {
+        "operationId": "closeIngestionBatch",
+        "security": [{ "oidc": ["mdm:ingest"] }],
+        "parameters": [
+          { "name": "batchId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } },
+          { "$ref": "#/components/parameters/IdempotencyKey" },
+          { "$ref": "#/components/parameters/CorrelationId" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["submittedCount"],
+            "properties": { "submittedCount": { "type": "integer", "minimum": 0 } }
+          } } }
+        },
+        "responses": {
+          "202": { "description": "Accepted", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AcceptedCommand" } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      }
+    },
     "/entities/{entityType}": {
       "get": {
         "operationId": "listEntities",

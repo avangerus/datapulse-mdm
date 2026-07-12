@@ -44,6 +44,16 @@ export function mutationContext(): RequestContext {
   };
 }
 
+// A mutation context that reuses a caller-owned idempotency key, so a user/network retry of the SAME
+// logical operation carries the SAME key and the server dedupes it instead of creating a duplicate.
+export function mutationContextWithKey(idempotencyKey: string): RequestContext {
+  return {
+    accessToken: accessToken(),
+    correlationId: crypto.randomUUID(),
+    idempotencyKey,
+  };
+}
+
 export type SessionIdentity = Readonly<{
   displayName: string;
   username: string;

@@ -395,6 +395,54 @@ enum/pattern-валидатор значений из модели глубже 
 путь CSV→«Поставщик» работает сквозь ingestion/matching/golden конвейер и проверен браузером; перечисленные
 gaps — плановый scope следующих итераций, не открытые дефекты. Отдельный коммит поверх 207abde, без push.
 
+## P3-I2-R1 — Source onboarding hardening (поверх 0997c90)
+
+Независимый аудит 0997c90 дал REJECT: CSV-путь работал, но новые mutation-операции нарушали действующие
+инварианты. Remediation переиспользует установленные механизмы V0014/V0015 (не создаёт параллельные) —
+новая append-only миграция **V0019** делает `CREATE OR REPLACE` четырёх функций V0018 (V0001–V0018 не
+тронуты) + триггеры неизменяемости; статус **READY FOR REVIEW**.
+
+Finding → решение → negative evidence:
+1. **Identity boundary** (V0018 сам ставил `datapulse.actor_id` из `p_actor_id` — подделка автора) →
+   каждая функция вызывает `mdm_api.assert_caller_identity` (переданные actor/tenant должны совпадать с
+   аутентифицированными session-GUC, которые ставит app_runtime-соединение). Evidence: подделанный actor
+   → **42501** (db-probe), audit/данных нет.
+2. **Server-side mapping validation fail-closed** (сервер не доверял клиенту) → `MappingController`
+   независимо проверяет: опубликованная модель существует; source column ∈ объекта; target ∈ атрибутов
+   модели ∪ внешний ID; transform ∈ реестра; нет двойного target; внешний ID задан; обязательные атрибуты
+   сопоставлены. Evidence: 6 нарушений → **422** каждое.
+3. **Lock-first идемпотентность** (V0018 hand-rolled без per-key lock; `create_source_system` без lock) →
+   каждая функция через `idem_hash` (канонический named-JSON над actor+бизнес-аргументами; request/
+   correlation исключены) + `begin_idempotent`/`finish_idempotent`. Evidence: тот же ключ+тело → тот же id;
+   изменённое тело → **409/23505**; **два конкурентных идентичных запроса → один id без 23505** (db-probe).
+4. **Privacy** (образцы CSV хранились в `source_object.columns`) → `create_source_object` вырезает
+   `samples`; фронтенд шлёт только name/type. Evidence: чувствительное значение отсутствует в
+   `mdm_control`, `audit`, `outbox` (db-probe + API).
+5. **Терминальная партия + учёт отклонённых** (V0018 не закрывал batch) → новый `POST
+   /ingestion-batches/{id}/close`; accepted считается сервером из `source_record_version`, rejected =
+   submitted − accepted. Evidence: партия «Завершена», всего=принято+отклонено, отклонённая строка учтена.
+6. **Стабильная operation identity при retry** → фронтенд генерит по одному стабильному idempotency-ключу
+   на логическую операцию (создание источника/объекта/маппинга/активации/партии/загрузки/закрытия),
+   переиспользуемому при повторе. Evidence: browser-путь + идемпотентные API-пробы.
+7. **Least privilege / ownership** — новые функции сохраняют модель V0014/V0015 (SECURITY DEFINER,
+   `REVOKE PUBLIC`, `GRANT EXECUTE app_runtime`; изоляция через явные tenant-фильтры + assert), как все
+   `mdm_api`.
+8. **Неизменяемость версий маппинга** → триггер `reject_mapping_version_content_change` (историческая
+   версия: только смена статуса; content UPDATE/DELETE запрещён) + запрет DELETE `mapping_definition`,
+   так что активная ссылка не повиснет. Evidence: content UPDATE/DELETE → **0A000**; активация (смена
+   статуса) разрешена.
+9. **UX-регрессии** (без перепроектирования мастера): источники различимы (в списке показан техкод);
+   integration specialist на «Обзоре» получает явную карточку-переход в «Настройка данных»; терминология
+   смягчена («конвейер»→«обработка», «канонический результат»→«итоговое значение»).
+
+Проверки: frontend typecheck+build ✓; backend build+тесты ✓; **`tools/onboarding-db-probes.mjs`** — 9/9
+ALL PASS (identity/privacy×3/immutability×2/status/idempotency/concurrency); `staging-onboarding-acceptance`
+— **23/23 PASS**; `staging-ui-acceptance` (steward регресс) — **18/18 PASS**; `staging-acceptance` — **7/7
+PASS**; `full-gate` — **ALL QUALITY GATES PASSED (271s)**; чистая установка V1–V19 применяется, V0019
+аддитивна (CREATE OR REPLACE + новые триггеры) → upgrade V18→V19 на заполненной БД безопасен по
+построению; `git diff --check` / no-secrets — чисто; скриншоты 1366×768 и 1920×1080. Статус: **READY FOR
+REVIEW**. Отдельный remediation-коммит поверх 0997c90, без push.
+
 ## Следующая итерация: P2-I4 (operations readiness)
 
 Метрики, логи, алерты, backup/restore и проверенные runbooks.

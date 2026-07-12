@@ -111,6 +111,7 @@ async function run() {
     "external_id;legalName;taxId",
     `${ext1};${supplierName};${tax1}`,
     `ONB-${runId}-2;ООО Смежник ${runId}; 7708123456 `,
+    `;ООО Безымянный ${runId};7708123457`,
   ].join("\n");
   const csvPath = join(tmpdir(), `onboarding-${runId}.csv`);
   writeFileSync(csvPath, csv, "utf8");
@@ -142,6 +143,47 @@ async function run() {
   const badMapping = await api(integ, "POST", "/mappings", { sourceObjectId: randomUUID(), targetEntityType: "Not A Type", mappings: [{ sourceColumn: "x" }] });
   if (badMapping.status < 400) fail(`invalid targetEntityType accepted (${badMapping.status})`);
   check("некорректный целевой тип отклонён валидацией (400)", true, `-> ${badMapping.status}`);
+
+  // ---- Fail-closed server-side mapping validation + privacy (create a real source object first) --------
+  const sys = await api(integ, "POST", "/source-systems", { name: `Валидатор ${runId}`, connectionType: "csv-file" }, randomUUID());
+  const sysId = sys.body.commandId;
+  // Send a SENSITIVE sample value; the server must strip it (privacy: no CSV content in Control Plane).
+  const secret = `SENSITIVE-${runId}-SECRET`;
+  const obj = await api(integ, "POST", `/source-systems/${sysId}/objects`,
+    { name: "Контрагенты", columns: [{ name: "c_id", type: "string", samples: [secret] }, { name: "c_name", type: "string" }, { name: "c_tax", type: "string" }] }, randomUUID());
+  const objId = obj.body.commandId;
+  const objList = await api(integ, "GET", `/source-systems/${sysId}/objects`);
+  if (JSON.stringify(objList.body).includes(secret)) fail("sensitive CSV sample value is stored/returned in the Control Plane");
+  check("privacy: образец CSV-значения не сохраняется в Control Plane (strip samples)", true, "sample отсутствует в объекте");
+
+  const goodTarget = { targetEntityType: "supplier" };
+  const cases = [
+    ["несуществующая модель", { sourceObjectId: objId, targetEntityType: "ghosttype", mappings: [{ sourceColumn: "c_id", targetAttribute: "__externalId__" }] }],
+    ["несуществующий source column", { sourceObjectId: objId, ...goodTarget, mappings: [{ sourceColumn: "nope", targetAttribute: "__externalId__" }] }],
+    ["несуществующий target attribute", { sourceObjectId: objId, ...goodTarget, mappings: [{ sourceColumn: "c_id", targetAttribute: "__externalId__" }, { sourceColumn: "c_name", targetAttribute: "ghostAttr" }] }],
+    ["недопустимое преобразование", { sourceObjectId: objId, ...goodTarget, mappings: [{ sourceColumn: "c_id", targetAttribute: "__externalId__", transform: "evilScript" }] }],
+    ["не задан внешний ID", { sourceObjectId: objId, ...goodTarget, mappings: [{ sourceColumn: "c_name", targetAttribute: "legalName" }] }],
+    ["дублирующее сопоставление target", { sourceObjectId: objId, ...goodTarget, mappings: [{ sourceColumn: "c_id", targetAttribute: "__externalId__" }, { sourceColumn: "c_name", targetAttribute: "legalName" }, { sourceColumn: "c_tax", targetAttribute: "legalName" }] }],
+  ];
+  for (const [label, body] of cases) {
+    const r = await api(integ, "POST", "/mappings", body);
+    if (r.status !== 422) fail(`mapping «${label}» accepted (${r.status}), expected 422`);
+  }
+  check("server-side mapping validation fail-closed (модель/колонка/атрибут/transform/внешний ID/дубль)", true, "все 6 случаев -> 422");
+
+  // Materially-different retry with the same idempotency key on a mapping is a conflict.
+  const mapKey = randomUUID();
+  const okMap = { sourceObjectId: objId, targetEntityType: "supplier", mappings: [{ sourceColumn: "c_id", targetAttribute: "__externalId__" }, { sourceColumn: "c_name", targetAttribute: "legalName", transform: "trim" }, { sourceColumn: "c_tax", targetAttribute: "taxId", transform: "trim" }] };
+  const m1 = await api(integ, "POST", "/mappings", okMap, mapKey);
+  if (m1.status !== 202) fail(`valid mapping save -> ${m1.status}: ${JSON.stringify(m1.body)}`);
+  // A DIFFERENT but still-valid body (upper vs trim) under the same key must conflict at the idempotency
+  // layer (23505 -> 409), not silently reuse the old result.
+  const differentValid = { ...okMap, mappings: [{ sourceColumn: "c_id", targetAttribute: "__externalId__" }, { sourceColumn: "c_name", targetAttribute: "legalName", transform: "upper" }, { sourceColumn: "c_tax", targetAttribute: "taxId", transform: "trim" }] };
+  const m2 = await api(integ, "POST", "/mappings", differentValid, mapKey);
+  if (m2.status !== 409) fail(`materially-different mapping replay with same key -> ${m2.status}, expected 409`);
+  const m3 = await api(integ, "POST", "/mappings", okMap, mapKey);
+  if (m3.status !== 202 || m3.body.commandId !== m1.body.commandId) fail("identical mapping replay did not return the same version id");
+  check("идемпотентность mapping: тот же ключ+тело -> тот же id; другое тело -> конфликт", true, `replay-diff -> ${m2.status}`);
 
   // ---- Browser: steward must NOT see or open the admin contour ------------------------------------
   const browser = await chromium.launch({ headless: true });
@@ -231,6 +273,17 @@ async function run() {
     await page.getByRole("button", { name: "Запустить загрузку", exact: true }).click();
     await page.getByText("Загрузка запущена", { exact: false }).waitFor({ timeout: 20000 });
     check("реальная загрузка запущена (создана партия, записи в конвейере)", true, "batch создан");
+
+    // Batch reaches a terminal, consistent state: accepted + rejected == total, and the one bad row
+    // (empty external id) is reflected in the rejected count — it does not vanish silently.
+    await page.getByText("Завершена", { exact: false }).waitFor({ timeout: 15000 });
+    const metricValues = await page.locator(".dp-metric-value").allInnerTexts();
+    const total = Number(metricValues[0]);
+    const accepted = Number(metricValues[1]);
+    const rejected = Number(metricValues[2]);
+    if (accepted + rejected !== total) fail(`batch totals inconsistent: ${accepted}+${rejected} != ${total}`);
+    if (rejected < 1) fail("the rejected row is not reflected in the batch result");
+    check("партия завершена в согласованном состоянии; отклонённые строки учтены", true, `всего ${total}, принято ${accepted}, отклонено ${rejected}`);
 
     // The real master record appears after the pipeline runs.
     const created = await (async () => {

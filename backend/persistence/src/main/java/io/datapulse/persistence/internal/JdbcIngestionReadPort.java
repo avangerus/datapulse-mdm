@@ -15,6 +15,19 @@ public final class JdbcIngestionReadPort implements IngestionReadPort {
     }
 
     @Override
+    public long acceptedRecordCount(TenantId tenantId, UUID batchId) {
+        return db.inTransaction(tenantId, connection -> {
+            var sql = "SELECT count(*) FROM mdm_data.source_record_version WHERE batch_id = ?";
+            try (var statement = connection.prepareStatement(sql)) {
+                statement.setObject(1, batchId);
+                try (var resultSet = statement.executeQuery()) {
+                    return resultSet.next() ? resultSet.getLong(1) : 0L;
+                }
+            }
+        });
+    }
+
+    @Override
     public Optional<BatchView> batch(TenantId tenantId, UUID batchId) {
         return db.inTransaction(tenantId, connection -> {
             var sql = """
