@@ -17,6 +17,13 @@ export function formatPercent(value: number | undefined): string {
   return `${Math.round(value * 100)}%`;
 }
 
+// Match score is a weighted sum on a 0..100+ scale (autoMatchAt is typically 100), NOT a 0..1
+// fraction — so it is shown as a rounded integer, never through formatPercent.
+export function formatScore(value: number | undefined): string {
+  if (value === undefined) return "—";
+  return String(Math.round(value));
+}
+
 export function shortId(value: string): string {
   return value.length > 8 ? `${value.slice(0, 8)}…` : value;
 }

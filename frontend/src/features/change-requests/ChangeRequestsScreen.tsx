@@ -58,11 +58,17 @@ function ChangeRequestsQueue() {
 
   return (
     <div>
-      <Panel title="Заявки на изменение">
-        <p className="dp-caption">
-          Заявка на изменение — предлагаемое изменение мастер-записи, проходящее согласование. Заявки по
-          конкретной записи открываются из её карточки.
-        </p>
+      <div className="dp-page-head">
+        <div>
+          <div className="dp-eyebrow">Change Requests</div>
+          <h1>Заявки на изменения</h1>
+          <p>
+            Заявка — предлагаемое изменение мастер-записи, проходящее согласование. Опубликованные записи не
+            редактируются напрямую; заявку по конкретной записи создают из её карточки.
+          </p>
+        </div>
+      </div>
+      <Panel>
         <div className="dp-filters">
           <Field label="Статус">
             <select

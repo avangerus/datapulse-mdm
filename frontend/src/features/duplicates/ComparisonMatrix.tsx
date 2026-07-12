@@ -42,20 +42,22 @@ export function ComparisonMatrix(props: ComparisonMatrixProps) {
           const leftText = formatValue(leftValue);
           const rightText = formatValue(rightValue);
 
-          const matchBadge =
-            !leftPresent || !rightPresent ? (
-              <Badge tone="info">—</Badge>
-            ) : leftText === rightText ? (
-              <Badge tone="ok">совпадает</Badge>
-            ) : (
-              <Badge tone="danger">различие</Badge>
-            );
+          const both = leftPresent && rightPresent;
+          const matches = both && leftText === rightText;
+          const cellClass = !both ? "" : matches ? "dp-cell-match" : "dp-cell-conflict";
+          const matchBadge = !both ? (
+            <Badge tone="info">—</Badge>
+          ) : matches ? (
+            <Badge tone="ok">совпадает</Badge>
+          ) : (
+            <Badge tone="danger">различие</Badge>
+          );
 
           return (
             <tr key={key}>
               <td>{key}</td>
-              <td>{leftPresent ? leftText : "—"}</td>
-              <td>{rightPresent ? rightText : "—"}</td>
+              <td className={cellClass}>{leftPresent ? leftText : "—"}</td>
+              <td className={cellClass}>{rightPresent ? rightText : "—"}</td>
               <td>{matchBadge}</td>
             </tr>
           );

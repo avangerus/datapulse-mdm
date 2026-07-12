@@ -1,3 +1,4 @@
+import { useState } from "react";
 import type { Route } from "../../platform/router";
 import { navigate } from "../../platform/router";
 import { invoke, invokeWithMeta } from "../../platform/http";
@@ -6,7 +7,7 @@ import type { ChangeRequestPage, GoldenRecord } from "../../shared/api-types";
 import { useApiQuery } from "../../shared/use-api";
 import { label } from "../../shared/i18n";
 import { Badge, EmptyState, Panel, QueryView, TechnicalDetails, statusTone } from "../../shared/ui/primitives";
-import { formatDateTime, formatPercent, formatValue } from "../../shared/format";
+import { formatDateTime, formatPercent, formatValue, humanActor } from "../../shared/format";
 import { AttributeTable } from "./AttributeTable";
 import { SourcesPanel } from "./SourcesPanel";
 import { HistoryPanel } from "./HistoryPanel";
@@ -16,6 +17,29 @@ import { OverridesPanel } from "./OverridesPanel";
 import { LifecycleActions } from "./LifecycleActions";
 
 export type GoldenRecordScreenProps = Readonly<{ route: Route }>;
+
+type Tab = "overview" | "sources" | "quality" | "duplicates" | "history" | "requests";
+
+const TABS: readonly (readonly [Tab, string])[] = [
+  ["overview", "Обзор"],
+  ["sources", "Исходные записи"],
+  ["quality", "Качество"],
+  ["duplicates", "Дубли"],
+  ["history", "История и происхождение"],
+  ["requests", "Заявки"],
+];
+
+function pickString(payload: Record<string, unknown>, key: string): string | undefined {
+  const value = payload[key];
+  return typeof value === "string" && value.trim() !== "" ? value : undefined;
+}
+
+function businessTitle(payload: Record<string, unknown>): string {
+  const named = pickString(payload, "legalName") ?? pickString(payload, "name") ?? pickString(payload, "fullName");
+  if (named !== undefined) return named;
+  const first = Object.values(payload)[0];
+  return first === undefined ? "Без названия" : formatValue(first);
+}
 
 export function GoldenRecordScreen(props: GoldenRecordScreenProps) {
   const entityType = props.route.segments[1];
@@ -31,6 +55,8 @@ export function GoldenRecordScreen(props: GoldenRecordScreenProps) {
 type BodyProps = Readonly<{ entityType: string; entityId: string }>;
 
 function GoldenRecordScreenBody(props: BodyProps) {
+  const [tab, setTab] = useState<Tab>("overview");
+
   const goldenQuery = useApiQuery(
     () =>
       invokeWithMeta<GoldenRecord>("getGoldenRecord", readContext(), {
@@ -49,27 +75,58 @@ function GoldenRecordScreenBody(props: BodyProps) {
 
   return (
     <div>
+      <div className="dp-actions" style={{ marginTop: 0, marginBottom: 12 }}>
+        <button className="dp-button secondary" type="button" onClick={() => navigate("/entities")}>
+          ← К списку
+        </button>
+      </div>
+
       <QueryView state={goldenQuery.state}>
         {(result) => {
           const golden = result.body;
-          const payloadValues = Object.values(golden.payload);
-          const first = payloadValues[0];
-          const title = first !== undefined ? formatValue(first) : "Без названия";
+          const title = businessTitle(golden.payload);
+          const taxId = pickString(golden.payload, "taxId");
           return (
             <>
-              <Panel title={title}>
-                <div className="dp-meta">
-                  <Badge tone={statusTone(golden.lifecycleState)}>{label("lifecycleState", golden.lifecycleState)}</Badge>{" "}
-                  Качество: {formatPercent(golden.qualityScore)} · Версия: {golden.version} · Тип: {golden.entityType}
+              <Panel>
+                <div className="dp-entity-head">
+                  <div className="dp-entity-title">
+                    <div className="dp-entity-icon" aria-hidden="true">
+                      ◎
+                    </div>
+                    <div>
+                      <div className="dp-eyebrow">Эталонная запись · версия {golden.version}</div>
+                      <h2>{title}</h2>
+                      <div className="dp-entity-sub">
+                        {taxId === undefined ? null : <span>ИНН {taxId}</span>}
+                        <span>·</span>
+                        <span>Тип: {golden.entityType}</span>
+                        <span>·</span>
+                        <Badge tone={statusTone(golden.lifecycleState)}>
+                          {label("lifecycleState", golden.lifecycleState)}
+                        </Badge>
+                        <span>·</span>
+                        <span>Качество {formatPercent(golden.qualityScore)}</span>
+                      </div>
+                    </div>
+                  </div>
+                  <div className="dp-actions" style={{ marginTop: 0 }}>
+                    <button className="dp-button" type="button" onClick={() => setTab("requests")}>
+                      Создать заявку
+                    </button>
+                  </div>
                 </div>
-                <div className="dp-actions">
-                  <button
-                    type="button"
-                    className="dp-button secondary"
-                    onClick={() => navigate(`/entities/${props.entityType}/${props.entityId}/lineage`)}
-                  >
-                    История происхождения
-                  </button>
+                <div className="dp-tabs">
+                  {TABS.map(([id, name]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      className={id === tab ? "dp-tab active" : "dp-tab"}
+                      onClick={() => setTab(id)}
+                    >
+                      {name}
+                    </button>
+                  ))}
                 </div>
                 <TechnicalDetails
                   entries={[
@@ -80,91 +137,139 @@ function GoldenRecordScreenBody(props: BodyProps) {
                 />
               </Panel>
 
-              <Panel title="Атрибуты">
-                <AttributeTable provenance={golden.provenance} payload={golden.payload} />
-              </Panel>
+              {tab === "overview" ? (
+                <Panel title="Golden Record">
+                  <div className="dp-golden-banner">
+                    <span className="dp-task-icon ok" aria-hidden="true">
+                      ✓
+                    </span>
+                    <div>
+                      <b>Эталонная запись рассчитана по правилам отбора (survivorship)</b>
+                      <small>Для каждого значения показаны правило отбора и достоверность.</small>
+                    </div>
+                  </div>
+                  <AttributeTable provenance={golden.provenance} payload={golden.payload} />
+                  <p className="dp-caption">
+                    Система-источник для конкретного значения по названию пока недоступна без отдельного API
+                    (provenance хранит версию исходной записи, но не её систему). Список связанных систем — во
+                    вкладке «Исходные записи».
+                  </p>
+                </Panel>
+              ) : null}
 
-              <SourcesPanel entityType={props.entityType} entityId={props.entityId} onChanged={goldenQuery.reload} />
+              {tab === "sources" ? (
+                <SourcesPanel entityType={props.entityType} entityId={props.entityId} onChanged={goldenQuery.reload} />
+              ) : null}
 
-              <HistoryPanel entityType={props.entityType} entityId={props.entityId} />
+              {tab === "quality" ? (
+                <QualityPanel entityType={props.entityType} entityId={props.entityId} onChanged={goldenQuery.reload} />
+              ) : null}
 
-              <Panel title="Активные заявки">
-                <QueryView state={requestsQuery.state}>
-                  {(page) =>
-                    page.items.length === 0 ? (
-                      <EmptyState
-                        title="Активных заявок нет"
-                        message="Для этой мастер-записи ещё не создано заявок на изменение."
-                        hint="Создайте заявку в блоке «Новая заявка на изменение» ниже."
-                      />
-                    ) : (
-                      <>
-                        <div className="dp-table-scroll">
-                          <table className="dp-table">
-                            <thead>
-                              <tr>
-                                <th>Причина</th>
-                                <th>Статус</th>
-                                <th>Автор</th>
-                                <th>Создана</th>
-                              </tr>
-                            </thead>
-                            <tbody>
-                              {page.items.map((item) => (
-                                <tr key={item.changeRequestId}>
-                                  <td>
-                                    <a href={`#/change-requests/${item.changeRequestId}`}>{item.reason}</a>
-                                  </td>
-                                  <td>
-                                    <Badge tone={statusTone(item.status)}>
-                                      {label("changeRequestStatus", item.status)}
-                                    </Badge>
-                                  </td>
-                                  <td>{item.requestedBy}</td>
-                                  <td>{formatDateTime(item.createdAt)}</td>
-                                </tr>
-                              ))}
-                            </tbody>
-                          </table>
-                        </div>
-                        <TechnicalDetails
-                          title="Технические сведения (ID заявок)"
-                          entries={page.items.map((item) => ({ label: item.reason, value: item.changeRequestId }))}
-                        />
-                      </>
-                    )
-                  }
-                </QueryView>
-              </Panel>
+              {tab === "duplicates" ? (
+                <Panel title="Дубли">
+                  <EmptyState
+                    title="Дубли по конкретной записи открываются в общей очереди"
+                    message="Отдельного API «дубли этой записи» нет; кандидаты в дубликаты разбираются в общем разделе «Проверка дублей»."
+                    hint="Там доступны сравнение записей, объяснение правил и итоговая схожесть."
+                    actionHref="#/duplicates"
+                    actionLabel="Перейти к проверке дублей"
+                  />
+                </Panel>
+              ) : null}
 
-              <ChangeRequestForm
-                entityId={props.entityId}
-                baseVersion={golden.version}
-                onCreated={() => {
-                  goldenQuery.reload();
-                  requestsQuery.reload();
-                }}
-              />
+              {tab === "history" ? (
+                <>
+                  <div className="dp-actions" style={{ marginTop: 0, marginBottom: 12 }}>
+                    <button
+                      className="dp-button secondary"
+                      type="button"
+                      onClick={() => navigate(`/entities/${props.entityType}/${props.entityId}/lineage`)}
+                    >
+                      Полная история происхождения (lineage)
+                    </button>
+                  </div>
+                  <HistoryPanel entityType={props.entityType} entityId={props.entityId} />
+                </>
+              ) : null}
 
-              <QualityPanel
-                entityType={props.entityType}
-                entityId={props.entityId}
-                onChanged={goldenQuery.reload}
-              />
+              {tab === "requests" ? (
+                <>
+                  <Panel title="Активные заявки">
+                    <QueryView state={requestsQuery.state}>
+                      {(page) =>
+                        page.items.length === 0 ? (
+                          <EmptyState
+                            title="Активных заявок нет"
+                            message="Для этой мастер-записи ещё не создано заявок на изменение."
+                            hint="Заполните форму ниже, чтобы предложить изменение."
+                          />
+                        ) : (
+                          <>
+                            <div className="dp-table-scroll">
+                              <table className="dp-table">
+                                <thead>
+                                  <tr>
+                                    <th>Причина</th>
+                                    <th>Статус</th>
+                                    <th>Автор</th>
+                                    <th>Создана</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {page.items.map((item) => (
+                                    <tr key={item.changeRequestId}>
+                                      <td>
+                                        <a href={`#/change-requests/${item.changeRequestId}`}>{item.reason}</a>
+                                      </td>
+                                      <td>
+                                        <Badge tone={statusTone(item.status)}>
+                                          {label("changeRequestStatus", item.status)}
+                                        </Badge>
+                                      </td>
+                                      <td>{humanActor(item.requestedBy)}</td>
+                                      <td>{formatDateTime(item.createdAt)}</td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                            <TechnicalDetails
+                              title="Технические сведения (ID заявок)"
+                              entries={page.items.map((item) => ({ label: item.reason, value: item.changeRequestId }))}
+                            />
+                          </>
+                        )
+                      }
+                    </QueryView>
+                  </Panel>
 
-              <OverridesPanel
-                entityType={props.entityType}
-                entityId={props.entityId}
-                onChanged={goldenQuery.reload}
-              />
+                  <ChangeRequestForm
+                    entityId={props.entityId}
+                    baseVersion={golden.version}
+                    payload={golden.payload}
+                    onCreated={() => {
+                      goldenQuery.reload();
+                      requestsQuery.reload();
+                    }}
+                  />
 
-              <LifecycleActions
-                entityType={props.entityType}
-                entityId={props.entityId}
-                currentVersion={golden.version}
-                lifecycleState={golden.lifecycleState}
-                onChanged={goldenQuery.reload}
-              />
+                  <details className="dp-tech">
+                    <summary>Действия с жизненным циклом и ручные фиксации (для стюарда)</summary>
+                    <LifecycleActions
+                      entityType={props.entityType}
+                      entityId={props.entityId}
+                      currentVersion={golden.version}
+                      lifecycleState={golden.lifecycleState}
+                      onChanged={goldenQuery.reload}
+                    />
+                    <OverridesPanel
+                      entityType={props.entityType}
+                      entityId={props.entityId}
+                      onChanged={goldenQuery.reload}
+                    />
+                  </details>
+                </>
+              ) : null}
             </>
           );
         }}

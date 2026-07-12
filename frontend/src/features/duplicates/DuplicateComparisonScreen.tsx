@@ -5,7 +5,7 @@ import type { MatchCase } from "../../shared/api-types";
 import { useApiQuery } from "../../shared/use-api";
 import { label } from "../../shared/i18n";
 import { Badge, EmptyState, Panel, QueryView, TechnicalDetails, statusTone } from "../../shared/ui/primitives";
-import { formatDateTime, formatPercent } from "../../shared/format";
+import { formatDateTime, formatScore } from "../../shared/format";
 import { ComparisonMatrix } from "./ComparisonMatrix";
 import { MatchActions } from "./MatchActions";
 
@@ -45,7 +45,7 @@ function DuplicateComparisonScreenBody(props: BodyProps) {
               <div className="dp-meta">
                 <Badge tone={statusTone(matchCase.status)}>{label("matchCaseStatus", matchCase.status)}</Badge>{" "}
                 <Badge tone={statusTone(matchCase.decision)}>{label("matchDecision", matchCase.decision)}</Badge>{" "}
-                Итоговая схожесть: {formatPercent(matchCase.score)} · Создано: {formatDateTime(matchCase.createdAt)}
+                Итоговый балл совпадения: {formatScore(matchCase.score)} · Создано: {formatDateTime(matchCase.createdAt)}
               </div>
               <TechnicalDetails
                 entries={[

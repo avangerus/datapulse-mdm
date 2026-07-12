@@ -69,7 +69,9 @@ public interface MasterDataReadPort {
             String lifecycleState,
             BigDecimal qualityScore,
             Instant updatedAt,
-            String displayName
+            String displayName,
+            String taxId,
+            String sourceSystems
     ) {
     }
 

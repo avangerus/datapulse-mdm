@@ -3,54 +3,56 @@ import { invoke } from "../../platform/http";
 import { mutationContext } from "../../platform/session";
 import type { AcceptedCommand, ChangeOperation } from "../../shared/api-types";
 import { useApiMutation } from "../../shared/use-api";
-import { label } from "../../shared/i18n";
 import { Field, MutationStatus, Panel, ReasonField } from "../../shared/ui/primitives";
+import { formatValue } from "../../shared/format";
 
 export type ChangeRequestFormProps = Readonly<{
   entityId: string;
   baseVersion: number;
+  payload: Record<string, unknown>;
   onCreated: () => void;
 }>;
 
-type OperationRow = Readonly<{
-  id: number;
-  op: ChangeOperation["op"];
-  path: string;
-  value: string;
-}>;
+type EditRow = Readonly<{ id: number; attribute: string; newValue: string }>;
 
 let nextRowId = 1;
 
-function createRow(): OperationRow {
-  return { id: nextRowId++, op: "replace", path: "", value: "" };
+function createRow(attribute: string): EditRow {
+  return { id: nextRowId++, attribute, newValue: "" };
 }
 
+// Human-readable change form: the steward picks an attribute, sees its current value and types the
+// new one — no JSON Pointer paths or op codes in the primary UI. The equivalent JSON Patch is shown
+// read-only in a collapsible technical block (that is exactly what is sent to the API).
 export function ChangeRequestForm(props: ChangeRequestFormProps) {
-  const [rows, setRows] = useState<readonly OperationRow[]>([]);
+  const attributes = Object.keys(props.payload);
+  const [rows, setRows] = useState<readonly EditRow[]>(() =>
+    attributes.length > 0 ? [createRow(attributes[0] ?? "")] : [],
+  );
   const [reason, setReason] = useState("");
+
+  function buildChanges(): readonly ChangeOperation[] {
+    return rows
+      .filter((row) => row.attribute.trim() !== "" && row.newValue.trim() !== "")
+      .map((row): ChangeOperation => {
+        const op = Object.prototype.hasOwnProperty.call(props.payload, row.attribute) ? "replace" : "add";
+        return { op, path: `/${row.attribute}`, value: row.newValue };
+      });
+  }
 
   const mutation = useApiMutation(() =>
     invoke<AcceptedCommand>("createChangeRequest", mutationContext(), {
       params: { entityId: props.entityId },
-      body: {
-        baseVersion: props.baseVersion,
-        reason,
-        changes: rows.map(
-          (row): ChangeOperation =>
-            row.op === "remove" ? { op: row.op, path: row.path } : { op: row.op, path: row.path, value: row.value },
-        ),
-      },
+      body: { baseVersion: props.baseVersion, reason, changes: buildChanges() },
     }),
   );
 
   function addRow() {
-    setRows((prev) => [...prev, createRow()]);
+    setRows((prev) => [...prev, createRow(attributes[0] ?? "")]);
   }
-
-  function updateRow(id: number, patch: Partial<OperationRow>) {
+  function updateRow(id: number, patch: Partial<EditRow>) {
     setRows((prev) => prev.map((row) => (row.id === id ? { ...row, ...patch } : row)));
   }
-
   function removeRow(id: number) {
     setRows((prev) => prev.filter((row) => row.id !== id));
   }
@@ -58,55 +60,80 @@ export function ChangeRequestForm(props: ChangeRequestFormProps) {
   async function handleSubmit() {
     const ok = await mutation.execute();
     if (ok) {
-      setRows([]);
+      setRows(attributes.length > 0 ? [createRow(attributes[0] ?? "")] : []);
       setReason("");
       props.onCreated();
     }
   }
 
-  const canSubmit = rows.length > 0 && reason.trim().length >= 3;
+  const changes = buildChanges();
+  const canSubmit = changes.length > 0 && reason.trim().length >= 3;
 
   return (
     <Panel title="Новая заявка на изменение">
-      {rows.map((row) => (
-        <div key={row.id} className="dp-filters">
-          <Field label="Операция">
-            <select
-              value={row.op}
-              onChange={(event) => updateRow(row.id, { op: event.target.value as ChangeOperation["op"] })}
-            >
-              <option value="replace">{label("patchOp", "replace")}</option>
-              <option value="add">{label("patchOp", "add")}</option>
-              <option value="remove">{label("patchOp", "remove")}</option>
-              <option value="test">{label("patchOp", "test")}</option>
-            </select>
-          </Field>
-          <Field label="Путь *">
-            <input
-              value={row.path}
-              placeholder="/legalName"
-              onChange={(event) => updateRow(row.id, { path: event.target.value })}
-            />
-          </Field>
-          {row.op === "remove" ? null : (
-            <Field label="Значение">
-              <input value={row.value} onChange={(event) => updateRow(row.id, { value: event.target.value })} />
-            </Field>
-          )}
-          <button type="button" className="dp-button secondary" onClick={() => removeRow(row.id)}>
-            Удалить
+      <p className="dp-caption">
+        Опубликованные записи не редактируются напрямую. Опишите изменение простыми словами — что и на какое
+        значение поменять. Заявка пройдёт согласование и создаст новую версию.
+      </p>
+
+      {attributes.length === 0 ? (
+        <p className="dp-field-hint">У записи пока нет атрибутов для изменения.</p>
+      ) : (
+        rows.map((row) => {
+          const current = props.payload[row.attribute];
+          return (
+            <div key={row.id} className="dp-filters" style={{ alignItems: "flex-end" }}>
+              <Field label="Что меняем">
+                <select value={row.attribute} onChange={(event) => updateRow(row.id, { attribute: event.target.value })}>
+                  {attributes.map((attribute) => (
+                    <option key={attribute} value={attribute}>
+                      {attribute}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+              <Field label="Текущее значение">
+                <input value={formatValue(current)} readOnly aria-readonly="true" />
+              </Field>
+              <Field label="Новое значение *">
+                <input
+                  value={row.newValue}
+                  aria-label={`Новое значение для ${row.attribute}`}
+                  onChange={(event) => updateRow(row.id, { newValue: event.target.value })}
+                />
+              </Field>
+              <button
+                type="button"
+                className="dp-button secondary"
+                aria-label="Убрать изменение"
+                disabled={rows.length <= 1}
+                onClick={() => removeRow(row.id)}
+              >
+                ×
+              </button>
+            </div>
+          );
+        })
+      )}
+
+      {attributes.length === 0 ? null : (
+        <div className="dp-actions">
+          <button type="button" className="dp-button secondary" onClick={addRow}>
+            + Ещё изменение
           </button>
         </div>
-      ))}
-      <div className="dp-actions">
-        <button type="button" className="dp-button secondary" onClick={addRow}>
-          Добавить операцию
-        </button>
-      </div>
-      {rows.length === 0 ? (
-        <p className="dp-field-hint">Добавьте хотя бы одну операцию изменения.</p>
-      ) : null}
-      <ReasonField value={reason} onChange={setReason} rows={3} />
+      )}
+
+      <ReasonField label="Причина изменения" value={reason} onChange={setReason} rows={3} />
+
+      <details className="dp-tech">
+        <summary>Технический режим (JSON Patch)</summary>
+        <p className="dp-field-hint">Так изменение уходит в API. Редактировать вручную не нужно.</p>
+        <pre style={{ overflowX: "auto", background: "var(--dp-bg)", padding: 8, borderRadius: 6 }}>
+          {JSON.stringify(changes, null, 2)}
+        </pre>
+      </details>
+
       <div className="dp-actions">
         <button type="button" className="dp-button" disabled={!canSubmit} onClick={handleSubmit}>
           Создать заявку

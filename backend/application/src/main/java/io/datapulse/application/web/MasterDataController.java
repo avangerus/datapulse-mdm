@@ -186,7 +186,9 @@ public class MasterDataController {
                 summary.lifecycleState(),
                 summary.qualityScore(),
                 summary.updatedAt(),
-                summary.displayName()
+                summary.displayName(),
+                summary.taxId(),
+                summary.sourceSystems()
         );
     }
 
@@ -268,7 +270,9 @@ public class MasterDataController {
             String lifecycleState,
             BigDecimal qualityScore,
             Instant updatedAt,
-            String displayName
+            String displayName,
+            String taxId,
+            String sourceSystems
     ) {
     }
 

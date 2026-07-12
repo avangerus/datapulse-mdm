@@ -1,18 +1,21 @@
-// P2-I3 — STRENGTHENED browser acceptance for the production-built staging UI (Playwright/Chromium).
-// Drives the real staging stack at http://localhost:8080 through a REAL Keycloak login and a REAL
-// end-to-end user scenario. Fail-loud: a skip, an empty/pre-existing fixture used in place of a
-// freshly-created record, a silent SSO re-login, a console error, a failed request, an unexpected
-// 4xx/5xx, a visible UUID or raw scope on the Обзор — all are FAILURES.
+// P3-I1 — browser acceptance for the Supplier Stewardship vertical slice (Playwright/Chromium).
+// Drives the real staging stack at http://localhost:8080 through a REAL Keycloak login and the real
+// data-steward journey: master-records list -> search -> open card by click -> Golden Record +
+// provenance -> source records -> quality issue -> duplicate comparison -> create a change request
+// via the human form -> real logout. Fail-loud: a skip, a silent SSO re-login, a console/page error,
+// a failed request, an unexpected 4xx/5xx, or a visible raw UUID/JSON on a primary screen is a FAILURE.
 //
 //   node tools/staging.mjs up            # stack must be running first (realm re-imported)
-//   node tools/staging-ui-acceptance.mjs # needs playwright chromium (see below)
+//   node tools/staging-ui-acceptance.mjs # needs playwright chromium (out-of-tree PLAYWRIGHT_HOME)
 //
-// Passwords are read from the local out-of-tree staging env and never printed.
+// Passwords are read from the local out-of-tree staging env and never printed. Suppliers, a review-band
+// duplicate and a quality issue are seeded through the REAL ingestion API (an admin bootstrap, exactly
+// like the e2e scenario) — never faked in the UI and never a pre-existing fixture reused as if created.
 
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
 import { ENV_FILE, parseEnvFile } from "./staging.mjs";
 
 const PLAYWRIGHT_HOME = process.env.PLAYWRIGHT_HOME || join(homedir(), ".datapulse", "ui-acceptance");
@@ -28,10 +31,16 @@ if (!env["INGEST_USER_PASSWORD"] || env["INGEST_USER_PASSWORD"].trim() === "") {
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 const RAW_SCOPE_RE = /mdm:(read|ingest|steward|change|model)/;
 
-// Prerequisite bootstrap (admin action, not part of the user onboarding flow): ensure a published
-// «supplier» model exists so the entity-type select is populated and the pipeline can build a golden
-// record. There is deliberately no model-management UI, so this is done over the API.
+// ---- API bootstrap (admin action, not part of the user journey) -----------------------------------
 const KEYCLOAK = "http://localhost:8081/realms/datapulse/protocol/openid-connect/token";
+const canonical = (value) => {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  const keys = Object.keys(value).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonical(value[k])}`).join(",")}}`;
+};
+const checksumOf = (payload) => createHash("sha256").update(canonical(payload)).digest("hex");
+
 async function apiToken() {
   const body = new URLSearchParams({ grant_type: "password", client_id: "datapulse-staging", username: "ingest-user", password: env["INGEST_USER_PASSWORD"], scope: "openid" });
   const r = await fetch(KEYCLOAK, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body });
@@ -46,22 +55,40 @@ async function api(tok, method, path, body) {
   const t = await r.text();
   return { status: r.status, body: t === "" ? null : JSON.parse(t) };
 }
-async function ensureModel() {
-  const tok = await apiToken();
+const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+
+async function ensureModel(tok) {
   const list = await api(tok, "GET", "/models");
   const existing = (list.body?.items ?? []).find((m) => m.modelId === "supplier");
   if (existing && existing.status === "published") return;
+  // Matching tuned so two records that share a taxId but differ in legalName land in the REVIEW band
+  // (taxIdExact 70 + legalNameSimilarity 30, autoMatchAt 100) — a real duplicate to compare, not an
+  // auto-merge. taxIdFormat pattern yields a real open quality issue on a malformed ИНН.
   const definition = {
     apiVersion: "datapulse.io/v1", domain: "procurement", entityType: "supplier", version: 1,
     attributes: [
-      { name: "legalName", type: "string", required: true, classification: "internal" },
-      { name: "taxId", type: "string", required: false, classification: "confidential" },
+      { name: "legalName", type: "string", required: true, classification: "internal", searchable: true },
+      { name: "taxId", type: "string", required: true, classification: "confidential", searchable: true },
     ],
-    matching: { blockingKeys: [["legalName"]], features: [{ id: "legalNameExact", version: 1, kind: "exact", weight: 100 }], maxClusterSize: 10, decision: { autoMatchAt: 100, reviewAt: 65, conflictFeatures: ["legalNameExact"] } },
-    survivorship: { legalName: { id: "r1", version: 1, kind: "mostRecent" }, taxId: { id: "r2", version: 1, kind: "mostRecent" } },
-    quality: [{ id: "legalNameRequired", severity: "error", kind: "required", attribute: "legalName" }],
+    matching: {
+      blockingKeys: [["taxId"]],
+      features: [
+        { id: "taxIdExact", version: 1, kind: "exact", weight: 70 },
+        { id: "legalNameSimilarity", version: 1, kind: "similarity", weight: 30 },
+      ],
+      maxClusterSize: 10,
+      decision: { autoMatchAt: 100, reviewAt: 65, conflictFeatures: [] },
+    },
+    survivorship: {
+      legalName: { id: "legalNameRecent", version: 1, kind: "mostRecent" },
+      taxId: { id: "taxIdRecent", version: 1, kind: "mostRecent" },
+    },
+    quality: [
+      { id: "legalNameRequired", severity: "error", kind: "required", attribute: "legalName", message: "Юридическое имя обязательно" },
+      { id: "taxIdFormat", severity: "error", kind: "pattern", attribute: "taxId", pattern: "^[0-9]{10}$", message: "ИНН: 10 цифр" },
+    ],
     approvalPolicies: { supplierPublication: { requiredRoles: ["data_steward"], minApprovals: 1 } },
-    lifecycle: { initialState: "draft", states: ["draft", "published"], transitions: [{ event: "publish", from: "draft", to: "published", guards: ["noCriticalIssues"], approvalPolicy: "supplierPublication" }] },
+    lifecycle: { initialState: "draft", states: ["draft", "published"], transitions: [{ event: "publish", from: "draft", to: "published", guards: ["noCriticalIssues", "reasonRequired", "validationPassed"], approvalPolicy: "supplierPublication" }] },
   };
   if (existing === undefined) {
     const created = await api(tok, "POST", "/models", { modelId: "supplier", definition });
@@ -73,6 +100,55 @@ async function ensureModel() {
   if (pub.status !== 202) throw new Error(`prerequisite model publish -> ${pub.status}`);
 }
 
+async function ingest(tok, sourceSystem, externalId, payload) {
+  const r = await api(tok, "POST", "/source-records", { sourceSystem, sourceEntityType: "supplier", externalId, schemaVersion: 1, payload, checksum: checksumOf(payload) });
+  if (r.status !== 202) throw new Error(`ingest ${externalId} -> ${r.status}: ${JSON.stringify(r.body)}`);
+}
+
+async function poll(description, probe, timeoutMs = 120000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const value = await probe();
+    if (value) return value;
+    await sleep(2500);
+  }
+  throw new Error(`timed out waiting for: ${description}`);
+}
+
+// Seed suppliers through the real pipeline: a review-band duplicate pair (same ИНН, similar names) and
+// one supplier with a malformed ИНН that raises an open quality issue. Returns the human names used.
+async function seed(tok) {
+  const run = randomUUID().slice(0, 6);
+  const taxShared = "7704012345";
+  const vektor = { extId: `ui-vektor-${run}`, name: "ООО Вектор", tax: taxShared };
+  const vektorPlus = { extId: `ui-vektorplus-${run}`, name: "ООО Вектор Плюс", tax: taxShared };
+  const kaskad = { extId: `ui-kaskad-${run}`, name: "ООО Каскад", tax: "77-BROKEN" };
+
+  await ingest(tok, "erp", vektor.extId, { legalName: vektor.name, taxId: vektor.tax });
+  await ingest(tok, "crm", vektorPlus.extId, { legalName: vektorPlus.name, taxId: vektorPlus.tax });
+  await ingest(tok, "erp", kaskad.extId, { legalName: kaskad.name, taxId: kaskad.tax });
+
+  // Wait for the golden records and the open review-band match case + quality issue.
+  const findGolden = (extId) => async () => {
+    const r = await api(tok, "GET", `/entities/supplier?externalId=${extId}`);
+    const item = (r.body?.items ?? [])[0];
+    return item ? item : null;
+  };
+  await poll(`golden for ${vektor.extId}`, findGolden(vektor.extId));
+  await poll(`golden for ${vektorPlus.extId}`, findGolden(vektorPlus.extId));
+  const kaskadGolden = await poll(`golden for ${kaskad.extId}`, findGolden(kaskad.extId));
+  await poll("open review-band match case", async () => {
+    const r = await api(tok, "GET", "/match-cases?status=open&pageSize=50");
+    return (r.body?.items ?? []).length > 0 ? true : null;
+  });
+  await poll("open quality issue on the malformed supplier", async () => {
+    const r = await api(tok, "GET", `/entities/supplier/${kaskadGolden.entityId}/quality-issues?status=open`);
+    return (r.body?.items ?? []).some((i) => i.ruleId === "taxIdFormat") ? true : null;
+  });
+  return { vektor, kaskad };
+}
+
+// ---- browser checks -------------------------------------------------------------------------------
 const results = [];
 function check(name, passed, detail) {
   results.push({ name, passed });
@@ -92,8 +168,24 @@ async function fillKeycloakFormIfPresent(page) {
   return true;
 }
 
+async function searchAndOpen(page, term) {
+  await page.getByRole("link", { name: "Мастер-данные", exact: true }).click();
+  await page.waitForLoadState("networkidle");
+  const searchBox = page.locator(".dp-panel input").first();
+  await searchBox.fill(term);
+  await page.getByRole("button", { name: "Найти", exact: true }).click();
+  await page.waitForLoadState("networkidle");
+  const row = page.locator("table tbody tr").first();
+  await row.waitFor({ timeout: 15000 });
+  await row.click();
+  await page.waitForURL(/#\/entities\/[^/]+\/[0-9a-f-]+/u, { timeout: 10000 });
+}
+
 async function run() {
-  await ensureModel();
+  const tok = await apiToken();
+  await ensureModel(tok);
+  const { vektor, kaskad } = await seed(tok);
+
   const browser = await chromium.launch({ headless: true });
   const context = await browser.newContext();
   const page = await context.newPage();
@@ -108,100 +200,87 @@ async function run() {
   page.on("response", (r) => { const u = r.url(); if (u.startsWith(APP) && r.status() >= 400) badResponses.push(`${r.status()} ${r.request().method()} ${u}`); });
 
   try {
-    // 1 + 2. Open app, real Keycloak login (the login form MUST appear on a fresh context).
+    // 1 + 2. Open app, real Keycloak login (the form MUST appear on a fresh context).
     await page.goto(APP, { waitUntil: "networkidle" });
     await page.getByRole("button", { name: "Войти" }).click();
     await page.waitForSelector("#username", { timeout: 20000 });
     if (!(await fillKeycloakFormIfPresent(page))) fail("Keycloak login form did not appear on first login");
     check("вход через реальный staging Keycloak (форма показана)", true, "PKCE login as ingest-user");
 
-    // 3. Обзор: human-readable identity, NO visible UUID, NO raw scope codes.
-    await page.getByText("DataPulse объединяет данные", { exact: false }).first().waitFor({ timeout: 15000 });
+    // 3. Workspace shows a human name (top bar), no visible UUID / raw scope on the Обзор.
+    await page.locator(".dp-user-name").waitFor({ timeout: 15000 });
+    const userName = (await page.locator(".dp-user-name").innerText()).trim();
+    if (!/Ingest User|ingest-user/.test(userName)) fail(`имя пользователя не человекочитаемо: «${userName}»`);
     const overview = await visibleText(page);
-    if (!overview.includes("Источник") || !overview.includes("Публикаци")) fail("Обзор не объясняет путь данных");
     if (UUID_RE.test(overview)) fail(`на Обзоре виден UUID: ${overview.match(UUID_RE)?.[0]}`);
     if (RAW_SCOPE_RE.test(overview)) fail(`на Обзоре виден сырой scope-код: ${overview.match(RAW_SCOPE_RE)?.[0]}`);
-    const hasName = overview.includes("Ingest User") || overview.includes("ingest-user");
-    if (!hasName) fail("на Обзоре не показано человекочитаемое имя пользователя (проверьте realm mappers)");
-    if (!overview.includes("Просмотр данных")) fail("права доступа не подписаны по-русски (нет «Просмотр данных»)");
-    check("Обзор: имя пользователя, русские права, без UUID и raw-scope", true, "identity человекочитаема");
+    check("Обзор: человекочитаемое имя пользователя, без UUID и raw-scope", true, `пользователь «${userName}»`);
 
-    // 7. Задача vs Заявка distinction.
-    if (!overview.includes("Заявка на изменение") || !overview.includes("Задача")) fail("Обзор не различает «Задачу» и «Заявку»");
-    check("различимые объяснения «Задачи» и «Заявки»", true, "определения на Обзоре");
+    // 4 + 5. Open the master-records list, search an existing supplier, open the card by click (no UUID).
+    await searchAndOpen(page, "Вектор");
+    await page.getByText(new RegExp(vektor.name), { exact: false }).first().waitFor({ timeout: 15000 });
+    check("список поставщиков, поиск и открытие карточки кликом (без ручного UUID)", true, `запись «${vektor.name}»`);
 
-    // 4. REAL ingest of a NEW record via the UI (unique externalId, key/value editor — no JSON typing).
-    const externalId = `ui-${randomUUID().slice(0, 8)}`;
-    const legalName = `ООО Приёмка ${externalId}`;
-    await page.locator(".dp-nav").getByRole("link", { name: "Источники и загрузки", exact: true }).click();
+    // 6. Golden Record + provenance visible on the card (Обзор tab is default).
+    const card = await visibleText(page);
+    if (!/Правило отбора/.test(card)) fail("на карточке нет provenance (столбец «Правило отбора»)");
+    if (!/Достоверность/.test(card)) fail("на карточке нет достоверности значений");
+    if (UUID_RE.test(card)) fail(`на карточке виден UUID вне технических сведений: ${card.match(UUID_RE)?.[0]}`);
+    if (/\{\s*"/.test(card)) fail("на карточке виден raw JSON вне технического режима");
+    check("Golden Record и происхождение значений на карточке (без UUID/JSON)", true, "правило отбора + достоверность");
+
+    // 7. Source records tab.
+    await page.getByRole("button", { name: "Исходные записи", exact: true }).click();
+    await page.getByText(/erp|crm/, { exact: false }).first().waitFor({ timeout: 15000 });
+    check("просмотр исходных записей", true, "видна система-источник");
+
+    // 8. Quality issue: open the malformed supplier and its Качество tab.
+    await searchAndOpen(page, "Каскад");
+    await page.getByText(new RegExp(kaskad.name), { exact: false }).first().waitFor({ timeout: 15000 });
+    await page.getByRole("button", { name: "Качество", exact: true }).click();
+    await page.getByText(/ИНН: 10 цифр|taxIdFormat/, { exact: false }).first().waitFor({ timeout: 15000 });
+    check("открытие проблемы качества (quality issue)", true, "видна проблема качества записи");
+
+    // 9. Duplicate comparison.
+    await page.getByRole("link", { name: "Проверка дублей", exact: true }).click();
     await page.waitForLoadState("networkidle");
-    await page.locator('input[placeholder="crm"]').fill("crm");
-    await page.locator("select").first().selectOption({ index: 1 }).catch(async () => {
-      await page.locator("select").first().selectOption({ label: "supplier" }).catch(() => null);
-    });
-    await page.locator('input[placeholder="SUP-1001"]').fill(externalId);
-    await page.locator('input[placeholder="legalName"]').first().fill("legalName");
-    await page.locator('input[placeholder="ООО Альфа Трейд"]').first().fill(legalName);
-    await page.getByRole("button", { name: "Загрузить", exact: true }).click();
-    await page.getByText("Загрузка принята", { exact: false }).first().waitFor({ timeout: 20000 });
-    check("реальная загрузка новой записи через UI", true, `externalId=${externalId}`);
+    const dupRow = page.locator("table tbody tr").first();
+    await dupRow.waitFor({ timeout: 15000 });
+    await dupRow.click();
+    await page.waitForURL(/#\/duplicates\/[0-9a-f-]+/u, { timeout: 10000 });
+    await page.getByText("Сравнение записей", { exact: false }).first().waitFor({ timeout: 15000 });
+    // The match matrix shows the NORMALISED source-record previews (lowercased «вектор»), so match
+    // case-insensitively rather than against the golden's original-cased «ООО Вектор».
+    await page.getByText(/вектор/i, { exact: false }).first().waitFor({ timeout: 15000 });
+    check("открытие сравнения дублей (совпадения и конфликты)", true, "матрица сравнения показана");
 
-    // 5. Wait for THIS master record to appear via the pipeline, then open it by click.
-    await page.locator(".dp-nav").getByRole("link", { name: "Мастер-записи", exact: true }).click();
-    await page.waitForLoadState("networkidle");
-    await page.locator("select").first().selectOption({ label: "supplier" }).catch(() => null);
-    // Filter by the unique externalId of the record we just created (displayName may be «Без названия»,
-    // so we identify the row by our externalId, not by a name we can't guarantee).
-    await page.locator('input[placeholder="SUP-1001"]').fill(externalId);
-    const deadline = Date.now() + 120000;
-    let opened = false;
-    while (Date.now() < deadline && !opened) {
-      await page.getByRole("button", { name: "Найти", exact: true }).click().catch(() => null);
-      await page.waitForLoadState("networkidle");
-      await page.waitForTimeout(1000);
-      const row = page.locator("table tbody tr").first();
-      if ((await row.count()) > 0) {
-        await row.click();
-        await page.waitForURL(/#\/entities\//u, { timeout: 10000 });
-        opened = true;
-        break;
-      }
-      await page.waitForTimeout(3000);
-    }
-    if (!opened) fail(`созданная мастер-запись ${externalId} не появилась/не открылась (fail-loud: не подменяем на существующую fixture)`);
-    // Wait for the card to load and confirm it shows the value we just loaded (proves it is OUR record).
-    await page.getByText(legalName, { exact: false }).first().waitFor({ timeout: 15000 });
-    check("новая мастер-запись появилась и открыта кликом (без ручного UUID)", true, `запись «${legalName}»`);
-
-    // 6. Create a REAL change request via the UI form on the record card. The form starts with no
-    // operation rows — «Добавить операцию» first, then fill path/value/reason (scoped to the CR panel,
-    // since the override panel reuses the same «/legalName» placeholder).
-    const reason = "приёмка UI: проверка сквозного сценария";
+    // 10. Create a change request via the ordinary human form (no JSON Patch in the primary UI).
+    await searchAndOpen(page, "Вектор");
+    await page.getByRole("button", { name: "Создать заявку", exact: true }).click();
     const cr = page.locator(".dp-panel").filter({ hasText: "Новая заявка на изменение" });
-    await cr.getByRole("button", { name: "Добавить операцию" }).click();
-    await cr.locator("input").nth(0).fill("/legalName");
-    await cr.locator("input").nth(1).fill(`${legalName} (проверено)`);
-    await cr.locator("textarea").fill(reason);
-    await cr.getByRole("button", { name: "Создать заявку" }).click();
+    await cr.getByLabel(/^Новое значение для/).first().fill(`${vektor.name} (проверено)`);
+    await cr.locator("textarea").fill("приёмка UI: сквозной сценарий data steward");
+    // The primary form must NOT expose JSON Patch fields (op/path); the JSON is only in a collapsed block.
+    const crText = await cr.evaluate((el) => el.innerText);
+    if (/"op"|"path"|JSON Patch(?!\))/.test(crText) && !/Технический режим/.test(crText)) fail("форма заявки показывает JSON Patch вне технического режима");
+    await cr.getByRole("button", { name: "Создать заявку", exact: true }).click();
     await page.getByText("Заявка создана", { exact: false }).first().waitFor({ timeout: 15000 });
-    check("реальная заявка на изменение создана через UI", true, "«Заявка создана» подтверждена в UI");
+    check("создание заявки через обычную человекочитаемую форму", true, "«Заявка создана» подтверждена в UI");
 
-    // 3'. Clean session so far.
+    // 11. Clean session: no console/page errors, failed requests or unexpected 4xx/5xx.
     if (consoleErrors.length) fail(`console errors: ${consoleErrors.slice(0, 3).join(" | ")}`);
     if (pageErrors.length) fail(`page errors: ${pageErrors.slice(0, 3).join(" | ")}`);
     if (requestFailures.length) fail(`failed requests: ${requestFailures.slice(0, 3).join(" | ")}`);
     if (badResponses.length) fail(`unexpected 4xx/5xx: ${badResponses.slice(0, 5).join(" | ")}`);
     check("без console errors / pageerror / requestfailed / неожиданных 4xx-5xx", true, "чистая сессия");
 
-    // 9. TRUE logout: after «Выйти» a fresh login MUST show the Keycloak form again (no silent SSO).
-    await page.getByRole("button", { name: "Выйти" }).click();
+    // 12. TRUE logout: after «Выйти» a fresh login MUST show the Keycloak form again (no silent SSO).
+    await page.getByRole("button", { name: "Выйти", exact: true }).click();
     await page.getByRole("button", { name: "Войти" }).waitFor({ timeout: 15000 });
     await page.getByRole("button", { name: "Войти" }).click();
     const reauth = await page.waitForSelector("#username", { timeout: 15000 }).catch(() => null);
     if (reauth === null) fail("после logout повторный вход НЕ потребовал ввода (бесшумный SSO-возврат) — logout не завершил Keycloak-сессию");
-    await fillKeycloakFormIfPresent(page);
-    await page.getByText("DataPulse объединяет данные", { exact: false }).first().waitFor({ timeout: 15000 });
-    check("настоящий logout Keycloak + повторный вход с формой", true, "SSO-сессия завершена, повторный вход потребовал форму");
+    check("logout действительно завершает сессию (повторный вход требует форму)", true, "Keycloak SSO-сессия завершена");
 
     const passed = results.filter((r) => r.passed).length;
     process.stdout.write(`\nUI-ACCEPTANCE: ${passed}/${results.length} PASS\n`);

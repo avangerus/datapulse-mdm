@@ -113,8 +113,19 @@ public final class JdbcMasterDataReadPort implements MasterDataReadPort {
                         + " WHERE " + String.join(" AND ", existsConditions) + ")");
             }
             var where = conditions.isEmpty() ? "" : "WHERE " + String.join(" AND ", conditions);
+            // taxId and the active source systems are projected here (from the golden payload and the
+            // entity's non-removed memberships) so the master-records list can show the business key
+            // (ИНН) and originating systems without an N+1 fetch. Both stay tenant-scoped: the whole
+            // statement runs inside db.inTransaction(tenantId, ...) with row-level security enforced.
             var sql = """
-                    SELECT * FROM (
+                    SELECT latest.*,
+                           latest.payload->>'taxId' AS tax_id,
+                           (SELECT string_agg(s.source_system, ', ' ORDER BY s.source_system)
+                              FROM (SELECT DISTINCT sr.source_system
+                                      FROM mdm_data.entity_membership em
+                                      JOIN mdm_data.source_record sr ON sr.tenant_id = em.tenant_id AND sr.id = em.source_record_id
+                                     WHERE em.master_entity_id = latest.master_entity_id AND em.removed_at IS NULL) s) AS source_systems
+                      FROM (
                       SELECT DISTINCT ON (g.master_entity_id)
                              g.master_entity_id, g.version, g.lifecycle_state, g.quality_score, g.calculated_at, g.payload,
                              coalesce(g.payload->>'legalName', g.payload->>'name', g.payload->>'fullName') AS display_name
@@ -142,7 +153,9 @@ public final class JdbcMasterDataReadPort implements MasterDataReadPort {
                                 resultSet.getString("lifecycle_state"),
                                 resultSet.getBigDecimal("quality_score"),
                                 resultSet.getObject("calculated_at", OffsetDateTime.class).toInstant(),
-                                resultSet.getString("display_name")
+                                resultSet.getString("display_name"),
+                                resultSet.getString("tax_id"),
+                                resultSet.getString("source_systems")
                         ));
                     }
                     return paginate(rows, pageSize, offset);
