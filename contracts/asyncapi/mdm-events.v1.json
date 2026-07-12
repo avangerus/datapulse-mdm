@@ -80,6 +80,18 @@
         },
         "lifecycleApprovalRecorded": {
           "$ref": "#/components/messages/lifecycle-approval.recorded.v1"
+        },
+        "sourceSystemCreated": {
+          "$ref": "#/components/messages/source-system.created.v1"
+        },
+        "sourceObjectAdded": {
+          "$ref": "#/components/messages/source-object.added.v1"
+        },
+        "mappingSaved": {
+          "$ref": "#/components/messages/mapping.saved.v1"
+        },
+        "mappingActivated": {
+          "$ref": "#/components/messages/mapping.activated.v1"
         }
       }
     }
@@ -1387,6 +1399,82 @@
             "payload": {
               "type": "object"
             }
+          }
+        }
+      },
+      "source-system.created.v1": {
+        "name": "source-system.created.v1",
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["eventId", "eventType", "tenantId", "aggregateId", "aggregateVersion", "occurredAt", "correlationId", "causationId", "payload"],
+          "properties": {
+            "eventId": { "type": "string", "format": "uuid" },
+            "eventType": { "const": "source-system.created.v1" },
+            "tenantId": { "type": "string", "format": "uuid" },
+            "aggregateId": { "type": "string", "format": "uuid" },
+            "aggregateVersion": { "type": "integer", "minimum": 1 },
+            "occurredAt": { "type": "string", "format": "date-time" },
+            "correlationId": { "type": "string", "format": "uuid" },
+            "causationId": { "type": "string", "format": "uuid" },
+            "payload": { "type": "object" }
+          }
+        }
+      },
+      "source-object.added.v1": {
+        "name": "source-object.added.v1",
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["eventId", "eventType", "tenantId", "aggregateId", "aggregateVersion", "occurredAt", "correlationId", "causationId", "payload"],
+          "properties": {
+            "eventId": { "type": "string", "format": "uuid" },
+            "eventType": { "const": "source-object.added.v1" },
+            "tenantId": { "type": "string", "format": "uuid" },
+            "aggregateId": { "type": "string", "format": "uuid" },
+            "aggregateVersion": { "type": "integer", "minimum": 1 },
+            "occurredAt": { "type": "string", "format": "date-time" },
+            "correlationId": { "type": "string", "format": "uuid" },
+            "causationId": { "type": "string", "format": "uuid" },
+            "payload": { "type": "object" }
+          }
+        }
+      },
+      "mapping.saved.v1": {
+        "name": "mapping.saved.v1",
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["eventId", "eventType", "tenantId", "aggregateId", "aggregateVersion", "occurredAt", "correlationId", "causationId", "payload"],
+          "properties": {
+            "eventId": { "type": "string", "format": "uuid" },
+            "eventType": { "const": "mapping.saved.v1" },
+            "tenantId": { "type": "string", "format": "uuid" },
+            "aggregateId": { "type": "string", "format": "uuid" },
+            "aggregateVersion": { "type": "integer", "minimum": 1 },
+            "occurredAt": { "type": "string", "format": "date-time" },
+            "correlationId": { "type": "string", "format": "uuid" },
+            "causationId": { "type": "string", "format": "uuid" },
+            "payload": { "type": "object" }
+          }
+        }
+      },
+      "mapping.activated.v1": {
+        "name": "mapping.activated.v1",
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["eventId", "eventType", "tenantId", "aggregateId", "aggregateVersion", "occurredAt", "correlationId", "causationId", "payload"],
+          "properties": {
+            "eventId": { "type": "string", "format": "uuid" },
+            "eventType": { "const": "mapping.activated.v1" },
+            "tenantId": { "type": "string", "format": "uuid" },
+            "aggregateId": { "type": "string", "format": "uuid" },
+            "aggregateVersion": { "type": "integer", "minimum": 1 },
+            "occurredAt": { "type": "string", "format": "date-time" },
+            "correlationId": { "type": "string", "format": "uuid" },
+            "causationId": { "type": "string", "format": "uuid" },
+            "payload": { "type": "object" }
           }
         }
       }

@@ -973,6 +973,38 @@ summary:focus-visible {
   display: inline-block;
 }
 
+/* Onboarding wizard stepper. */
+.dp-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  list-style: none;
+  margin: 0 0 16px;
+  padding: 0;
+}
+
+.dp-steps li {
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: var(--dp-bg);
+  border: 1px solid var(--dp-border);
+  font-size: 13px;
+  color: var(--dp-muted);
+}
+
+.dp-steps li.active {
+  background: var(--dp-accent);
+  border-color: var(--dp-accent);
+  color: #fff;
+  font-weight: 600;
+}
+
+.dp-steps li.done {
+  color: #14603a;
+  border-color: #b7dfc6;
+  background: #eef8f1;
+}
+
 /* Entity-scoped duplicate-queue context chip (with a reset to the full queue). */
 .dp-scope-chip {
   display: flex;

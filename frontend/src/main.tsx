@@ -11,8 +11,9 @@ import { QualityScreen } from "./features/quality/QualityScreen";
 import { DuplicatesScreen } from "./features/duplicates/DuplicatesScreen";
 import { DuplicateComparisonScreen } from "./features/duplicates/DuplicateComparisonScreen";
 import { ChangeRequestsScreen } from "./features/change-requests/ChangeRequestsScreen";
+import { OnboardingScreen } from "./features/onboarding/OnboardingScreen";
 import { beginLogin, completeLogin, isAuthenticated, logout } from "./platform/auth";
-import { sessionIdentity } from "./platform/session";
+import { canConfigureSources, sessionIdentity } from "./platform/session";
 import { translateMessage } from "./shared/i18n";
 
 type NavItem = Readonly<{ hash: string; title: string; match: string }>;
@@ -23,18 +24,28 @@ type NavGroup = Readonly<{ title: string; items: readonly NavItem[] }>;
 // onboarding (no model/registry API for a schema-driven form) are deferred to P3-I2 and
 // intentionally kept out of the main navigation. Match is the leading path segment that
 // keeps a nav item highlighted.
-const NAV_GROUPS: readonly NavGroup[] = [
-  {
-    title: "Ежедневная работа",
-    items: [
-      { hash: "#/overview", title: "Обзор", match: "overview" },
-      { hash: "#/entities", title: "Мастер-данные", match: "entities" },
-      { hash: "#/duplicates", title: "Проверка дублей", match: "duplicates" },
-      { hash: "#/change-requests", title: "Заявки на изменения", match: "change-requests" },
-      { hash: "#/quality", title: "Качество", match: "quality" },
-    ],
-  },
-];
+const DAILY_GROUP: NavGroup = {
+  title: "Ежедневная работа",
+  items: [
+    { hash: "#/overview", title: "Обзор", match: "overview" },
+    { hash: "#/entities", title: "Мастер-данные", match: "entities" },
+    { hash: "#/duplicates", title: "Проверка дублей", match: "duplicates" },
+    { hash: "#/change-requests", title: "Заявки на изменения", match: "change-requests" },
+    { hash: "#/quality", title: "Качество", match: "quality" },
+  ],
+};
+
+// The admin/integration «Настройка данных» group is shown ONLY to users who carry the mdm:configure
+// realm role. This mirrors the backend's independent authorization — hiding the group is convenience,
+// not the security boundary; the API returns 403 to anyone without the role regardless of the nav.
+const ADMIN_GROUP: NavGroup = {
+  title: "Настройка данных",
+  items: [{ hash: "#/onboarding", title: "Источники", match: "onboarding" }],
+};
+
+function navGroups(): readonly NavGroup[] {
+  return canConfigureSources() ? [DAILY_GROUP, ADMIN_GROUP] : [DAILY_GROUP];
+}
 
 const TITLES: Readonly<Record<string, string>> = {
   overview: "Обзор",
@@ -44,6 +55,7 @@ const TITLES: Readonly<Record<string, string>> = {
   "match-cases": "Проверка дублей",
   "change-requests": "Заявки на изменения",
   quality: "Качество",
+  onboarding: "Настройка данных",
   publications: "Публикации",
   ingestion: "Источники и загрузки",
 };
@@ -95,6 +107,10 @@ function Screen() {
       return <DuplicateComparisonScreen route={route} />;
     case "change-requests":
       return <ChangeRequestsScreen route={route} />;
+    case "onboarding":
+      // Role-gated: a user without mdm:configure is redirected to Обзор (the backend also refuses
+      // every admin API call with 403, so this is UX only — not the security boundary).
+      return canConfigureSources() ? <OnboardingScreen route={route} /> : <Redirect to="/overview" />;
     default:
       return <div className="dp-empty">Страница не найдена: {route.path}</div>;
   }
@@ -125,7 +141,7 @@ function Workspace() {
             <small>Поставщики</small>
           </div>
         </div>
-        {NAV_GROUPS.map((group) => (
+        {navGroups().map((group) => (
           <nav key={group.title} className="dp-sidenav-group" aria-label={group.title}>
             <div className="dp-sidenav-title">{group.title}</div>
             {group.items.map((item) => (

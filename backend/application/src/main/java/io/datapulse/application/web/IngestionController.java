@@ -123,12 +123,13 @@ public class IngestionController {
             @Valid @RequestBody CreateIngestionBatchRequest request
     ) {
         var context = requestContexts.commandContext(jwt, correlationId);
+        var reason = "ingestion batch registration";
         var payload = new HashMap<String, Object>();
         payload.put("sourceSystem", request.sourceSystem());
         if (request.expectedRecordCount() != null) {
             payload.put("expectedCount", request.expectedRecordCount());
         }
-        var reason = "ingestion batch registration";
+        payload.put("reason", reason);
         var commandId = gateway.execute(new CommandGateway.Command(
                 context,
                 "register-ingestion-batch",

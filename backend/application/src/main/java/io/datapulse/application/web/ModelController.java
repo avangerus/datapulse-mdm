@@ -62,6 +62,16 @@ public class ModelController {
         return new ModelPageResponse(responses, nextPageToken);
     }
 
+    @GetMapping("/{modelId}")
+    @PreAuthorize("hasAuthority('SCOPE_mdm:read')")
+    public ModelDefinitionResponse getModel(@AuthenticationPrincipal Jwt jwt, @PathVariable String modelId) {
+        var tenant = requestContexts.tenantOf(jwt);
+        var view = models.latestPublished(tenant, modelId)
+                .orElseThrow(() -> new org.springframework.web.server.ResponseStatusException(
+                        org.springframework.http.HttpStatus.NOT_FOUND, "Published model not found: " + modelId));
+        return new ModelDefinitionResponse(view.modelId(), view.version(), view.status(), view.definition());
+    }
+
     @PostMapping
     @PreAuthorize("hasAuthority('SCOPE_mdm:model')")
     public ResponseEntity<AcceptedCommand> createModel(
@@ -187,6 +197,9 @@ public class ModelController {
     }
 
     public record ModelSummaryResponse(String modelId, long latestVersion, String status) {
+    }
+
+    public record ModelDefinitionResponse(String modelId, long version, String status, Map<String, Object> definition) {
     }
 
     @JsonInclude(JsonInclude.Include.NON_NULL)

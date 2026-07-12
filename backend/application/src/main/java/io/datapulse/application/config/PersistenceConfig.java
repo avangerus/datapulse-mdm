@@ -11,6 +11,7 @@ import io.datapulse.persistence.api.OverrideReadPort;
 import io.datapulse.persistence.api.Persistence;
 import io.datapulse.persistence.api.PersistenceFactory;
 import io.datapulse.persistence.api.QualityReadPort;
+import io.datapulse.persistence.api.SourceConfigReadPort;
 import io.datapulse.persistence.api.StewardshipReadPort;
 import io.datapulse.persistence.api.WorkerReadPort;
 import org.springframework.beans.factory.annotation.Value;
@@ -90,5 +91,10 @@ public class PersistenceConfig {
     @Bean
     ApprovalReadPort approvalReadPort(Persistence persistence) {
         return persistence.approvals();
+    }
+
+    @Bean
+    SourceConfigReadPort sourceConfigReadPort(Persistence persistence) {
+        return persistence.sourceConfig();
     }
 }

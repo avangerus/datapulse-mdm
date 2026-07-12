@@ -792,6 +792,182 @@
           }
         }
       }
+    },
+    "/models/{modelId}": {
+      "get": {
+        "operationId": "getModel",
+        "security": [{ "oidc": ["mdm:read"] }],
+        "parameters": [
+          { "name": "modelId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Identifier" } }
+        ],
+        "responses": {
+          "200": { "description": "Published model definition", "content": { "application/json": { "schema": { "type": "object" } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      }
+    },
+    "/source-systems": {
+      "get": {
+        "operationId": "listSourceSystems",
+        "security": [{ "oidc": ["mdm:configure"] }],
+        "responses": {
+          "200": { "description": "Source systems", "content": { "application/json": { "schema": { "type": "object" } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      },
+      "post": {
+        "operationId": "createSourceSystem",
+        "security": [{ "oidc": ["mdm:configure"] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/IdempotencyKey" },
+          { "$ref": "#/components/parameters/CorrelationId" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "connectionType"],
+            "properties": {
+              "name": { "type": "string", "minLength": 1, "maxLength": 200 },
+              "description": { "type": "string", "maxLength": 2000 },
+              "connectionType": { "type": "string", "enum": ["csv-file", "rest-api"] }
+            }
+          } } }
+        },
+        "responses": {
+          "202": { "description": "Accepted", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AcceptedCommand" } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      }
+    },
+    "/source-systems/{sourceSystemId}": {
+      "get": {
+        "operationId": "getSourceSystem",
+        "security": [{ "oidc": ["mdm:configure"] }],
+        "parameters": [
+          { "name": "sourceSystemId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } }
+        ],
+        "responses": {
+          "200": { "description": "Source system", "content": { "application/json": { "schema": { "type": "object" } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      }
+    },
+    "/source-systems/{sourceSystemId}/objects": {
+      "get": {
+        "operationId": "listSourceObjects",
+        "security": [{ "oidc": ["mdm:configure"] }],
+        "parameters": [
+          { "name": "sourceSystemId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } }
+        ],
+        "responses": {
+          "200": { "description": "Source objects", "content": { "application/json": { "schema": { "type": "object" } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      },
+      "post": {
+        "operationId": "createSourceObject",
+        "security": [{ "oidc": ["mdm:configure"] }],
+        "parameters": [
+          { "name": "sourceSystemId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } },
+          { "$ref": "#/components/parameters/IdempotencyKey" },
+          { "$ref": "#/components/parameters/CorrelationId" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "columns"],
+            "properties": {
+              "name": { "type": "string", "minLength": 1, "maxLength": 200 },
+              "columns": { "type": "array", "minItems": 1, "items": { "type": "object" } }
+            }
+          } } }
+        },
+        "responses": {
+          "202": { "description": "Accepted", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AcceptedCommand" } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      }
+    },
+    "/mappings": {
+      "get": {
+        "operationId": "listMappings",
+        "security": [{ "oidc": ["mdm:configure"] }],
+        "responses": {
+          "200": { "description": "Mapping definitions", "content": { "application/json": { "schema": { "type": "object" } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      },
+      "post": {
+        "operationId": "saveMapping",
+        "security": [{ "oidc": ["mdm:configure"] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/IdempotencyKey" },
+          { "$ref": "#/components/parameters/CorrelationId" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["sourceObjectId", "targetEntityType", "mappings"],
+            "properties": {
+              "sourceObjectId": { "$ref": "#/components/schemas/Uuid" },
+              "targetEntityType": { "$ref": "#/components/schemas/Identifier" },
+              "mappings": { "type": "array", "minItems": 1, "items": { "type": "object" } }
+            }
+          } } }
+        },
+        "responses": {
+          "202": { "description": "Accepted", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AcceptedCommand" } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      }
+    },
+    "/mappings/active": {
+      "get": {
+        "operationId": "getActiveMapping",
+        "security": [{ "oidc": ["mdm:configure"] }],
+        "parameters": [
+          { "name": "sourceObjectId", "in": "query", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } },
+          { "name": "targetEntityType", "in": "query", "required": true, "schema": { "$ref": "#/components/schemas/Identifier" } }
+        ],
+        "responses": {
+          "200": { "description": "Active mapping version", "content": { "application/json": { "schema": { "type": "object" } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      }
+    },
+    "/mappings/versions/{mappingVersionId}": {
+      "get": {
+        "operationId": "getMappingVersion",
+        "security": [{ "oidc": ["mdm:configure"] }],
+        "parameters": [
+          { "name": "mappingVersionId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } }
+        ],
+        "responses": {
+          "200": { "description": "Mapping version", "content": { "application/json": { "schema": { "type": "object" } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      }
+    },
+    "/mappings/versions/{mappingVersionId}/activate": {
+      "post": {
+        "operationId": "activateMapping",
+        "security": [{ "oidc": ["mdm:configure"] }],
+        "parameters": [
+          { "name": "mappingVersionId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } },
+          { "$ref": "#/components/parameters/IdempotencyKey" },
+          { "$ref": "#/components/parameters/CorrelationId" }
+        ],
+        "responses": {
+          "202": { "description": "Accepted", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AcceptedCommand" } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      }
     }
   },
   "components": {
