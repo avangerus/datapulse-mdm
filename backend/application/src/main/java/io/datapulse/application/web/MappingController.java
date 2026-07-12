@@ -1,0 +1,156 @@
+package io.datapulse.application.web;
+
+import com.fasterxml.jackson.annotation.JsonInclude;
+import io.datapulse.application.service.CommandGateway;
+import io.datapulse.kernel.CanonicalJson;
+import io.datapulse.kernel.Digests;
+import io.datapulse.persistence.api.SourceConfigReadPort;
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotEmpty;
+import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Pattern;
+import jakarta.validation.constraints.Size;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.security.oauth2.jwt.Jwt;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.server.ResponseStatusException;
+
+/**
+ * Versioned column-to-attribute mappings for the source-onboarding contour. Gated to {@code
+ * mdm:configure}. A save creates a new draft mapping version (never mutates an existing one); activate
+ * promotes a version and supersedes the previous active one. The mapping checksum is computed server
+ * side from the canonical mappings so idempotency keys bind to real content.
+ */
+@RestController
+@RequestMapping("/api/v1/mappings")
+public class MappingController {
+
+    private static final String IDENTIFIER_PATTERN = "^[a-z][a-z0-9-]{1,62}$";
+
+    private final SourceConfigReadPort sources;
+    private final CommandGateway gateway;
+    private final RequestContexts requestContexts;
+
+    public MappingController(SourceConfigReadPort sources, CommandGateway gateway, RequestContexts requestContexts) {
+        this.sources = sources;
+        this.gateway = gateway;
+        this.requestContexts = requestContexts;
+    }
+
+    @GetMapping
+    @PreAuthorize("hasAuthority('SCOPE_mdm:configure')")
+    public MappingPageResponse listMappings(@AuthenticationPrincipal Jwt jwt) {
+        var tenant = requestContexts.tenantOf(jwt);
+        var items = sources.listMappings(tenant).stream().map(MappingController::toMapping).toList();
+        return new MappingPageResponse(items);
+    }
+
+    @GetMapping("/active")
+    @PreAuthorize("hasAuthority('SCOPE_mdm:configure')")
+    public MappingVersionResponse activeMapping(
+            @AuthenticationPrincipal Jwt jwt,
+            @RequestParam UUID sourceObjectId,
+            @RequestParam String targetEntityType
+    ) {
+        var tenant = requestContexts.tenantOf(jwt);
+        return sources.activeMappingVersion(tenant, sourceObjectId, targetEntityType).map(MappingController::toVersion)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "No active mapping for the given object and type"));
+    }
+
+    @GetMapping("/versions/{mappingVersionId}")
+    @PreAuthorize("hasAuthority('SCOPE_mdm:configure')")
+    public MappingVersionResponse getMappingVersion(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID mappingVersionId) {
+        var tenant = requestContexts.tenantOf(jwt);
+        return sources.mappingVersion(tenant, mappingVersionId).map(MappingController::toVersion)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Mapping version not found: " + mappingVersionId));
+    }
+
+    @PostMapping
+    @PreAuthorize("hasAuthority('SCOPE_mdm:configure')")
+    public ResponseEntity<AcceptedCommand> saveMapping(
+            @AuthenticationPrincipal Jwt jwt,
+            @RequestHeader("Idempotency-Key") UUID idempotencyKey,
+            @RequestHeader("X-Correlation-Id") UUID correlationId,
+            @Valid @RequestBody SaveMappingRequest request
+    ) {
+        var context = requestContexts.commandContext(jwt, correlationId);
+        var reason = "save mapping version";
+        var checksum = Digests.sha256Hex(CanonicalJson.write(request.mappings()));
+        var payload = new HashMap<String, Object>();
+        payload.put("sourceObjectId", request.sourceObjectId());
+        payload.put("targetEntityType", request.targetEntityType());
+        payload.put("mappings", request.mappings());
+        payload.put("checksum", checksum);
+        payload.put("reason", reason);
+        var id = gateway.execute(new CommandGateway.Command(
+                context, "save-mapping-version", "mapping", UUID.randomUUID(),
+                "mapping.saved.v1", idempotencyKey, 0, reason, payload));
+        return ResponseEntity.accepted().body(new AcceptedCommand(id, "accepted"));
+    }
+
+    @PostMapping("/versions/{mappingVersionId}/activate")
+    @PreAuthorize("hasAuthority('SCOPE_mdm:configure')")
+    public ResponseEntity<AcceptedCommand> activateMapping(
+            @AuthenticationPrincipal Jwt jwt,
+            @RequestHeader("Idempotency-Key") UUID idempotencyKey,
+            @RequestHeader("X-Correlation-Id") UUID correlationId,
+            @PathVariable UUID mappingVersionId
+    ) {
+        var context = requestContexts.commandContext(jwt, correlationId);
+        var reason = "activate mapping version";
+        var payload = new HashMap<String, Object>();
+        payload.put("mappingVersionId", mappingVersionId);
+        payload.put("reason", reason);
+        var id = gateway.execute(new CommandGateway.Command(
+                context, "activate-mapping-version", "mapping", mappingVersionId,
+                "mapping.activated.v1", idempotencyKey, 0, reason, payload));
+        return ResponseEntity.accepted().body(new AcceptedCommand(id, "accepted"));
+    }
+
+    private static MappingResponse toMapping(SourceConfigReadPort.MappingView view) {
+        return new MappingResponse(view.mappingDefinitionId(), view.sourceObjectId(), view.targetEntityType(),
+                view.activeVersion(), view.activeVersionId());
+    }
+
+    private static MappingVersionResponse toVersion(SourceConfigReadPort.MappingVersionView view) {
+        return new MappingVersionResponse(view.id(), view.mappingDefinitionId(), view.version(),
+                view.mappings(), view.checksum(), view.status(), view.createdAt().toString());
+    }
+
+    // Mapping rows are passed through as plain JSON objects
+    // ([{sourceColumn, targetAttribute, transform, params, ignore}]) straight into the jsonb column.
+    public record SaveMappingRequest(
+            @NotNull UUID sourceObjectId,
+            @NotBlank @Pattern(regexp = IDENTIFIER_PATTERN) String targetEntityType,
+            @NotEmpty @Size(max = 500) List<@NotNull Map<String, Object>> mappings
+    ) {
+    }
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public record MappingResponse(UUID mappingDefinitionId, UUID sourceObjectId, String targetEntityType,
+                                  Long activeVersion, UUID activeVersionId) {
+    }
+
+    public record MappingPageResponse(List<MappingResponse> items) {
+    }
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public record MappingVersionResponse(UUID id, UUID mappingDefinitionId, long version, Object mappings,
+                                         String checksum, String status, String createdAt) {
+    }
+}

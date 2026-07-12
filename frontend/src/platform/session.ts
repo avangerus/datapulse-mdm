@@ -49,10 +49,22 @@ export type SessionIdentity = Readonly<{
   username: string;
   subject: string;
   scopes: readonly string[];
+  realmRoles: readonly string[];
 }>;
 
 function asString(value: unknown): string {
   return typeof value === "string" && value.trim() !== "" ? value : "";
+}
+
+function asStringList(value: unknown): readonly string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
+}
+
+// Whether the current user may open the source-onboarding admin contour. This mirrors the backend's
+// authoritative check (realm role mdm:configure -> SCOPE_mdm:configure) — it only decides UI visibility;
+// the backend enforces the same capability independently, so hiding the nav is never the security boundary.
+export function canConfigureSources(): boolean {
+  return sessionIdentity()?.realmRoles.includes("mdm:configure") ?? false;
 }
 
 // Non-secret identity derived from the access token for display on the Обзор screen. A human-readable
@@ -72,7 +84,8 @@ export function sessionIdentity(): SessionIdentity | undefined {
     const composed = [asString(payload["given_name"]), asString(payload["family_name"])].filter((p) => p !== "").join(" ");
     const displayName = fullName || composed || username || subject;
     const scopes = asString(payload["scope"]).split(" ").filter((s) => s !== "");
-    return { displayName, username, subject, scopes };
+    const realmRoles = asStringList(payload["realm_roles"]);
+    return { displayName, username, subject, scopes, realmRoles };
   } catch {
     return undefined;
   }

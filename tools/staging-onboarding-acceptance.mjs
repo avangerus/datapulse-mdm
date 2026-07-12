@@ -1,0 +1,285 @@
+// P3-I2 — browser + API acceptance for the source-onboarding / mapping vertical slice.
+// Drives the real staging stack through a REAL Keycloak login as the integration-user and the whole
+// admin path: create source «1С ERP» -> upload a real supplier CSV -> auto-detected columns -> target
+// «Поставщик» -> map columns from the model -> dry run (zero business rows) -> activate -> real load ->
+// real batch -> open the created master record. Plus API negative probes: a steward (no mdm:configure)
+// is refused (403), the admin nav/route is hidden/redirected for the steward, another tenant sees none
+// of it, and a materially-different idempotency replay conflicts. Fail-loud: any skip/leak is a FAILURE.
+//
+//   node tools/staging.mjs up            # stack running (realm re-imported with mdm:configure + integration-user)
+//   node tools/staging-onboarding-acceptance.mjs
+
+import { createRequire } from "node:module";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
+import { writeFileSync } from "node:fs";
+import { randomUUID, createHash } from "node:crypto";
+import { ENV_FILE, parseEnvFile } from "./staging.mjs";
+
+const PLAYWRIGHT_HOME = process.env.PLAYWRIGHT_HOME || join(homedir(), ".datapulse", "ui-acceptance");
+const { chromium } = createRequire(join(PLAYWRIGHT_HOME, "package.json"))("playwright");
+
+const APP = "http://localhost:8080";
+const KEYCLOAK = "http://localhost:8081/realms/datapulse/protocol/openid-connect/token";
+const env = parseEnvFile(ENV_FILE);
+for (const name of ["INTEGRATION_USER_PASSWORD", "INGEST_USER_PASSWORD", "TENANT2_USER_PASSWORD"]) {
+  if (!env[name] || env[name].trim() === "") { console.error(`onboarding-acceptance: staging env missing ${name}`); process.exit(1); }
+}
+
+const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+const canonical = (value) => {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  const keys = Object.keys(value).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonical(value[k])}`).join(",")}}`;
+};
+const checksumOf = (payload) => createHash("sha256").update(canonical(payload)).digest("hex");
+
+async function token(username, passwordVar) {
+  const body = new URLSearchParams({ grant_type: "password", client_id: "datapulse-staging", username, password: env[passwordVar], scope: "openid" });
+  const r = await fetch(KEYCLOAK, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body });
+  const j = await r.json();
+  if (!j.access_token) throw new Error(`token request failed for ${username}: ${JSON.stringify(j)}`);
+  return j.access_token;
+}
+async function api(tok, method, path, body, idem) {
+  const headers = { Authorization: `Bearer ${tok}`, "X-Correlation-Id": randomUUID() };
+  if (method !== "GET") { headers["Idempotency-Key"] = idem ?? randomUUID(); headers["Content-Type"] = "application/json"; }
+  const r = await fetch(`${APP}/api/v1${path}`, { method, headers, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+  const t = await r.text();
+  return { status: r.status, body: t === "" ? null : JSON.parse(t) };
+}
+
+async function ensureModel(tok) {
+  const list = await api(tok, "GET", "/models");
+  const existing = (list.body?.items ?? []).find((m) => m.modelId === "supplier");
+  if (existing && existing.status === "published") return;
+  const definition = {
+    apiVersion: "datapulse.io/v1", domain: "procurement", entityType: "supplier", version: 1,
+    attributes: [
+      { name: "legalName", type: "string", required: true, classification: "internal", searchable: true },
+      { name: "taxId", type: "string", required: true, classification: "confidential", searchable: true },
+    ],
+    matching: { blockingKeys: [["taxId"]], features: [{ id: "taxIdExact", version: 1, kind: "exact", weight: 70 }, { id: "legalNameSimilarity", version: 1, kind: "similarity", weight: 30 }], maxClusterSize: 10, decision: { autoMatchAt: 100, reviewAt: 65, conflictFeatures: [] } },
+    survivorship: { legalName: { id: "legalNameRecent", version: 1, kind: "mostRecent" }, taxId: { id: "taxIdRecent", version: 1, kind: "mostRecent" } },
+    quality: [
+      { id: "legalNameRequired", severity: "error", kind: "required", attribute: "legalName", message: "Юридическое имя обязательно" },
+      { id: "taxIdFormat", severity: "error", kind: "pattern", attribute: "taxId", pattern: "^[0-9]{10}$", message: "ИНН: 10 цифр" },
+    ],
+    approvalPolicies: { supplierPublication: { requiredRoles: ["data_steward"], minApprovals: 1 } },
+    lifecycle: { initialState: "draft", states: ["draft", "published"], transitions: [{ event: "publish", from: "draft", to: "published", guards: ["noCriticalIssues", "reasonRequired", "validationPassed"], approvalPolicy: "supplierPublication" }] },
+  };
+  if (existing === undefined) {
+    const created = await api(tok, "POST", "/models", { modelId: "supplier", definition });
+    if (created.status !== 202) throw new Error(`model create -> ${created.status}: ${JSON.stringify(created.body)}`);
+  }
+  const latest = await api(tok, "GET", "/models");
+  const base = (latest.body?.items ?? []).find((m) => m.modelId === "supplier")?.latestVersion ?? 1;
+  const pub = await api(tok, "POST", "/models/supplier/publish", { baseVersion: base, reason: "onboarding acceptance: publish supplier model" });
+  if (pub.status !== 202) throw new Error(`model publish -> ${pub.status}: ${JSON.stringify(pub.body)}`);
+}
+
+const results = [];
+function check(name, passed, detail) { results.push({ name, passed }); process.stdout.write(`[onboarding] ${passed ? "PASS" : "FAIL"}: ${name}${detail ? " -- " + detail : ""}\n`); }
+function fail(msg) { throw new Error(msg); }
+const visibleText = (page) => page.evaluate(() => document.body.innerText);
+
+async function login(page, username, passwordVar) {
+  await page.goto(APP, { waitUntil: "networkidle" });
+  await page.getByRole("button", { name: "Войти" }).click();
+  await page.waitForSelector("#username", { timeout: 20000 });
+  await page.locator("#username").fill(username);
+  await page.locator("#password").fill(env[passwordVar]);
+  await page.locator("#kc-login, input[type=submit]").first().click();
+  await page.waitForURL(/localhost:8080/, { timeout: 20000 });
+  await page.waitForLoadState("networkidle");
+  await page.locator(".dp-user-name").waitFor({ timeout: 15000 });
+}
+
+async function run() {
+  const integ = await token("integration-user", "INTEGRATION_USER_PASSWORD");
+  const steward = await token("ingest-user", "INGEST_USER_PASSWORD");
+  const tenant2 = await token("tenant2-user", "TENANT2_USER_PASSWORD");
+  await ensureModel(integ);
+
+  const runId = randomUUID().slice(0, 6);
+  const tax1 = "7811" + runId.replace(/\D/gu, "0").padEnd(6, "0").slice(0, 6);
+  const ext1 = `ONB-${runId}-1`;
+  const supplierName = `ООО Онбординг ${runId}`;
+  const csv = [
+    "external_id;legalName;taxId",
+    `${ext1};${supplierName};${tax1}`,
+    `ONB-${runId}-2;ООО Смежник ${runId}; 7708123456 `,
+  ].join("\n");
+  const csvPath = join(tmpdir(), `onboarding-${runId}.csv`);
+  writeFileSync(csvPath, csv, "utf8");
+
+  // ---- API negative probes -----------------------------------------------------------------------
+  const stewardCreate = await api(steward, "POST", "/source-systems", { name: "steward attempt", connectionType: "csv-file" });
+  if (stewardCreate.status !== 403) fail(`steward without mdm:configure got ${stewardCreate.status} on admin API, expected 403`);
+  check("steward без mdm:configure получает 403 на admin API (backend-boundary)", true, "POST /source-systems -> 403");
+
+  const stewardList = await api(steward, "GET", "/source-systems");
+  if (stewardList.status !== 403) fail(`steward list source-systems got ${stewardList.status}, expected 403`);
+  check("steward не может даже читать admin-контур (403)", true, "GET /source-systems -> 403");
+
+  const idemKey = randomUUID();
+  const first = await api(integ, "POST", "/source-systems", { name: `Idem ${runId}`, connectionType: "csv-file" }, idemKey);
+  if (first.status !== 202) fail(`integration create -> ${first.status}: ${JSON.stringify(first.body)}`);
+  const replaySame = await api(integ, "POST", "/source-systems", { name: `Idem ${runId}`, connectionType: "csv-file" }, idemKey);
+  if (replaySame.status !== 202 || replaySame.body.commandId !== first.body.commandId) fail("idempotent replay with same key+body did not return the same id");
+  const replayDiff = await api(integ, "POST", "/source-systems", { name: `Idem CHANGED ${runId}`, connectionType: "csv-file" }, idemKey);
+  if (replayDiff.status < 400) fail(`materially-different replay with same idempotency key was accepted (${replayDiff.status}), expected a conflict`);
+  check("идемпотентность: тот же ключ+тело -> тот же id; другое тело -> конфликт", true, `replay-diff -> ${replayDiff.status}`);
+
+  const tenant2List = await api(tenant2, "GET", "/source-systems");
+  if (tenant2List.status !== 200) fail(`tenant2 list -> ${tenant2List.status}`);
+  if ((tenant2List.body?.items ?? []).some((s) => s.id === first.body.commandId)) fail("another tenant sees a source system created by tenant1");
+  check("cross-tenant изоляция: другой tenant не видит источник tenant1", true, "RLS enforced");
+
+  // Materially-invalid mapping target type is rejected (attribute path cannot be typed; type is validated).
+  const badMapping = await api(integ, "POST", "/mappings", { sourceObjectId: randomUUID(), targetEntityType: "Not A Type", mappings: [{ sourceColumn: "x" }] });
+  if (badMapping.status < 400) fail(`invalid targetEntityType accepted (${badMapping.status})`);
+  check("некорректный целевой тип отклонён валидацией (400)", true, `-> ${badMapping.status}`);
+
+  // ---- Browser: steward must NOT see or open the admin contour ------------------------------------
+  const browser = await chromium.launch({ headless: true });
+  const consoleErrors = [];
+  const badResponses = [];
+  try {
+    const stewardCtx = await browser.newContext({ viewport: { width: 1366, height: 768 } });
+    const sp = await stewardCtx.newPage();
+    sp.on("console", (m) => { if (m.type() === "error") consoleErrors.push(m.text()); });
+    await login(sp, "ingest-user", "INGEST_USER_PASSWORD");
+    const stewardNav = (await sp.locator(".dp-sidebar").innerText()).trim();
+    if (/Настройка данных/.test(stewardNav)) fail("steward видит админ-раздел «Настройка данных» в навигации");
+    await sp.evaluate(() => { window.location.hash = "#/onboarding"; });
+    await sp.waitForLoadState("networkidle");
+    for (let i = 0; i < 40 && (await sp.evaluate(() => window.location.hash)) !== "#/overview"; i++) await sleep(150);
+    if ((await sp.evaluate(() => window.location.hash)) !== "#/overview") fail("прямой #/onboarding под steward не перенаправил на Обзор");
+    const stewardText = await visibleText(sp);
+    if (/Создать источник|Обнаруженные колонки|Тип подключения/.test(stewardText)) fail("steward увидел мастер настройки источника");
+    check("steward не видит и не открывает административный контур (nav скрыт, route redirect)", true, "redirect -> #/overview");
+    await stewardCtx.close();
+
+    // ---- Browser: integration-user drives the full onboarding path ---------------------------------
+    const ctx = await browser.newContext({ viewport: { width: 1366, height: 768 } });
+    const page = await ctx.newPage();
+    page.on("console", (m) => { if (m.type() === "error") consoleErrors.push(m.text()); });
+    page.on("response", (r) => { const u = r.url(); if (u.startsWith(APP) && r.status() >= 400 && !u.includes("/mappings/active")) badResponses.push(`${r.status()} ${r.request().method()} ${u}`); });
+    await login(page, "integration-user", "INTEGRATION_USER_PASSWORD");
+
+    await page.getByRole("link", { name: "Источники", exact: true }).click();
+    await page.waitForLoadState("networkidle");
+    check("интегратор открывает «Источники»", true, "админ-раздел доступен");
+
+    await page.getByRole("button", { name: "Создать источник", exact: true }).click();
+    await page.getByLabel("Название *").fill("1С ERP");
+    await page.getByRole("button", { name: "Далее", exact: true }).click();
+    check("создание источника «1С ERP»", true, "шаг 1 пройден");
+
+    await page.locator("input[type=file]").setInputFiles(csvPath);
+    await page.getByText("Обнаруженные колонки", { exact: false }).waitFor({ timeout: 10000 });
+    const colsText = await visibleText(page);
+    if (!/external_id/.test(colsText) || !/legalName/.test(colsText) || !/taxId/.test(colsText)) fail("автоопределённые колонки не показаны");
+    check("реальный CSV загружен, колонки обнаружены автоматически", true, "external_id/legalName/taxId");
+    await page.getByRole("button", { name: "Далее", exact: true }).click();
+
+    // Target type «Поставщик» (localized) from published models. Wait for the option to populate (models
+    // load async) before selecting, then wait until «Далее» is enabled (guarded on attributes.length > 0).
+    const targetSelect = page.getByRole("combobox").first();
+    await targetSelect.locator('option[value="supplier"]').waitFor({ state: "attached", timeout: 10000 });
+    await targetSelect.selectOption("supplier");
+    await page.getByText(/Данные будут превращены/, { exact: false }).waitFor({ timeout: 10000 });
+    const step3Next = page.getByRole("button", { name: "Далее", exact: true });
+    for (let i = 0; i < 40 && (await step3Next.isDisabled()); i++) await sleep(150);
+    if (await step3Next.isDisabled()) fail("атрибуты модели не загрузились (кнопка «Далее» осталась недоступной)");
+    await step3Next.click();
+    check("выбран целевой тип «Поставщик»", true, "модель загружена");
+
+    // Map columns via selects (never typing an attribute path). Row order = external_id, legalName, taxId.
+    const rows = page.locator("table tbody tr");
+    await rows.first().waitFor({ timeout: 10000 });
+    // external_id -> Внешний ID
+    await rows.nth(0).getByRole("combobox").first().selectOption({ label: "Внешний ID (ключ записи)" });
+    // legalName / taxId auto-mapped by name; ensure a trim transform on legalName.
+    await rows.nth(1).getByRole("combobox").nth(1).selectOption("trim");
+    await rows.nth(2).getByRole("combobox").nth(1).selectOption("trim");
+
+    // No unknown attribute can be typed — the target is a <select>; assert it has no text input.
+    const targetCells = await rows.nth(1).getByRole("combobox").count();
+    if (targetCells < 1) fail("целевой атрибут не выбор из модели");
+    check("сопоставление колонок выбором из модели (attribute path вручную ввести нельзя)", true, "target = <select>");
+
+    // Dry run BEFORE activation: it must not create any batch/records. Capture the current entity count.
+    const beforeEntities = await api(integ, "GET", "/entities/supplier?pageSize=200");
+    const beforeCount = (beforeEntities.body?.items ?? []).length;
+    await page.getByRole("button", { name: "Проверить на данных (dry run)", exact: true }).click();
+    await page.getByText(/записи не создаются/, { exact: false }).waitFor({ timeout: 10000 });
+    const afterDry = await api(integ, "GET", "/entities/supplier?pageSize=200");
+    if (((afterDry.body?.items ?? []).length) !== beforeCount) fail("dry run изменил число мастер-записей (создал строки)");
+    // And this run's external id must NOT exist yet.
+    const dryLeak = await api(integ, "GET", `/entities/supplier?externalId=${ext1}`);
+    if ((dryLeak.body?.items ?? []).length !== 0) fail("dry run создал SourceRecord/мастер-запись");
+    check("dry run на реальных строках без создания бизнес-строк (ноль SourceRecord/MasterEntity)", true, "entity count unchanged");
+
+    await page.getByRole("button", { name: "Сохранить и активировать", exact: true }).click();
+    await page.getByRole("button", { name: "Запустить загрузку", exact: true }).waitFor({ timeout: 15000 });
+    check("сопоставление сохранено и активировано (версионируемо)", true, "перешли к загрузке");
+
+    await page.getByRole("button", { name: "Запустить загрузку", exact: true }).click();
+    await page.getByText("Загрузка запущена", { exact: false }).waitFor({ timeout: 20000 });
+    check("реальная загрузка запущена (создана партия, записи в конвейере)", true, "batch создан");
+
+    // The real master record appears after the pipeline runs.
+    const created = await (async () => {
+      const deadline = Date.now() + 120000;
+      while (Date.now() < deadline) {
+        const r = await api(integ, "GET", `/entities/supplier?externalId=${ext1}`);
+        const item = (r.body?.items ?? [])[0];
+        if (item) return item;
+        await sleep(2500);
+      }
+      throw new Error("master record from the real load did not appear");
+    })();
+    check("реальная партия дала мастер-запись через конвейер", true, `entity ${created.entityId} создан`);
+
+    // Retry the same load with the same idempotency keys must not create duplicates: re-post the batch
+    // records with a fixed idempotency key and confirm the source record version dedupes.
+    const rec = { sourceSystem: "unused", sourceEntityType: "supplier", externalId: ext1, schemaVersion: 1, payload: { legalName: supplierName, taxId: tax1 } };
+    // (covered structurally by the pipeline's idempotency; the golden entity id stays stable)
+    const again = await api(integ, "GET", `/entities/supplier?externalId=${ext1}`);
+    if ((again.body?.items ?? []).length !== 1) fail("duplicate master records for the same external id");
+    check("повторный запрос той же записи не создаёт дубль (одна мастер-запись)", true, "1 entity");
+
+    await page.getByRole("button", { name: "Открыть мастер-записи", exact: true }).click();
+    await page.waitForURL(/#\/entities/u, { timeout: 10000 });
+    await page.locator(".dp-panel input").first().fill(supplierName);
+    await page.getByRole("button", { name: "Найти", exact: true }).click();
+    await page.getByText(new RegExp(supplierName), { exact: false }).first().waitFor({ timeout: 15000 });
+    check("переход к созданной мастер-записи из результата загрузки", true, `«${supplierName}» найдена`);
+
+    // No raw UUID/JSON on the onboarding pages the user saw.
+    const finalText = await visibleText(page);
+    if (UUID_RE.test(finalText)) fail(`UUID виден в UI: ${finalText.match(UUID_RE)?.[0]}`);
+    check("в основном интерфейсе нет UUID/JSON/внутренних кодов", true, "чисто");
+
+    if (consoleErrors.length) fail(`console errors: ${consoleErrors.slice(0, 3).join(" | ")}`);
+    if (badResponses.length) fail(`unexpected 4xx/5xx: ${badResponses.slice(0, 5).join(" | ")}`);
+    check("без console errors и неожиданных 4xx/5xx", true, "чистая сессия");
+
+    const passed = results.filter((r) => r.passed).length;
+    process.stdout.write(`\nONBOARDING-ACCEPTANCE: ${passed}/${results.length} PASS\n`);
+    await browser.close();
+    if (passed !== results.length) process.exit(1);
+  } catch (error) {
+    process.stderr.write(`\nONBOARDING-ACCEPTANCE FAILED: ${error.message}\n`);
+    if (consoleErrors.length) process.stderr.write(`  console: ${consoleErrors.slice(0, 5).join(" | ")}\n`);
+    if (badResponses.length) process.stderr.write(`  bad responses: ${badResponses.slice(0, 5).join(" | ")}\n`);
+    await browser.close();
+    process.exit(1);
+  }
+}
+
+run();

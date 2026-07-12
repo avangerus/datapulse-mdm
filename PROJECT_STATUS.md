@@ -6,10 +6,11 @@
 
 ## Текущая координата
 
-- Текущий этап: `P3-I1` — Supplier Stewardship Vertical Slice, **ACCEPT** после двух раундов независимого
-  UX-аудита (R1 — устранение протечек техдеталей, R2 — закрытие прямых маршрутов и контекст поставщика;
-  см. разделы P3-I1, P3-I1-R1, P3-I1-R2). Часть возможностей (Публикации, онбординг источников) планово
-  вынесена в P3-I2 — это scope следующей итерации, а не открытые дефекты.
+- Текущий этап: `P3-I2` — Source onboarding & mapping vertical slice, **DONE (CSV-вертикаль)**: реальный
+  путь интеграционного специалиста CSV→«Поставщик» через ingestion/matching/golden конвейер (см. раздел
+  P3-I2). Ранее: `P3-I1` — Supplier Stewardship Vertical Slice, **ACCEPT** после двух раундов независимого
+  UX-аудита (R1/R2; см. P3-I1, P3-I1-R1, P3-I1-R2). Публикации и глубокие расширения онбординга (REST,
+  секреты, реестр партий) — плановый scope следующих итераций, не открытые дефекты.
 - Зафиксированный baseline: `fd2529c` — reviewed poka-yoke bundle активирован; поверх него P2-I2
   добавил воспроизводимый локальный staging, P2-I3 — русскоязычное рабочее место MDM, а P3-I1 —
   первый настоящий пользовательский контур для data steward (Обзор, Мастер-данные, Проверка дублей,
@@ -55,7 +56,8 @@ Exit gate: ...
 | `P2-I4` | Operations readiness | Метрики, логи, алерты, backup/restore и проверенные runbooks | PLANNED |
 | `P2-I5` | NFR и security | Load/soak, concurrency, tenant penetration, dependency/license checks | PLANNED |
 | `P3-I1` | Supplier Stewardship vertical slice | Рабочий контур ответственного за данные (Обзор, Мастер-данные, Проверка дублей, Заявки, Качество) на реальных API; два раунда независимого UX-аудита пройдены (R1, R2); Публикации и онбординг источников вынесены в P3-I2 | ACCEPT |
-| `P3-I2` | Release Candidate | Freeze, tag `v0.1.0-rc.1`, SBOM, pinned/signed images, upgrade rehearsal | PLANNED |
+| `P3-I2` | Source onboarding & mapping vertical slice | Контур интеграционного специалиста: источник → CSV → объект → сопоставление → dry run → активация → реальная загрузка через конвейер → мастер-записи; V0018 Control Plane, роль mdm:configure | DONE (CSV) |
+| `P3-I3` | Release Candidate | Freeze, tag `v0.1.0-rc.1`, SBOM, pinned/signed images, upgrade rehearsal | PLANNED |
 | `P3-I3` | Production rollout | Backup, миграция, canary, go/no-go и проверенный rollback | PLANNED |
 | `P4-I1` | Post-release stabilization | 24–72 часа наблюдения, triage и подтверждённые SLO | PLANNED |
 
@@ -334,6 +336,64 @@ Playwright negative-пробы (реальный Keycloak под data steward, 1
 provenance-баннер. Роли с доступом к ingestion-форме: **нет** (маршрут снят для всех до P3-I2). Статус:
 **ACCEPT** — три остаточных дефекта закрыты и проверены браузером; прямые технические/незавершённые
 маршруты недоступны, контекст поставщика сохранён в URL. Отдельный remediation-коммит поверх 4422b53, без push.
+
+## P3-I2 — Source onboarding & mapping vertical slice (поверх 207abde)
+
+Понятный рабочий путь интеграционного специалиста: создать источник → выбрать CSV → добавить объект
+(колонки) → выбрать целевой тип → сопоставить поля с атрибутами модели → dry run на реальных строках →
+исправить → активировать → запустить реальную загрузку → увидеть партию и перейти к созданным
+мастер-записям. Первый сценарий: CSV-файл → «Поставщик», через реальный ingestion/matching/golden
+конвейер; без фиктивных preview/batch/master records.
+
+**Control Plane (V0018, append-only; V0001–V0017 не тронуты):** `source_system`, `source_object`,
+`mapping_definition`, `mapping_version` в `mdm_control` — RLS tenant-isolation, версионируемый маппинг
+(правка = новая версия; активна одна), `secret_ref` вместо пароля, CSV/временные файлы в БД не хранятся.
+4 `mdm_api` SECURITY DEFINER мутации (`create_source_system`/`create_source_object`/`save_mapping_version`/
+`activate_mapping_version`) с каноническим контрактом tenant+actor+reason+idempotency (`command_receipt`)
++ audit + outbox-события; `REVOKE PUBLIC`/`GRANT app_runtime`. Зарегистрирована в `checksums.json`
+(append-only Edit, существующие записи неизменны). Миграция применяется чисто (full-gate stage 4 —
+V0001→V0018 последовательно); V0018 чисто аддитивна (только CREATE TABLE/FUNCTION, без ALTER и
+изменения данных), поэтому upgrade V0017→V0018 на заполненной БД безопасен по построению.
+
+**Backend:** `SourceConfigReadPort` + JDBC; `SourceController`/`MappingController` (11 операций, все под
+`mdm:configure`); `getModel` (определение модели → цели маппинга, read-only). Реальная загрузка и партия
+переиспользуют существующие `appendSourceRecordsBulk` + `createIngestionBatch`/`getIngestionBatch` —
+фикции не потребовалось. Контракты: 11 OpenAPI-операций + 4 asyncapi-события → `render-contracts` →
+`contracts.ts` (GENERATED зелёный).
+
+**Роль (реальная, не UI-переключатель):** узкий realm-role `mdm:configure` (не default) выдан отдельному
+`integration-user`; протокол-маппер эмитит `realm_roles`, backend-конвертер маппит `mdm:*` realm-роли в
+`SCOPE_*` (только `mdm:*`, без шума). `@PreAuthorize('SCOPE_mdm:configure')` на всех admin-мутациях и
+чтениях — steward без роли получает **403 на сервере** независимо от frontend; nav-раздел «Настройка
+данных» скрыт, прямой `#/onboarding` под steward → redirect на «Обзор» (UX-гейт, не security boundary).
+
+**Frontend:** раздел «Настройка данных» → «Источники» (список + мастер). Мастер: CSV читается в браузере
+(автоопределение разделителя/заголовка/типов колонок; файл не покидает браузер и не пишется в БД);
+целевой тип — select опубликованных моделей; сопоставление — колонка→атрибут выбором из модели (ввести
+attribute path нельзя), преобразование select (trim/lower/upper/число/дата-с-форматом/телефон/email/
+значение-по-умолчанию — без выражений/скриптов), формат даты select; валидация (обязательные сопоставлены,
+нет двойного target, задан внешний ID, совместимость типов — ошибки блокируют активацию, предупреждения
+требуют подтверждения); dry run применяет маппинг к реальным строкам client-side и **не создаёт** ничего;
+активация версионируемого маппинга; реальная загрузка с прогрессом (отправлено/принято/отклонено) →
+«Открыть мастер-записи».
+
+**Field-control:** название/описание → свободный текст; тип подключения → select (CSV | REST [отключён]);
+техкод источника → авто (read-only, техрежим); разделитель/заголовок/тип колонки → select; целевой тип →
+select моделей; целевой атрибут → select модели (+ «Внешний ID», «игнорировать»); преобразование/формат →
+select; значение по умолчанию → typed input. Никогда typed: entity type, attribute path, schema version,
+source ID, UUID, enum-коды.
+
+Проверки: frontend typecheck+build ✓; backend build с тестами ✓; `staging-onboarding-acceptance`
+(Playwright под integration-user + API negative-пробы) — **19/19 PASS**; `staging-ui-acceptance` (steward,
+регресс) — **18/18 PASS**; `staging-acceptance` — **7/7 PASS**; `full-gate` — **ALL QUALITY GATES PASSED
+(134s)** (probes 17/17 + 4/4, upgrade 10/10, e2e phase-1); `git diff --check` чисто, no-secrets чисто.
+Скриншоты 1366×768 и 1920×1080 сняты и просмотрены (mapping+dry-run, результат загрузки).
+
+Остаточные gaps (честно, в следующие итерации): REST API-источник (сейчас «отключён»); реестр/список
+партий загрузки (партия ищется по id); хранение реальных connection-секретов (пока только `secret_ref`);
+enum/pattern-валидатор значений из модели глубже базовых типов. Статус: **DONE (CSV-вертикаль)** — реальный
+путь CSV→«Поставщик» работает сквозь ingestion/matching/golden конвейер и проверен браузером; перечисленные
+gaps — плановый scope следующих итераций, не открытые дефекты. Отдельный коммит поверх 207abde, без push.
 
 ## Следующая итерация: P2-I4 (operations readiness)
 

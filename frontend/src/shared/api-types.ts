@@ -238,3 +238,67 @@ export type ManualOverrideView = Readonly<{
 export type ManualOverridePage = Readonly<{
   items: readonly ManualOverrideView[];
 }>;
+
+// ---- P3-I2 source onboarding & mapping (admin/integration contour) --------------------------------
+
+export type ConnectionType = "csv-file" | "rest-api";
+
+export type SourceSystem = Readonly<{
+  id: Uuid;
+  code: string;
+  name: string;
+  description: string;
+  connectionType: ConnectionType;
+  status: string;
+  createdAt: string;
+}>;
+
+export type SourceSystemPage = Readonly<{ items: readonly SourceSystem[] }>;
+
+export type SourceColumn = Readonly<{ name: string; type: string; samples?: readonly string[] }>;
+
+export type SourceObject = Readonly<{
+  id: Uuid;
+  sourceSystemId: Uuid;
+  code: string;
+  name: string;
+  columns: readonly SourceColumn[];
+  createdAt: string;
+}>;
+
+export type SourceObjectPage = Readonly<{ items: readonly SourceObject[] }>;
+
+export type ModelDefinition = Readonly<{
+  modelId: string;
+  version: number;
+  status: string;
+  definition: Record<string, unknown>;
+}>;
+
+export type MappingRow = Readonly<{
+  sourceColumn: string;
+  targetAttribute?: string;
+  transform?: string;
+  params?: Record<string, unknown>;
+  ignore?: boolean;
+}>;
+
+export type MappingSummary = Readonly<{
+  mappingDefinitionId: Uuid;
+  sourceObjectId: Uuid;
+  targetEntityType: string;
+  activeVersion?: number;
+  activeVersionId?: Uuid;
+}>;
+
+export type MappingPage = Readonly<{ items: readonly MappingSummary[] }>;
+
+export type MappingVersion = Readonly<{
+  id: Uuid;
+  mappingDefinitionId: Uuid;
+  version: number;
+  mappings: readonly MappingRow[];
+  checksum: string;
+  status: string;
+  createdAt: string;
+}>;

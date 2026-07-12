@@ -1,5 +1,6 @@
 // GENERATED. Changes are overwritten by contracts.
 export const operations = {
+  "activateMapping": { method: "POST", path: "/mappings/versions/{mappingVersionId}/activate" },
   "appendSourceRecord": { method: "POST", path: "/source-records" },
   "appendSourceRecordsBulk": { method: "POST", path: "/source-records/bulk" },
   "approveChangeRequest": { method: "POST", path: "/change-requests/{changeRequestId}/approve" },
@@ -7,21 +8,30 @@ export const operations = {
   "createChangeRequest": { method: "POST", path: "/entities/{entityId}/change-requests" },
   "createIngestionBatch": { method: "POST", path: "/ingestion-batches" },
   "createModel": { method: "POST", path: "/models" },
+  "createSourceObject": { method: "POST", path: "/source-systems/{sourceSystemId}/objects" },
+  "createSourceSystem": { method: "POST", path: "/source-systems" },
+  "getActiveMapping": { method: "GET", path: "/mappings/active" },
   "getChangeRequest": { method: "GET", path: "/change-requests/{changeRequestId}" },
   "getEntityLineage": { method: "GET", path: "/entities/{entityType}/{entityId}/lineage" },
   "getEntityVersion": { method: "GET", path: "/entities/{entityType}/{entityId}/versions/{version}" },
   "getGoldenRecord": { method: "GET", path: "/entities/{entityType}/{entityId}" },
   "getIngestionBatch": { method: "GET", path: "/ingestion-batches/{batchId}" },
+  "getMappingVersion": { method: "GET", path: "/mappings/versions/{mappingVersionId}" },
   "getMatchCase": { method: "GET", path: "/match-cases/{matchCaseId}" },
+  "getModel": { method: "GET", path: "/models/{modelId}" },
+  "getSourceSystem": { method: "GET", path: "/source-systems/{sourceSystemId}" },
   "listChangeRequests": { method: "GET", path: "/change-requests" },
   "listEntities": { method: "GET", path: "/entities/{entityType}" },
   "listEntitySources": { method: "GET", path: "/entities/{entityType}/{entityId}/sources" },
   "listEntityVersions": { method: "GET", path: "/entities/{entityType}/{entityId}/versions" },
   "listManualOverrides": { method: "GET", path: "/entities/{entityType}/{entityId}/overrides" },
+  "listMappings": { method: "GET", path: "/mappings" },
   "listMatchCases": { method: "GET", path: "/match-cases" },
   "listModelVersions": { method: "GET", path: "/models/{modelId}/versions" },
   "listModels": { method: "GET", path: "/models" },
   "listQualityIssues": { method: "GET", path: "/entities/{entityType}/{entityId}/quality-issues" },
+  "listSourceObjects": { method: "GET", path: "/source-systems/{sourceSystemId}/objects" },
+  "listSourceSystems": { method: "GET", path: "/source-systems" },
   "mergeMatchCase": { method: "POST", path: "/match-cases/{matchCaseId}/merge" },
   "publishChangeRequest": { method: "POST", path: "/change-requests/{changeRequestId}/publish" },
   "publishModel": { method: "POST", path: "/models/{modelId}/publish" },
@@ -29,6 +39,7 @@ export const operations = {
   "rejectMatchCase": { method: "POST", path: "/match-cases/{matchCaseId}/reject" },
   "releaseManualOverride": { method: "POST", path: "/overrides/{overrideId}/release" },
   "resolveQualityIssue": { method: "POST", path: "/quality-issues/{issueId}/resolve" },
+  "saveMapping": { method: "POST", path: "/mappings" },
   "setManualOverride": { method: "POST", path: "/entities/{entityType}/{entityId}/overrides" },
   "submitChangeRequest": { method: "POST", path: "/change-requests/{changeRequestId}/submit" },
   "transitionEntityLifecycle": { method: "POST", path: "/entities/{entityType}/{entityId}/lifecycle" },
@@ -37,4 +48,4 @@ export const operations = {
 } as const;
 
 export type OperationId = keyof typeof operations;
-export type EventType = "cannot-link.recorded.v1" | "change-request.approved.v1" | "change-request.created.v1" | "change-request.published.v1" | "change-request.rejected.v1" | "change-request.submitted.v1" | "entity.membership-added.v1" | "entity.membership-removed.v1" | "golden-record.calculated.v1" | "golden-record.published.v1" | "golden-record.quality-changed.v1" | "ingestion.batch-closed.v1" | "ingestion.batch-registered.v1" | "lifecycle-approval.recorded.v1" | "manual-override.released.v1" | "manual-override.set.v1" | "match-case.resolved.v1" | "match-case.review-required.v1" | "model.drafted.v1" | "model.published.v1" | "quality-issue.recorded.v1" | "quality-issue.resolved.v1" | "source-record.received.v1" | "source-record.rejected.v1";
+export type EventType = "cannot-link.recorded.v1" | "change-request.approved.v1" | "change-request.created.v1" | "change-request.published.v1" | "change-request.rejected.v1" | "change-request.submitted.v1" | "entity.membership-added.v1" | "entity.membership-removed.v1" | "golden-record.calculated.v1" | "golden-record.published.v1" | "golden-record.quality-changed.v1" | "ingestion.batch-closed.v1" | "ingestion.batch-registered.v1" | "lifecycle-approval.recorded.v1" | "manual-override.released.v1" | "manual-override.set.v1" | "mapping.activated.v1" | "mapping.saved.v1" | "match-case.resolved.v1" | "match-case.review-required.v1" | "model.drafted.v1" | "model.published.v1" | "quality-issue.recorded.v1" | "quality-issue.resolved.v1" | "source-object.added.v1" | "source-record.received.v1" | "source-record.rejected.v1" | "source-system.created.v1";
