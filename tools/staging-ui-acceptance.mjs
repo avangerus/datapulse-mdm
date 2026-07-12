@@ -216,18 +216,31 @@ async function run() {
     if (RAW_SCOPE_RE.test(overview)) fail(`на Обзоре виден сырой scope-код: ${overview.match(RAW_SCOPE_RE)?.[0]}`);
     check("Обзор: человекочитаемое имя пользователя, без UUID и raw-scope", true, `пользователь «${userName}»`);
 
+    // 3b. No dead-end sections in the main navigation: Publications (no delivery API) and source
+    // onboarding (no schema-driven ingestion) are deferred to P3-I2 and must be absent from the sidebar.
+    const nav = (await page.locator(".dp-sidebar").innerText()).trim();
+    if (/Публикации/.test(nav)) fail("в навигации остался тупиковый раздел «Публикации»");
+    if (/Источники и загрузки|Администрирование/.test(nav)) fail("в навигации остался отложенный раздел загрузки источников");
+    check("в навигации нет тупиковых разделов (Публикации/Источники убраны, отложены в P3-I2)", true, "чистая IA стюарда");
+
     // 4 + 5. Open the master-records list, search an existing supplier, open the card by click (no UUID).
     await searchAndOpen(page, "Вектор");
     await page.getByText(new RegExp(vektor.name), { exact: false }).first().waitFor({ timeout: 15000 });
     check("список поставщиков, поиск и открытие карточки кликом (без ручного UUID)", true, `запись «${vektor.name}»`);
 
-    // 6. Golden Record + provenance visible on the card (Обзор tab is default).
+    // 6. Golden Record + provenance visible on the card (Обзор tab is default): business attribute
+    // name, source system, plain-language rule and confidence — and NO raw path / rule id / survivorship
+    // id / UUID / JSON on the main path (those live only inside «Технические сведения»).
     const card = await visibleText(page);
-    if (!/Правило отбора/.test(card)) fail("на карточке нет provenance (столбец «Правило отбора»)");
+    if (!/Источник/.test(card)) fail("на карточке нет столбца «Источник» (система-источник значения)");
+    if (!/Правило выбора/.test(card)) fail("на карточке нет provenance (столбец «Правило выбора»)");
     if (!/Достоверность/.test(card)) fail("на карточке нет достоверности значений");
+    if (!/Эталонная запись/.test(card)) fail("на карточке нет термина «Эталонная запись»");
     if (UUID_RE.test(card)) fail(`на карточке виден UUID вне технических сведений: ${card.match(UUID_RE)?.[0]}`);
     if (/\{\s*"/.test(card)) fail("на карточке виден raw JSON вне технического режима");
-    check("Golden Record и происхождение значений на карточке (без UUID/JSON)", true, "правило отбора + достоверность");
+    if (/\/legalName|\/taxId/.test(card)) fail("на карточке виден сырой attribute path вне технического режима");
+    if (/taxIdRecent|legalNameRecent|survivorship/.test(card)) fail("на карточке видно техническое имя survivorship-правила");
+    check("Эталонная запись: бизнес-имя, источник, правило и достоверность (без пути/rule id/UUID/JSON)", true, "источник + правило выбора + достоверность");
 
     // 7. Source records tab.
     await page.getByRole("button", { name: "Исходные записи", exact: true }).click();
@@ -252,14 +265,34 @@ async function run() {
     // The match matrix shows the NORMALISED source-record previews (lowercased «вектор»), so match
     // case-insensitively rather than against the golden's original-cased «ООО Вектор».
     await page.getByText(/вектор/i, { exact: false }).first().waitFor({ timeout: 15000 });
-    check("открытие сравнения дублей (совпадения и конфликты)", true, "матрица сравнения показана");
+    // Natural-language decision + predicted merge result, NOT a raw feature matrix. Feature ids
+    // (taxIdExact/legalNameSimilarity), weights and fractional scores must stay in «Технические
+    // сведения» (a closed <details>, so excluded from innerText).
+    const dup = await visibleText(page);
+    if (!/Почему записи считаются дублями/.test(dup)) fail("нет понятного объяснения «Почему записи считаются дублями»");
+    if (!/(совпадает|похоже на|различается)/.test(dup)) fail("объяснение дубля не на естественном языке (нет «совпадает/похоже на/различается»)");
+    if (!/Если объединить/.test(dup)) fail("нет предполагаемого результата объединения («Если объединить»)");
+    if (/taxIdExact|legalNameSimilarity/.test(dup)) fail("на экране дубля виден технический feature id вне «Технических сведений»");
+    if (/\/legalName|\/taxId/.test(dup)) fail("на экране дубля виден сырой attribute path вне технического режима");
+    if (UUID_RE.test(dup)) fail(`на экране дубля виден UUID вне технических сведений: ${dup.match(UUID_RE)?.[0]}`);
+    check("сравнение дублей на естественном языке + результат объединения (без feature id/пути/UUID)", true, "«Почему дубли» + «Если объединить»");
 
     // 10. Create a change request via the ordinary human form (no JSON Patch in the primary UI).
     await searchAndOpen(page, "Вектор");
     await page.getByRole("button", { name: "Создать заявку", exact: true }).click();
     const cr = page.locator(".dp-panel").filter({ hasText: "Новая заявка на изменение" });
-    await cr.getByLabel(/^Новое значение для/).first().fill(`${vektor.name} (проверено)`);
-    await cr.locator("textarea").fill("приёмка UI: сквозной сценарий data steward");
+    // Field-control check: «Что меняем» must be a <select> (business attribute names, not a free path),
+    // «Текущее значение» read-only, «Новое значение» a schema-driven control (input/select, not JSON).
+    const changeField = cr.getByRole("combobox").first();
+    if ((await changeField.count()) === 0) fail("поле «Что меняем» не выпадающий список (нет выбора атрибута из модели)");
+    const currentField = cr.getByLabel("Текущее значение");
+    if ((await currentField.getAttribute("readonly")) === null) fail("поле «Текущее значение» не read-only");
+    const newValueControl = cr.getByLabel(/^Новое значение для/).first();
+    const newValueTag = await newValueControl.evaluate((el) => el.tagName.toLowerCase());
+    if (!["input", "select", "textarea"].includes(newValueTag)) fail(`поле «Новое значение» не редактор значения (тег ${newValueTag})`);
+    check("field-control формы заявки: атрибут=select, текущее=read-only, новое=редактор значения", true, `новое значение = <${newValueTag}>`);
+    await newValueControl.fill(`${vektor.name} (проверено)`);
+    await cr.locator("textarea").fill("приёмка UI: сквозной сценарий ответственного за данные");
     // The primary form must NOT expose JSON Patch fields (op/path); the JSON is only in a collapsed block.
     const crText = await cr.evaluate((el) => el.innerText);
     if (/"op"|"path"|JSON Patch(?!\))/.test(crText) && !/Технический режим/.test(crText)) fail("форма заявки показывает JSON Patch вне технического режима");

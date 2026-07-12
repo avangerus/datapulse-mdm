@@ -4,11 +4,14 @@ import { mutationContext, readContext } from "../../platform/session";
 import type { AcceptedCommand, ManualOverridePage } from "../../shared/api-types";
 import { useApiMutation, useApiQuery } from "../../shared/use-api";
 import { EmptyState, Field, MutationStatus, Panel, QueryView, ReasonField, TechnicalDetails } from "../../shared/ui/primitives";
+import { SchemaField, inferFieldType } from "../../shared/ui/SchemaField";
+import { attributeLabel } from "../../shared/i18n";
 import { formatDateTime, formatValue } from "../../shared/format";
 
 export type OverridesPanelProps = Readonly<{
   entityType: string;
   entityId: string;
+  payload: Record<string, unknown>;
   onChanged?: () => void;
 }>;
 
@@ -46,7 +49,8 @@ export function OverridesPanel(props: OverridesPanelProps) {
     }
   }
 
-  const [attributePath, setAttributePath] = useState("");
+  const attributes = Object.keys(props.payload);
+  const [attribute, setAttribute] = useState(attributes[0] ?? "");
   const [rawValue, setRawValue] = useState("");
   const [validUntil, setValidUntil] = useState("");
   const [overrideReason, setOverrideReason] = useState("");
@@ -55,7 +59,7 @@ export function OverridesPanel(props: OverridesPanelProps) {
     invoke<AcceptedCommand>("setManualOverride", mutationContext(), {
       params: { entityType: props.entityType, entityId: props.entityId },
       body: {
-        attributePath,
+        attributePath: `/${attribute}`,
         value: parseOverrideValue(rawValue),
         reason: overrideReason,
         ...(validUntil === "" ? {} : { validUntil: new Date(validUntil).toISOString() }),
@@ -66,7 +70,7 @@ export function OverridesPanel(props: OverridesPanelProps) {
   async function handleSet() {
     const ok = await setMutation.execute();
     if (ok) {
-      setAttributePath("");
+      setAttribute(attributes[0] ?? "");
       setRawValue("");
       setValidUntil("");
       setOverrideReason("");
@@ -76,7 +80,7 @@ export function OverridesPanel(props: OverridesPanelProps) {
   }
 
   const canRelease = releaseReason.trim().length >= 3;
-  const canSet = attributePath.trim().length > 0 && overrideReason.trim().length >= 3;
+  const canSet = attribute.trim().length > 0 && overrideReason.trim().length >= 3;
 
   return (
     <Panel title="Ручные фиксации значений">
@@ -102,7 +106,7 @@ export function OverridesPanel(props: OverridesPanelProps) {
                   <tbody>
                     {page.items.map((item) => (
                       <tr key={item.overrideId}>
-                        <td>{item.attributePath}</td>
+                        <td>{attributeLabel(item.attributePath)}</td>
                         <td>{formatValue(item.value)}</td>
                         <td>{item.lockedBy}</td>
                         <td>{item.reason}</td>
@@ -135,21 +139,32 @@ export function OverridesPanel(props: OverridesPanelProps) {
       <MutationStatus state={releaseMutation.state} doneMessage="Фиксация снята" />
 
       <h3>Зафиксировать значение</h3>
-      <div className="dp-filters">
-        <Field label="Путь атрибута *">
-          <input
-            value={attributePath}
-            placeholder="/legalName"
-            onChange={(event) => setAttributePath(event.target.value)}
-          />
-        </Field>
-        <Field label="Значение">
-          <input value={rawValue} onChange={(event) => setRawValue(event.target.value)} />
-        </Field>
-        <Field label="Действует до">
-          <input type="datetime-local" value={validUntil} onChange={(event) => setValidUntil(event.target.value)} />
-        </Field>
-      </div>
+      {attributes.length === 0 ? (
+        <p className="dp-field-hint">У записи пока нет атрибутов для фиксации.</p>
+      ) : (
+        <div className="dp-filters">
+          <Field label="Атрибут *">
+            <select value={attribute} onChange={(event) => setAttribute(event.target.value)}>
+              {attributes.map((key) => (
+                <option key={key} value={key}>
+                  {attributeLabel(key)}
+                </option>
+              ))}
+            </select>
+          </Field>
+          <Field label="Значение">
+            <SchemaField
+              type={inferFieldType(props.payload[attribute])}
+              value={rawValue}
+              ariaLabel={`Значение для «${attributeLabel(attribute)}»`}
+              onChange={setRawValue}
+            />
+          </Field>
+          <Field label="Действует до">
+            <input type="datetime-local" value={validUntil} onChange={(event) => setValidUntil(event.target.value)} />
+          </Field>
+        </div>
+      )}
       <ReasonField value={overrideReason} onChange={setOverrideReason} />
       <div className="dp-actions">
         <button type="button" className="dp-button" disabled={!canSet} onClick={handleSet}>

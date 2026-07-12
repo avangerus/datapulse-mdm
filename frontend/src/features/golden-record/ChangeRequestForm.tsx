@@ -4,6 +4,8 @@ import { mutationContext } from "../../platform/session";
 import type { AcceptedCommand, ChangeOperation } from "../../shared/api-types";
 import { useApiMutation } from "../../shared/use-api";
 import { Field, MutationStatus, Panel, ReasonField } from "../../shared/ui/primitives";
+import { SchemaField, inferFieldType } from "../../shared/ui/SchemaField";
+import { attributeLabel } from "../../shared/i18n";
 import { formatValue } from "../../shared/format";
 
 export type ChangeRequestFormProps = Readonly<{
@@ -87,7 +89,7 @@ export function ChangeRequestForm(props: ChangeRequestFormProps) {
                 <select value={row.attribute} onChange={(event) => updateRow(row.id, { attribute: event.target.value })}>
                   {attributes.map((attribute) => (
                     <option key={attribute} value={attribute}>
-                      {attribute}
+                      {attributeLabel(attribute)}
                     </option>
                   ))}
                 </select>
@@ -96,10 +98,11 @@ export function ChangeRequestForm(props: ChangeRequestFormProps) {
                 <input value={formatValue(current)} readOnly aria-readonly="true" />
               </Field>
               <Field label="Новое значение *">
-                <input
+                <SchemaField
+                  type={inferFieldType(current)}
                   value={row.newValue}
-                  aria-label={`Новое значение для ${row.attribute}`}
-                  onChange={(event) => updateRow(row.id, { newValue: event.target.value })}
+                  ariaLabel={`Новое значение для «${attributeLabel(row.attribute)}»`}
+                  onChange={(value) => updateRow(row.id, { newValue: value })}
                 />
               </Field>
               <button

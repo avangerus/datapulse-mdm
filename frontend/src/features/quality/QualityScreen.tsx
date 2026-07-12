@@ -51,7 +51,7 @@ export function QualityScreen(_props: QualityScreenProps) {
     <div>
       <div className="dp-page-head">
         <div>
-          <div className="dp-eyebrow">Data Quality</div>
+          <div className="dp-eyebrow">Контроль качества</div>
           <h1>Качество данных</h1>
           <p>
             Проблемы качества привязаны к конкретной мастер-записи. Здесь — записи с пониженным качеством для
@@ -91,9 +91,7 @@ export function QualityScreen(_props: QualityScreenProps) {
                   ? "Для выбранного типа все записи имеют максимальный балл качества либо записей ещё нет."
                   : "Для выбранного типа пока нет мастер-записей."
               }
-              hint="Проблемы качества появляются после загрузки данных и расчёта мастер-записи."
-              actionHref="#/ingestion"
-              actionLabel="Загрузить данные"
+              hint="Проблемы качества появляются после расчёта мастер-записи."
             />
           ) : (
             <>

@@ -20,9 +20,11 @@ import { translateMessage } from "./shared/i18n";
 type NavItem = Readonly<{ hash: string; title: string; match: string }>;
 type NavGroup = Readonly<{ title: string; items: readonly NavItem[] }>;
 
-// Information architecture for the data steward. Daily stewardship is the primary group;
-// platform administration (source onboarding) is kept separate so it never mixes with the
-// everyday работа. Match is the leading path segment that keeps a nav item highlighted.
+// Information architecture for the responsible-for-data role. Only flows backed by a real
+// read/write model are surfaced in the nav. Publications (no delivery API) and source
+// onboarding (no model/registry API for a schema-driven form) are deferred to P3-I2 and
+// intentionally kept out of the main navigation. Match is the leading path segment that
+// keeps a nav item highlighted.
 const NAV_GROUPS: readonly NavGroup[] = [
   {
     title: "Ежедневная работа",
@@ -32,12 +34,7 @@ const NAV_GROUPS: readonly NavGroup[] = [
       { hash: "#/duplicates", title: "Проверка дублей", match: "duplicates" },
       { hash: "#/change-requests", title: "Заявки на изменения", match: "change-requests" },
       { hash: "#/quality", title: "Качество", match: "quality" },
-      { hash: "#/publications", title: "Публикации", match: "publications" },
     ],
-  },
-  {
-    title: "Администрирование",
-    items: [{ hash: "#/ingestion", title: "Источники и загрузки", match: "ingestion" }],
   },
 ];
 
@@ -132,7 +129,7 @@ function Workspace() {
         ))}
         <div className="dp-side-note">
           <b>Домен: Поставщики</b>
-          <p>Рабочее место data steward. Единые мастер-записи, разбор дублей и согласование изменений.</p>
+          <p>Рабочее место ответственного за данные. Единые мастер-записи, разбор дублей и согласование изменений.</p>
         </div>
       </aside>
       <div className="dp-workspace">
@@ -177,7 +174,7 @@ function App() {
       <div className="dp-login">
         <div className="dp-panel">
           <h1>DataPulse MDM</h1>
-          <p>Войдите через staging Keycloak, чтобы открыть рабочее место data steward.</p>
+          <p>Войдите, чтобы открыть рабочее место ответственного за данные.</p>
           {authError === "" ? null : <div className="dp-error">{authError}</div>}
           <button className="dp-button" type="button" onClick={() => void beginLogin()}>Войти</button>
         </div>

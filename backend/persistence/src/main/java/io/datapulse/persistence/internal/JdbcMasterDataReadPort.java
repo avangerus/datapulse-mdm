@@ -278,11 +278,21 @@ public final class JdbcMasterDataReadPort implements MasterDataReadPort {
     }
 
     private static List<ProvenanceView> fetchProvenance(Connection connection, UUID goldenRecordVersionId) throws SQLException {
+        // Resolve each selected value back to its originating source system and external id by walking
+        // attribute_provenance -> source_record_version -> source_record, so the UI can show WHERE a
+        // value came from (not just the opaque version UUID). Tenant-scoped via the surrounding
+        // transaction's row-level security. A manual override may have no source version -> LEFT JOIN.
         var sql = """
-                SELECT attribute_path, selected_value, source_record_version_id, selection_rule_id, confidence, manual_override, selected_at
-                  FROM mdm_data.attribute_provenance
-                 WHERE golden_record_version_id = ?
-                 ORDER BY attribute_path
+                SELECT ap.attribute_path, ap.selected_value, ap.source_record_version_id, ap.selection_rule_id,
+                       ap.confidence, ap.manual_override, ap.selected_at,
+                       sr.source_system, sr.external_id
+                  FROM mdm_data.attribute_provenance ap
+                  LEFT JOIN mdm_data.source_record_version srv
+                         ON srv.tenant_id = ap.tenant_id AND srv.id = ap.source_record_version_id
+                  LEFT JOIN mdm_data.source_record sr
+                         ON sr.tenant_id = srv.tenant_id AND sr.id = srv.source_record_id
+                 WHERE ap.golden_record_version_id = ?
+                 ORDER BY ap.attribute_path
                 """;
         try (var statement = connection.prepareStatement(sql)) {
             statement.setObject(1, goldenRecordVersionId);
@@ -296,7 +306,9 @@ public final class JdbcMasterDataReadPort implements MasterDataReadPort {
                             resultSet.getString("selection_rule_id"),
                             resultSet.getBigDecimal("confidence"),
                             resultSet.getBoolean("manual_override"),
-                            resultSet.getObject("selected_at", OffsetDateTime.class).toInstant()
+                            resultSet.getObject("selected_at", OffsetDateTime.class).toInstant(),
+                            resultSet.getString("source_system"),
+                            resultSet.getString("external_id")
                     ));
                 }
                 return result;

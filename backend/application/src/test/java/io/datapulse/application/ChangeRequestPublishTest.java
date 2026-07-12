@@ -119,9 +119,9 @@ final class ChangeRequestPublishTest {
                 Instant.parse("2026-07-09T00:00:00Z"),
                 List.of(
                         new MasterDataReadPort.ProvenanceView("/legalName", "ООО Альфа", sourceRecordVersionId,
-                                "source-priority", new BigDecimal("0.9"), false, Instant.parse("2026-07-09T00:00:00Z")),
+                                "source-priority", new BigDecimal("0.9"), false, Instant.parse("2026-07-09T00:00:00Z"), "erp", "SUP-1"),
                         new MasterDataReadPort.ProvenanceView("/taxId", "7707083893", sourceRecordVersionId,
-                                "source-priority", new BigDecimal("0.9"), false, Instant.parse("2026-07-09T00:00:00Z"))
+                                "source-priority", new BigDecimal("0.9"), false, Instant.parse("2026-07-09T00:00:00Z"), "erp", "SUP-1")
                 )
         )));
 

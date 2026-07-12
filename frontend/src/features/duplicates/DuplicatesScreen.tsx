@@ -6,7 +6,7 @@ import type { QueryParams } from "../../platform/http";
 import { readContext } from "../../platform/session";
 import type { MatchCasePage, MatchCaseStatus, MatchCaseSummary } from "../../shared/api-types";
 import { useApiQuery } from "../../shared/use-api";
-import { label } from "../../shared/i18n";
+import { entityTypeLabel, label } from "../../shared/i18n";
 import { Badge, EmptyState, Field, Panel, QueryView, TechnicalDetails, statusTone } from "../../shared/ui/primitives";
 import { EntityTypeSelect } from "../../shared/ui/selectors";
 import { formatDateTime, formatScore } from "../../shared/format";
@@ -26,18 +26,17 @@ export function DuplicatesScreen(props: DuplicatesScreenProps) {
     };
     return <DuplicateComparisonScreen route={detailRoute} />;
   }
-  return <DuplicatesList />;
+  return <DuplicatesList initialEntityType={props.route.query["entityType"] ?? ""} />;
 }
 
 const STATUS_OPTIONS: readonly MatchCaseStatus[] = ["open", "merged", "rejected", "superseded"];
 
 type Filters = Readonly<{ entityType: string; status: MatchCaseStatus; minScore: string }>;
 
-const DEFAULT_FILTERS: Filters = { entityType: "", status: "open", minScore: "" };
-
-function DuplicatesList() {
-  const [filters, setFilters] = useState<Filters>(DEFAULT_FILTERS);
-  const [applied, setApplied] = useState<Filters>(DEFAULT_FILTERS);
+function DuplicatesList(props: Readonly<{ initialEntityType: string }>) {
+  const initial: Filters = { entityType: props.initialEntityType, status: "open", minScore: "" };
+  const [filters, setFilters] = useState<Filters>(initial);
+  const [applied, setApplied] = useState<Filters>(initial);
   const [pageToken, setPageToken] = useState<string | undefined>(undefined);
   const [items, setItems] = useState<readonly MatchCaseSummary[]>([]);
   const [nextPageToken, setNextPageToken] = useState<string | undefined>(undefined);
@@ -75,7 +74,7 @@ function DuplicatesList() {
     <div>
       <div className="dp-page-head">
         <div>
-          <div className="dp-eyebrow">Stewardship</div>
+          <div className="dp-eyebrow">Разбор дублей</div>
           <h1>Проверка дублей</h1>
           <p>
             Кандидаты в дубликаты, которые нашёл механизм сопоставления. Откройте кандидата, чтобы увидеть
@@ -118,9 +117,7 @@ function DuplicatesList() {
             <EmptyState
               title="Кандидатов в дубликаты нет"
               message="Механизм сопоставления пока не нашёл записей об одной сущности для выбранного фильтра."
-              hint="Дубликаты появляются после загрузки похожих записей из источников."
-              actionHref="#/ingestion"
-              actionLabel="Загрузить данные"
+              hint="Кандидаты появляются, когда в системе оказываются похожие записи об одной сущности."
             />
           ) : (
             <>
@@ -143,7 +140,7 @@ function DuplicatesList() {
                         className="clickable"
                         onClick={() => navigate(`/duplicates/${item.matchCaseId}`)}
                       >
-                        <td>{item.entityType}</td>
+                        <td>{entityTypeLabel(item.entityType)}</td>
                         <td>
                           <Badge tone={statusTone(item.decision)}>{label("matchDecision", item.decision)}</Badge>
                         </td>

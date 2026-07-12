@@ -28,6 +28,8 @@ export type AttributeProvenance = Readonly<{
   selectedAt: string;
   selectedValue?: unknown;
   alternatives?: readonly AttributeAlternative[];
+  sourceSystem?: string;
+  sourceExternalId?: string;
 }>;
 
 export type GoldenRecord = Readonly<{

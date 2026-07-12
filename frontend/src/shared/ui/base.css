@@ -971,6 +971,32 @@ summary:focus-visible {
   display: inline-block;
 }
 
+/* Plain-language duplicate reasons list. */
+.dp-reasons {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dp-reasons li {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  font-size: 14px;
+}
+
+/* Inline reason capture that appears only after choosing an action. */
+.dp-inline-reason {
+  border: 1px solid var(--dp-border);
+  border-radius: 8px;
+  padding: 12px 14px;
+  margin-top: 12px;
+  background: var(--dp-bg);
+}
+
 /* Comparison matrix cell tones. */
 .dp-table td.dp-cell-match {
   background: #f1fbf8;

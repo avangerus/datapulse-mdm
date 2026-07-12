@@ -1,5 +1,6 @@
 import type { SourceRecordPreview } from "../../shared/api-types";
 import { Badge, EmptyState } from "../../shared/ui/primitives";
+import { attributeLabel } from "../../shared/i18n";
 import { formatValue } from "../../shared/format";
 
 export type ComparisonMatrixProps = Readonly<{
@@ -9,9 +10,12 @@ export type ComparisonMatrixProps = Readonly<{
 
 function attributeKeys(left: Record<string, unknown>, right: Record<string, unknown>): readonly string[] {
   const keys = new Set<string>([...Object.keys(left), ...Object.keys(right)]);
-  return Array.from(keys).sort((a, b) => a.localeCompare(b));
+  return Array.from(keys).sort((a, b) => attributeLabel(a).localeCompare(attributeLabel(b), "ru"));
 }
 
+// Column comparison in business language: human attribute names, values from each record and a plain
+// «совпадает / различие» verdict. Records are identified by their source system (the raw external id
+// stays out of the main view). Feature names / weights / scores are shown separately in a technical block.
 export function ComparisonMatrix(props: ComparisonMatrixProps) {
   const keys = attributeKeys(props.left.payload, props.right.payload);
 
@@ -24,28 +28,22 @@ export function ComparisonMatrix(props: ComparisonMatrixProps) {
       <thead>
         <tr>
           <th>Атрибут</th>
-          <th>
-            Левая запись ({props.left.sourceSystem} · {props.left.externalId})
-          </th>
-          <th>
-            Правая запись ({props.right.sourceSystem} · {props.right.externalId})
-          </th>
-          <th>Совпадение</th>
+          <th>Запись из «{props.left.sourceSystem}»</th>
+          <th>Запись из «{props.right.sourceSystem}»</th>
+          <th>Сравнение</th>
         </tr>
       </thead>
       <tbody>
         {keys.map((key) => {
           const leftPresent = Object.prototype.hasOwnProperty.call(props.left.payload, key);
           const rightPresent = Object.prototype.hasOwnProperty.call(props.right.payload, key);
-          const leftValue = props.left.payload[key];
-          const rightValue = props.right.payload[key];
-          const leftText = formatValue(leftValue);
-          const rightText = formatValue(rightValue);
+          const leftText = formatValue(props.left.payload[key]);
+          const rightText = formatValue(props.right.payload[key]);
 
           const both = leftPresent && rightPresent;
           const matches = both && leftText === rightText;
           const cellClass = !both ? "" : matches ? "dp-cell-match" : "dp-cell-conflict";
-          const matchBadge = !both ? (
+          const verdict = !both ? (
             <Badge tone="info">—</Badge>
           ) : matches ? (
             <Badge tone="ok">совпадает</Badge>
@@ -55,10 +53,10 @@ export function ComparisonMatrix(props: ComparisonMatrixProps) {
 
           return (
             <tr key={key}>
-              <td>{key}</td>
+              <td>{attributeLabel(key)}</td>
               <td className={cellClass}>{leftPresent ? leftText : "—"}</td>
               <td className={cellClass}>{rightPresent ? rightText : "—"}</td>
-              <td>{matchBadge}</td>
+              <td>{verdict}</td>
             </tr>
           );
         })}

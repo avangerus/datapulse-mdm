@@ -5,7 +5,8 @@ import { readContext } from "../../platform/session";
 import type { ChangeRequestPage, MatchCasePage, ModelPage } from "../../shared/api-types";
 import { useApiQuery } from "../../shared/use-api";
 import type { QueryState } from "../../shared/use-api";
-import { Glossary, Panel } from "../../shared/ui/primitives";
+import { Panel } from "../../shared/ui/primitives";
+import { entityTypeLabel } from "../../shared/i18n";
 import { formatDateTime, formatScore, humanActor } from "../../shared/format";
 
 export type OverviewScreenProps = Readonly<{ route: Route }>;
@@ -35,11 +36,11 @@ export function OverviewScreen(_props: OverviewScreenProps) {
     <div>
       <div className="dp-page-head">
         <div>
-          <div className="dp-eyebrow">Рабочее место data steward</div>
+          <div className="dp-eyebrow">Рабочее место ответственного за данные</div>
           <h1>Поставщики</h1>
           <p>
             Контролируйте мастер-данные поставщиков, разбирайте спорные дубли и проводите изменения через
-            согласование. Ниже — только реальные показатели из доступных API.
+            согласование.
           </p>
         </div>
         <button className="dp-button" type="button" onClick={() => navigate("/entities")}>
@@ -67,15 +68,10 @@ export function OverviewScreen(_props: OverviewScreenProps) {
       </div>
 
       <div className="dp-metrics">
-        <Metric value={count(modelsQuery.state)} label="Типы объектов (моделей)" />
         <Metric value={count(duplicatesQuery.state)} label="Дубли на разбор" note="кандидаты со статусом «открыто»" />
         <Metric value={count(changeRequestsQuery.state)} label="Заявки на согласовании" />
-        <Metric value="—" label="Мастер-записи (всего)" note="итог по типу — на экране «Мастер-данные»" />
+        <Metric value={count(modelsQuery.state)} label="Типы объектов" />
       </div>
-      <p className="dp-caption">
-        Общий итог по всему домену (число мастер-записей, проблем качества, загрузок и публикаций) не
-        показывается там, где для него нет отдельного API — вместо выдуманного числа стоит «—».
-      </p>
 
       <div className="dp-grid-2">
         <Panel title="Моя очередь: дубли">
@@ -93,7 +89,7 @@ export function OverviewScreen(_props: OverviewScreenProps) {
                   <div className="dp-task-main">
                     <b>Возможный дубль · балл совпадения {formatScore(item.score)}</b>
                     <small>
-                      Тип: {item.entityType} · создан {formatDateTime(item.createdAt)}
+                      Тип: {entityTypeLabel(item.entityType)} · создан {formatDateTime(item.createdAt)}
                     </small>
                   </div>
                   <button
@@ -150,8 +146,6 @@ export function OverviewScreen(_props: OverviewScreenProps) {
           )}
         </Panel>
       </div>
-
-      <Glossary title="Что означают термины" />
     </div>
   );
 }
