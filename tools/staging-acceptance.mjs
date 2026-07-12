@@ -291,7 +291,11 @@ async function main() {
       const list = await api("GET", `/entities/supplier?externalId=${externalId}`, tokens.reviewer, undefined, 200);
       return list.body.items?.length > 0 ? list.body.items[0] : null;
     });
-    return `source record ${externalId} ingested under tenant1 by ingest-user (app_worker pipeline ran) -> golden entity ${entity.entityId} v${entity.version}, state=${entity.lifecycleState}`;
+    // P3-I1: the master-records list summary now projects the business key (ИНН) and active source
+    // systems so the UI list can show them without an N+1 fetch. Assert both are populated.
+    if (entity.taxId !== "7707083893") throw new Error(`entity summary taxId is ${JSON.stringify(entity.taxId)}, expected 7707083893 (list taxId projection)`);
+    if (!(entity.sourceSystems ?? "").includes("staging-acceptance")) throw new Error(`entity summary sourceSystems is ${JSON.stringify(entity.sourceSystems)}, expected to include "staging-acceptance"`);
+    return `source record ${externalId} ingested under tenant1 by ingest-user (app_worker pipeline ran) -> golden entity ${entity.entityId} v${entity.version}, state=${entity.lifecycleState}, ИНН=${entity.taxId}, источники=${entity.sourceSystems}`;
   });
 
   // ---- Check 3: tenant isolation ----

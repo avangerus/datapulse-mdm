@@ -1,6 +1,7 @@
 import { StrictMode, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { useRoute } from "./platform/router";
+import type { Route } from "./platform/router";
 import "./shared/ui/base.css";
 import { OverviewScreen } from "./features/overview/OverviewScreen";
 import { IngestionScreen } from "./features/ingestion/IngestionScreen";
@@ -11,24 +12,53 @@ import { QualityScreen } from "./features/quality/QualityScreen";
 import { DuplicatesScreen } from "./features/duplicates/DuplicatesScreen";
 import { DuplicateComparisonScreen } from "./features/duplicates/DuplicateComparisonScreen";
 import { ChangeRequestsScreen } from "./features/change-requests/ChangeRequestsScreen";
-import { TaskQueueScreen } from "./features/tasks/TaskQueueScreen";
+import { PublicationsScreen } from "./features/publications/PublicationsScreen";
 import { beginLogin, completeLogin, isAuthenticated, logout } from "./platform/auth";
+import { sessionIdentity } from "./platform/session";
 import { translateMessage } from "./shared/i18n";
 
-const NAV = [
-  { hash: "#/overview", title: "Обзор" },
-  { hash: "#/ingestion", title: "Источники и загрузки" },
-  { hash: "#/entities", title: "Мастер-записи" },
-  { hash: "#/quality", title: "Качество данных" },
-  { hash: "#/duplicates", title: "Дубликаты" },
-  { hash: "#/tasks", title: "Задачи" },
-  { hash: "#/change-requests", title: "Заявки на изменение" },
-] as const;
+type NavItem = Readonly<{ hash: string; title: string; match: string }>;
+type NavGroup = Readonly<{ title: string; items: readonly NavItem[] }>;
 
-function isActive(routePath: string, hash: string): boolean {
-  const target = hash.slice(1);
-  if (target === "/overview") return routePath === "/" || routePath.startsWith("/overview");
-  return routePath.startsWith(target);
+// Information architecture for the data steward. Daily stewardship is the primary group;
+// platform administration (source onboarding) is kept separate so it never mixes with the
+// everyday работа. Match is the leading path segment that keeps a nav item highlighted.
+const NAV_GROUPS: readonly NavGroup[] = [
+  {
+    title: "Ежедневная работа",
+    items: [
+      { hash: "#/overview", title: "Обзор", match: "overview" },
+      { hash: "#/entities", title: "Мастер-данные", match: "entities" },
+      { hash: "#/duplicates", title: "Проверка дублей", match: "duplicates" },
+      { hash: "#/change-requests", title: "Заявки на изменения", match: "change-requests" },
+      { hash: "#/quality", title: "Качество", match: "quality" },
+      { hash: "#/publications", title: "Публикации", match: "publications" },
+    ],
+  },
+  {
+    title: "Администрирование",
+    items: [{ hash: "#/ingestion", title: "Источники и загрузки", match: "ingestion" }],
+  },
+];
+
+const TITLES: Readonly<Record<string, string>> = {
+  overview: "Обзор",
+  entities: "Мастер-данные",
+  search: "Мастер-данные",
+  duplicates: "Проверка дублей",
+  "match-cases": "Проверка дублей",
+  "change-requests": "Заявки на изменения",
+  quality: "Качество",
+  publications: "Публикации",
+  ingestion: "Источники и загрузки",
+};
+
+function activeMatch(route: Route): string {
+  const [head] = route.segments;
+  if (head === undefined || head === "overview") return "overview";
+  if (head === "search") return "entities";
+  if (head === "match-cases") return "duplicates";
+  return head;
 }
 
 function Screen() {
@@ -53,15 +83,84 @@ function Screen() {
       return <DuplicateComparisonScreen route={route} />;
     case "change-requests":
       return <ChangeRequestsScreen route={route} />;
-    case "tasks":
-      return <TaskQueueScreen route={route} />;
+    case "publications":
+      return <PublicationsScreen route={route} />;
     default:
       return <div className="dp-empty">Страница не найдена: {route.path}</div>;
   }
 }
 
-function App() {
+function initials(name: string): string {
+  const parts = name.trim().split(/\s+/u).filter(Boolean);
+  if (parts.length === 0) return "—";
+  if (parts.length === 1) return (parts[0] ?? "").slice(0, 2).toUpperCase();
+  return `${(parts[0] ?? "")[0] ?? ""}${(parts[1] ?? "")[0] ?? ""}`.toUpperCase();
+}
+
+function Workspace() {
   const route = useRoute();
+  const match = activeMatch(route);
+  const identity = sessionIdentity();
+  const userName = identity === undefined ? "—" : identity.displayName;
+
+  return (
+    <div className="dp-app">
+      <aside className="dp-sidebar">
+        <div className="dp-brand">
+          <div className="dp-brand-logo" aria-hidden="true">
+            D
+          </div>
+          <div>
+            <b>DataPulse MDM</b>
+            <small>Поставщики</small>
+          </div>
+        </div>
+        {NAV_GROUPS.map((group) => (
+          <nav key={group.title} className="dp-sidenav-group" aria-label={group.title}>
+            <div className="dp-sidenav-title">{group.title}</div>
+            {group.items.map((item) => (
+              <a
+                key={item.hash}
+                href={item.hash}
+                aria-current={item.match === match ? "page" : undefined}
+                className={item.match === match ? "dp-sidenav-link active" : "dp-sidenav-link"}
+              >
+                {item.title}
+              </a>
+            ))}
+          </nav>
+        ))}
+        <div className="dp-side-note">
+          <b>Домен: Поставщики</b>
+          <p>Рабочее место data steward. Единые мастер-записи, разбор дублей и согласование изменений.</p>
+        </div>
+      </aside>
+      <div className="dp-workspace">
+        <header className="dp-topbar">
+          <div className="dp-crumb">
+            Поставщики <span aria-hidden="true">/</span> <b>{TITLES[match] ?? "Обзор"}</b>
+          </div>
+          <div className="dp-topbar-actions">
+            <span className="dp-user" title={userName}>
+              <span className="dp-avatar" aria-hidden="true">
+                {initials(userName)}
+              </span>
+              <span className="dp-user-name">{userName}</span>
+            </span>
+            <button className="dp-button secondary" type="button" onClick={logout}>
+              Выйти
+            </button>
+          </div>
+        </header>
+        <main className="dp-main">
+          <Screen />
+        </main>
+      </div>
+    </div>
+  );
+}
+
+function App() {
   const [auth, setAuth] = useState<"checking" | "anonymous" | "authenticated" | "error">("checking");
   const [authError, setAuthError] = useState("");
   useEffect(() => {
@@ -78,36 +177,14 @@ function App() {
       <div className="dp-login">
         <div className="dp-panel">
           <h1>DataPulse MDM</h1>
-          <p>Войдите через staging Keycloak, чтобы открыть рабочее место.</p>
+          <p>Войдите через staging Keycloak, чтобы открыть рабочее место data steward.</p>
           {authError === "" ? null : <div className="dp-error">{authError}</div>}
           <button className="dp-button" type="button" onClick={() => void beginLogin()}>Войти</button>
         </div>
       </div>
     );
   }
-  return (
-    <div className="dp-shell">
-      <header className="dp-header">
-        <h1>DataPulse MDM</h1>
-        <nav className="dp-nav">
-          {NAV.map((item) => (
-            <a
-              key={item.hash}
-              href={item.hash}
-              aria-current={isActive(route.path, item.hash) ? "page" : undefined}
-              className={isActive(route.path, item.hash) ? "active" : ""}
-            >
-              {item.title}
-            </a>
-          ))}
-        </nav>
-        <button className="dp-button secondary dp-logout" type="button" onClick={logout}>Выйти</button>
-      </header>
-      <main className="dp-main">
-        <Screen />
-      </main>
-    </div>
-  );
+  return <Workspace />;
 }
 
 const container = document.getElementById("root");

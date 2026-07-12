@@ -49,6 +49,8 @@ export type GoldenRecordSummary = Readonly<{
   qualityScore: number;
   updatedAt: string;
   displayName?: string;
+  taxId?: string;
+  sourceSystems?: string;
 }>;
 
 export type EntityPage = Readonly<{

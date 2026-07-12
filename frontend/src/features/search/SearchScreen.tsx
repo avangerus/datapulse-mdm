@@ -16,19 +16,14 @@ export type SearchScreenProps = Readonly<{ route: Route }>;
 type Filters = Readonly<{
   entityType: string;
   q: string;
-  externalId: string;
-  sourceSystem: string;
   lifecycleState: string;
+  onlyLowQuality: boolean;
 }>;
 
-const DEFAULT_FILTERS: Filters = {
-  entityType: "",
-  q: "",
-  externalId: "",
-  sourceSystem: "",
-  lifecycleState: "",
-};
+const DEFAULT_FILTERS: Filters = { entityType: "", q: "", lifecycleState: "", onlyLowQuality: false };
 
+// Master-records list. Business columns only (название, ИНН, статус, качество, источники);
+// entity UUIDs stay in «Технические сведения». Rows open the Golden Record on click.
 export function SearchScreen(_props: SearchScreenProps) {
   const [filters, setFilters] = useState<Filters>(DEFAULT_FILTERS);
   const [applied, setApplied] = useState<Filters>(DEFAULT_FILTERS);
@@ -41,8 +36,6 @@ export function SearchScreen(_props: SearchScreenProps) {
     const query: QueryParams = {
       pageSize: 50,
       ...(applied.q !== "" ? { q: applied.q } : {}),
-      ...(applied.externalId !== "" ? { externalId: applied.externalId } : {}),
-      ...(applied.sourceSystem !== "" ? { sourceSystem: applied.sourceSystem } : {}),
       ...(applied.lifecycleState !== "" ? { lifecycleState: applied.lifecycleState } : {}),
       ...(pageToken !== undefined ? { pageToken } : {}),
     };
@@ -58,8 +51,6 @@ export function SearchScreen(_props: SearchScreenProps) {
     setNextPageToken(state.data.nextPageToken);
   }, [state, pageToken]);
 
-  // Keep the applied entity type in sync with the auto-selected one so the first search
-  // targets a real type without the user having to press "Найти" first.
   function setEntityType(value: string) {
     setFilters((prev) => ({ ...prev, entityType: value }));
     setApplied((prev) => ({ ...prev, entityType: value }));
@@ -75,50 +66,63 @@ export function SearchScreen(_props: SearchScreenProps) {
     if (nextPageToken !== undefined) setPageToken(nextPageToken);
   }
 
+  const visible = applied.onlyLowQuality ? items.filter((item) => item.qualityScore < 1) : items;
+
   return (
     <div>
-      <Panel title="Мастер-записи">
-        <p className="dp-caption">
-          Мастер-запись — объединённое доверенное представление сущности из разных систем-источников.
-        </p>
+      <div className="dp-page-head">
+        <div>
+          <div className="dp-eyebrow">Golden Records</div>
+          <h1>Мастер-данные поставщиков</h1>
+          <p>
+            Единые проверенные записи о поставщиках с происхождением каждого значения. Найдите поставщика по
+            названию или ИНН и откройте карточку.
+          </p>
+        </div>
+      </div>
+
+      <Panel>
         <div className="dp-filters">
-          <Field label="Тип сущности">
+          <Field label="Тип объекта">
             <EntityTypeSelect value={filters.entityType} onChange={setEntityType} />
           </Field>
-          <Field label="Поиск по названию">
-            <input value={filters.q} onChange={(event) => setFilters({ ...filters, q: event.target.value })} />
-          </Field>
-          <Field label="Внешний ID">
+          <Field label="Поиск (название или ИНН)">
             <input
-              value={filters.externalId}
-              placeholder="SUP-1001"
-              onChange={(event) => setFilters({ ...filters, externalId: event.target.value })}
+              value={filters.q}
+              placeholder="ООО «Вектор» или 7704123456"
+              onChange={(event) => setFilters({ ...filters, q: event.target.value })}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") handleSearch();
+              }}
             />
           </Field>
-          <Field label="Система-источник">
-            <input
-              value={filters.sourceSystem}
-              placeholder="crm"
-              onChange={(event) => setFilters({ ...filters, sourceSystem: event.target.value })}
-            />
-          </Field>
-          <Field label="Состояние">
+          <Field label="Статус">
             <LifecycleStateSelect
               value={filters.lifecycleState}
               onChange={(value) => setFilters({ ...filters, lifecycleState: value })}
             />
           </Field>
+          <Field label="Качество">
+            <select
+              value={filters.onlyLowQuality ? "low" : "any"}
+              onChange={(event) => setFilters({ ...filters, onlyLowQuality: event.target.value === "low" })}
+            >
+              <option value="any">Любое</option>
+              <option value="low">Есть замечания</option>
+            </select>
+          </Field>
           <button className="dp-button" type="button" onClick={handleSearch}>
             Найти
           </button>
         </div>
+
         <QueryView state={state}>
           {() =>
-            items.length === 0 ? (
+            visible.length === 0 ? (
               <EmptyState
-                title="Мастер-записей нет"
-                message="Пока нет мастер-записей выбранного типа по заданным условиям."
-                hint="Загрузите данные из источника — записи появятся после обработки конвейером."
+                title="Поставщики не найдены"
+                message="По заданным условиям мастер-записей нет."
+                hint="Измените условия поиска. Новые записи появляются после загрузки данных из источников и расчёта мастер-записи."
                 actionHref="#/ingestion"
                 actionLabel="Загрузить данные"
               />
@@ -128,28 +132,34 @@ export function SearchScreen(_props: SearchScreenProps) {
                   <table className="dp-table">
                     <thead>
                       <tr>
-                        <th>Название</th>
-                        <th>Состояние</th>
+                        <th>Поставщик</th>
+                        <th>ИНН</th>
+                        <th>Источники</th>
                         <th>Качество</th>
-                        <th>Версия</th>
+                        <th>Статус</th>
                         <th>Обновлено</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {items.map((item) => (
+                      {visible.map((item) => (
                         <tr
                           key={item.entityId}
                           className="clickable"
                           onClick={() => navigate(`/entities/${item.entityType}/${item.entityId}`)}
                         >
-                          <td>{item.displayName ?? "Без названия"}</td>
+                          <td>
+                            <b>{item.displayName ?? "Без названия"}</b>
+                          </td>
+                          <td>{item.taxId ?? "—"}</td>
+                          <td>{item.sourceSystems ?? "—"}</td>
+                          <td>
+                            <Badge tone={item.qualityScore < 1 ? "warn" : "ok"}>{formatPercent(item.qualityScore)}</Badge>
+                          </td>
                           <td>
                             <Badge tone={statusTone(item.lifecycleState)}>
                               {label("lifecycleState", item.lifecycleState)}
                             </Badge>
                           </td>
-                          <td>{formatPercent(item.qualityScore)}</td>
-                          <td>{item.version}</td>
                           <td>{formatDateTime(item.updatedAt)}</td>
                         </tr>
                       ))}
@@ -158,7 +168,7 @@ export function SearchScreen(_props: SearchScreenProps) {
                 </div>
                 <TechnicalDetails
                   title="Технические сведения (ID записей)"
-                  entries={items.map((item) => ({
+                  entries={visible.map((item) => ({
                     label: item.displayName ?? "Без названия",
                     value: item.entityId,
                   }))}

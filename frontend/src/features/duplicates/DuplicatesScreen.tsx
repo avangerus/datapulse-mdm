@@ -9,7 +9,7 @@ import { useApiQuery } from "../../shared/use-api";
 import { label } from "../../shared/i18n";
 import { Badge, EmptyState, Field, Panel, QueryView, TechnicalDetails, statusTone } from "../../shared/ui/primitives";
 import { EntityTypeSelect } from "../../shared/ui/selectors";
-import { formatDateTime, formatPercent } from "../../shared/format";
+import { formatDateTime, formatScore } from "../../shared/format";
 import { DuplicateComparisonScreen } from "./DuplicateComparisonScreen";
 
 export type DuplicatesScreenProps = Readonly<{ route: Route }>;
@@ -72,8 +72,18 @@ function DuplicatesList() {
   }
 
   return (
-    <Panel title="Дубликаты">
-      <p className="dp-caption">Кандидаты в дубликаты, которые нашёл механизм сопоставления и которые нужно разобрать.</p>
+    <div>
+      <div className="dp-page-head">
+        <div>
+          <div className="dp-eyebrow">Stewardship</div>
+          <h1>Проверка дублей</h1>
+          <p>
+            Кандидаты в дубликаты, которые нашёл механизм сопоставления. Откройте кандидата, чтобы увидеть
+            сравнение, сработавшие правила и итоговую схожесть.
+          </p>
+        </div>
+      </div>
+      <Panel>
       <div className="dp-filters">
         <Field label="Тип сущности">
           <EntityTypeSelect value={filters.entityType} onChange={(value) => setFilters({ ...filters, entityType: value })} includeAny />
@@ -120,7 +130,7 @@ function DuplicatesList() {
                     <tr>
                       <th>Тип сущности</th>
                       <th>Решение</th>
-                      <th>Схожесть</th>
+                      <th>Балл совпадения</th>
                       <th>Статус</th>
                       <th>Создано</th>
                       <th>Разобрано</th>
@@ -137,7 +147,7 @@ function DuplicatesList() {
                         <td>
                           <Badge tone={statusTone(item.decision)}>{label("matchDecision", item.decision)}</Badge>
                         </td>
-                        <td>{formatPercent(item.score)}</td>
+                        <td>{formatScore(item.score)}</td>
                         <td>
                           <Badge tone={statusTone(item.status)}>{label("matchCaseStatus", item.status)}</Badge>
                         </td>
@@ -167,6 +177,7 @@ function DuplicatesList() {
           )
         }
       </QueryView>
-    </Panel>
+      </Panel>
+    </div>
   );
 }

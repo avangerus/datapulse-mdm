@@ -48,11 +48,18 @@ export function QualityScreen(_props: QualityScreenProps) {
   const visible = onlyLowQuality ? items.filter((item) => item.qualityScore < 1) : items;
 
   return (
-    <Panel title="Качество данных">
-      <p className="dp-caption">
-        Проблемы качества привязаны к конкретной мастер-записи; здесь показаны записи с пониженным качеством для
-        выбранного типа. Откройте запись, чтобы увидеть её проблемы качества.
-      </p>
+    <div>
+      <div className="dp-page-head">
+        <div>
+          <div className="dp-eyebrow">Data Quality</div>
+          <h1>Качество данных</h1>
+          <p>
+            Проблемы качества привязаны к конкретной мастер-записи. Здесь — записи с пониженным качеством для
+            выбранного типа; откройте запись, чтобы увидеть конкретные проблемы и решить их.
+          </p>
+        </div>
+      </div>
+      <Panel>
       <div className="dp-filters">
         <Field label="Тип сущности *">
           <EntityTypeSelect
@@ -143,6 +150,7 @@ export function QualityScreen(_props: QualityScreenProps) {
           )
         }
       </QueryView>
-    </Panel>
+      </Panel>
+    </div>
   );
 }

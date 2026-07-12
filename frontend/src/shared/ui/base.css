@@ -511,3 +511,486 @@ summary:focus-visible {
 .dp-kv dd {
   margin: 0;
 }
+
+/* ============================================================================
+   Steward workspace shell: dark sidebar + top bar + content.
+   Sized for 1366×768 and 1920×1080; collapses to a stacked layout when narrow.
+   ============================================================================ */
+.dp-app {
+  min-height: 100vh;
+  display: grid;
+  grid-template-columns: 244px 1fr;
+}
+
+.dp-sidebar {
+  min-height: 100vh;
+  position: sticky;
+  top: 0;
+  align-self: start;
+  padding: 20px 14px;
+  background: #14223b;
+  color: #b6c3d7;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.dp-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 6px 18px;
+}
+
+.dp-brand-logo {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  display: grid;
+  place-items: center;
+  background: linear-gradient(135deg, #7775ff, #47d0bd);
+  color: #fff;
+  font-weight: 800;
+}
+
+.dp-brand b {
+  display: block;
+  color: #fff;
+  font-size: 15px;
+}
+
+.dp-brand small {
+  color: #8193b0;
+  font-size: 12px;
+}
+
+.dp-sidenav-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-bottom: 6px;
+}
+
+.dp-sidenav-title {
+  padding: 12px 10px 6px;
+  color: #7184a6;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.11em;
+  text-transform: uppercase;
+}
+
+.dp-sidenav-link {
+  padding: 9px 11px;
+  border-radius: 9px;
+  color: #afbdd3;
+  text-decoration: none;
+  font-size: 14px;
+}
+
+.dp-sidenav-link:hover {
+  color: #fff;
+  background: rgba(255, 255, 255, 0.06);
+  text-decoration: none;
+}
+
+.dp-sidenav-link.active {
+  color: #fff;
+  background: #1e3052;
+  box-shadow: inset 3px 0 var(--dp-accent);
+}
+
+.dp-side-note {
+  margin-top: auto;
+  padding: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.035);
+}
+
+.dp-side-note b {
+  display: block;
+  color: #fff;
+  font-size: 13px;
+}
+
+.dp-side-note p {
+  margin: 4px 0 0;
+  color: #8fa0bc;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.dp-workspace {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.dp-topbar {
+  height: 60px;
+  padding: 0 26px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  border-bottom: 1px solid var(--dp-border);
+  background: var(--dp-surface);
+  position: sticky;
+  top: 0;
+  z-index: 5;
+}
+
+.dp-crumb {
+  color: var(--dp-muted);
+  font-size: 13px;
+}
+
+.dp-crumb b {
+  color: var(--dp-text);
+}
+
+.dp-topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.dp-user {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 260px;
+}
+
+.dp-user-name {
+  font-weight: 600;
+  font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dp-avatar {
+  width: 30px;
+  height: 30px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: #293b5d;
+  color: #fff;
+  font-weight: 700;
+  font-size: 12px;
+}
+
+.dp-main {
+  padding: 24px 26px 56px;
+  max-width: 1480px;
+  width: 100%;
+  margin: 0 auto;
+}
+
+@media (max-width: 1000px) {
+  .dp-app {
+    display: block;
+  }
+  .dp-sidebar {
+    min-height: auto;
+    position: static;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 10px;
+    padding: 10px 14px;
+  }
+  .dp-brand {
+    padding: 0 8px 0 0;
+  }
+  .dp-sidenav-group {
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    margin-bottom: 0;
+  }
+  .dp-sidenav-title {
+    padding: 0 6px;
+  }
+  .dp-side-note {
+    display: none;
+  }
+  .dp-main {
+    padding: 18px 14px 40px;
+  }
+  .dp-topbar {
+    padding: 0 14px;
+  }
+}
+
+/* Page heading with an eyebrow + optional lead paragraph and a right-side action. */
+.dp-page-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 20px;
+  margin-bottom: 18px;
+}
+
+.dp-eyebrow {
+  color: var(--dp-accent);
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+.dp-page-head h1 {
+  margin: 5px 0 6px;
+  font-size: 26px;
+  letter-spacing: -0.4px;
+}
+
+.dp-page-head p {
+  max-width: 720px;
+  margin: 0;
+  color: var(--dp-muted);
+}
+
+@media (max-width: 640px) {
+  .dp-page-head {
+    display: block;
+  }
+  .dp-page-head .dp-button {
+    margin-top: 12px;
+  }
+}
+
+/* Dashboard hero band. */
+.dp-hero {
+  border-radius: 12px;
+  padding: 22px;
+  color: #fff;
+  background: linear-gradient(125deg, #1a2948, #2d4272 65%, #5956d2 140%);
+  margin-bottom: 18px;
+}
+
+.dp-hero .dp-eyebrow {
+  color: #78dfd0;
+}
+
+.dp-hero h2 {
+  margin: 6px 0;
+  font-size: 20px;
+}
+
+.dp-hero p {
+  color: #becbe0;
+  margin: 0 0 16px;
+  max-width: 640px;
+}
+
+.dp-hero-actions {
+  display: flex;
+  gap: 9px;
+  flex-wrap: wrap;
+}
+
+.dp-hero .dp-button.secondary {
+  background: rgba(255, 255, 255, 0.12);
+  color: #fff;
+  border-color: transparent;
+}
+
+/* Task / queue rows. */
+.dp-task {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 0;
+  border-top: 1px solid var(--dp-border);
+}
+
+.dp-task:first-child {
+  border-top: 0;
+}
+
+.dp-task-main {
+  min-width: 0;
+  flex: 1;
+}
+
+.dp-task-main b {
+  display: block;
+}
+
+.dp-task-main small {
+  color: var(--dp-muted);
+}
+
+.dp-task-icon {
+  width: 32px;
+  height: 32px;
+  flex: 0 0 auto;
+  border-radius: 9px;
+  display: grid;
+  place-items: center;
+  background: var(--dp-accent-soft);
+  color: var(--dp-accent);
+  font-weight: 800;
+}
+
+.dp-task-icon.warn {
+  background: #fff3e0;
+  color: var(--dp-warn);
+}
+
+.dp-task-icon.danger {
+  background: #fdecea;
+  color: var(--dp-danger);
+}
+
+.dp-task-icon.ok {
+  background: #e3f2e7;
+  color: var(--dp-ok);
+}
+
+/* Section divider heading. */
+.dp-section {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 14px;
+  margin: 22px 0 10px;
+}
+
+.dp-section h2 {
+  margin: 0;
+  font-size: 16px;
+}
+
+.dp-section p {
+  margin: 3px 0 0;
+  font-size: 12px;
+  color: var(--dp-muted);
+}
+
+/* Golden Record card header + tabs. */
+.dp-entity-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.dp-entity-title {
+  display: flex;
+  gap: 13px;
+  align-items: flex-start;
+}
+
+.dp-entity-icon {
+  width: 46px;
+  height: 46px;
+  border-radius: 12px;
+  display: grid;
+  place-items: center;
+  background: var(--dp-accent-soft);
+  color: var(--dp-accent);
+  font-size: 20px;
+  flex: 0 0 auto;
+}
+
+.dp-entity-title h2 {
+  margin: 2px 0 4px;
+}
+
+.dp-entity-sub {
+  color: var(--dp-muted);
+  font-size: 13px;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.dp-tabs {
+  display: flex;
+  gap: 4px;
+  margin-top: 8px;
+  border-bottom: 1px solid var(--dp-border);
+  overflow-x: auto;
+}
+
+.dp-tab {
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  padding: 9px 12px;
+  color: var(--dp-muted);
+  cursor: pointer;
+  white-space: nowrap;
+  font-size: 14px;
+}
+
+.dp-tab.active {
+  color: var(--dp-accent);
+  border-bottom-color: var(--dp-accent);
+  font-weight: 600;
+}
+
+/* Golden banner + attribute source chips. */
+.dp-golden-banner {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: #e3f2e7;
+  color: #14603a;
+  margin-bottom: 12px;
+}
+
+.dp-golden-banner small {
+  color: #3f7a5b;
+}
+
+.dp-source-chip {
+  display: inline-flex;
+  gap: 5px;
+  align-items: baseline;
+  color: var(--dp-muted);
+  font-size: 12px;
+}
+
+.dp-source-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--dp-accent);
+  display: inline-block;
+}
+
+/* Comparison matrix cell tones. */
+.dp-table td.dp-cell-match {
+  background: #f1fbf8;
+}
+
+.dp-table td.dp-cell-conflict {
+  background: #fff8e9;
+}
+
+/* Confirmation prompt for dangerous actions. */
+.dp-confirm {
+  border: 1px solid #f2b8b5;
+  background: #fdecea;
+  border-radius: 8px;
+  padding: 12px 14px;
+  margin-top: 12px;
+}
+
+.dp-confirm p {
+  margin: 0 0 8px;
+  color: var(--dp-danger);
+  font-size: 13px;
+}
