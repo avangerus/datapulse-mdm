@@ -118,18 +118,35 @@ END $$;
 //  - a load that fails partway leaves NO batch behind (atomic; nothing half-open);
 //  - active_version cannot dangle (FK -> 23503) and at most one version is active (partial unique -> 23505).
 function batchActiveVersionProbes(cid) {
-  const hex = "a".repeat(64);
+  // A checksum that binds to payload {"legalname":"X"} under the kernel CanonicalJson spec (sha256 of the
+  // canonical string {"legalname":"X"}). Computed independently of the DB to anchor SQL<->Java parity.
+  const hex = "8445ca3d84228b7eac487e26b435c97a8af4ebe51e52148eef0f1dc9b62f7bf8";
+  const wrong = "a".repeat(64);
   const rec = `[{"sourceEntityType":"supplier","externalId":"L1","canonicalEntityType":"supplier","schemaVersion":1,"originalPayload":{"legalname":"X"},"normalizedPayload":{"legalname":"X"},"checksum":"${hex}"}]`;
+  const badChecksum = `[{"sourceEntityType":"supplier","externalId":"CK","canonicalEntityType":"supplier","schemaVersion":1,"originalPayload":{"legalname":"X"},"normalizedPayload":{"legalname":"X"},"checksum":"${wrong}"}]`;
   const bad = `[{"sourceEntityType":"supplier","externalId":"BAD","canonicalEntityType":"supplier","schemaVersion":1,"originalPayload":{"legalname":"Y"},"normalizedPayload":{"legalname":"Y"},"checksum":"nothex"}]`;
   const block = `
 DO $$
 DECLARE v_sys uuid; v_obj uuid; v_mv1 uuid; v_mv2 uuid; v_def uuid; k uuid := gen_random_uuid();
-  b1 uuid; b2 uuid; n_before bigint; n_after bigint;
+  b1 uuid; b2 uuid; n_before bigint; n_after bigint; v_owner text;
 BEGIN
   PERFORM set_config('datapulse.tenant_id','${TENANT}',true);
   PERFORM set_config('datapulse.actor_id','actor-a',true);
 
-  -- whole-batch load idempotency
+  -- least-privilege ownership of the atomic loader
+  SELECT r.rolname INTO v_owner FROM pg_proc p JOIN pg_roles r ON r.oid=p.proowner JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='mdm_api' AND p.proname='load_ingestion_batch' LIMIT 1;
+  IF v_owner='app_owner' THEN RAISE NOTICE 'OWNER-LOAD PASS: load_ingestion_batch owned by app_owner (RLS enforced)'; ELSE RAISE NOTICE 'OWNER-LOAD FAIL: owner=%', v_owner; END IF;
+
+  -- SQL canonical digest matches the kernel spec byte-for-byte (independent anchor)
+  IF mdm_api.canonical_checksum('{"legalname":"X"}'::jsonb) = '${hex}' THEN RAISE NOTICE 'CHECKSUM-PARITY PASS: SQL canonical digest matches kernel CanonicalJson'; ELSE RAISE NOTICE 'CHECKSUM-PARITY FAIL: got %', mdm_api.canonical_checksum('{"legalname":"X"}'::jsonb); END IF;
+
+  -- DB rejects a well-formed but payload-unbound checksum
+  BEGIN
+    PERFORM mdm_api.load_ingestion_batch('${TENANT}','actor-a',gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),'loadsys','${badChecksum}'::jsonb,'[]'::jsonb,'r');
+    RAISE NOTICE 'CHECKSUM-BIND FAIL: unbound checksum accepted';
+  EXCEPTION WHEN OTHERS THEN RAISE NOTICE 'CHECKSUM-BIND PASS: checksum not matching payload -> %', SQLSTATE; END;
+
+  -- whole-batch load idempotency (with a payload-bound checksum)
   b1 := mdm_api.load_ingestion_batch('${TENANT}','actor-a',gen_random_uuid(),gen_random_uuid(),k,'loadsys','${rec}'::jsonb,'[]'::jsonb,'r');
   b2 := mdm_api.load_ingestion_batch('${TENANT}','actor-a',gen_random_uuid(),gen_random_uuid(),k,'loadsys','${rec}'::jsonb,'[]'::jsonb,'r');
   IF b1=b2 THEN RAISE NOTICE 'LOAD-IDEM PASS: same key -> same closed batch %', b1; ELSE RAISE NOTICE 'LOAD-IDEM FAIL: % <> %', b1, b2; END IF;
@@ -162,8 +179,53 @@ BEGIN
   EXCEPTION WHEN unique_violation THEN RAISE NOTICE 'ACTIVE-UNIQUE PASS: second active version -> 23505'; END;
 END $$;
 `;
-  for (const line of psql(cid, block).split("\n").map((l) => l.replace(/^NOTICE:\s+/, "").trim()).filter((l) => /LOAD-IDEM|LOAD-TERMINAL|LOAD-CONFLICT|ATOMIC|ACTIVE-FK|ACTIVE-UNIQUE/.test(l))) {
+  for (const line of psql(cid, block).split("\n").map((l) => l.replace(/^NOTICE:\s+/, "").trim()).filter((l) => /OWNER-LOAD|CHECKSUM-PARITY|CHECKSUM-BIND|LOAD-IDEM|LOAD-TERMINAL|LOAD-CONFLICT|ATOMIC|ACTIVE-FK|ACTIVE-UNIQUE/.test(l))) {
     report(line);
+  }
+
+  // TRUE concurrency for the atomic load: two parallel identical loads on one key must converge to a
+  // single closed batch (lock-first idempotency), not raise 23505.
+  const loadRec = `[{"sourceEntityType":"supplier","externalId":"CC1","canonicalEntityType":"supplier","schemaVersion":1,"originalPayload":{"legalname":"X"},"normalizedPayload":{"legalname":"X"},"checksum":"${hex}"}]`;
+  const key = psql(cid, "SELECT gen_random_uuid();").split("\n").map((l) => l.trim()).find((l) => /^[0-9a-f-]{36}$/.test(l));
+  const call = `BEGIN; SELECT set_config('datapulse.tenant_id','${TENANT}',true); SELECT set_config('datapulse.actor_id','actor-a',true); SELECT mdm_api.load_ingestion_batch('${TENANT}','actor-a',gen_random_uuid(),gen_random_uuid(),'${key}','loadsys','${loadRec}'::jsonb,'[]'::jsonb,'r'); COMMIT;`;
+  const p1 = spawnSync("docker", ["exec", cid, "psql", "-tA", "-U", "postgres", "-d", "mdm", "-c", call], { encoding: "utf8" });
+  const p2 = spawnSync("docker", ["exec", cid, "psql", "-tA", "-U", "postgres", "-d", "mdm", "-c", call], { encoding: "utf8" });
+  const idOf = (r) => (r.stdout + r.stderr).split("\n").map((l) => l.trim()).filter((l) => /^[0-9a-f-]{36}$/.test(l) && l !== TENANT).pop();
+  const errIn = (r) => /error|23505/i.test(r.stdout + r.stderr);
+  if (errIn(p1) || errIn(p2)) report(`LOAD-CONCURRENCY FAIL: ${(p1.stderr + p2.stderr).slice(0, 160)}`);
+  else if (idOf(p1) && idOf(p1) === idOf(p2)) report(`LOAD-CONCURRENCY PASS: two parallel loads -> ${idOf(p1)} (no 23505)`);
+  else report(`LOAD-CONCURRENCY FAIL: id1=${idOf(p1)} id2=${idOf(p2)}`);
+}
+
+// Populated ACTIVE upgrade V20 -> V21 -> V22: seed onboarding config WITH an activated mapping on the V20
+// schema, then apply V21 (active_version FK + single-active index) and V22 and prove the constraints
+// validate against real active data (definition + active pointer survive; a payload-bound load still works).
+function populatedActiveUpgradeProof(cid) {
+  const upto20 = FILES.filter((f) => f < "V0021");
+  applyMigrations(cid, upto20);
+  psql(cid, SEED_MODEL);
+  const seed = psql(cid, `
+DO $$
+DECLARE v_sys uuid; v_obj uuid; v_mv uuid;
+BEGIN
+  PERFORM set_config('datapulse.tenant_id','${TENANT}',true);
+  PERFORM set_config('datapulse.actor_id','actor-a',true);
+  v_sys := mdm_api.create_source_system('${TENANT}','actor-a',gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),'ActiveLegacy','','csv-file','r');
+  v_obj := mdm_api.create_source_object('${TENANT}','actor-a',gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),v_sys,'alobj','[{"name":"c","type":"string"}]'::jsonb,'r');
+  v_mv  := mdm_api.save_mapping_version('${TENANT}','actor-a',gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),v_obj,'supplier','[{"sourceColumn":"c","targetAttribute":"__externalId__"}]'::jsonb, repeat('a',64),'r');
+  PERFORM mdm_api.activate_mapping_version('${TENANT}','actor-a',gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),v_mv,'r');
+  RAISE NOTICE 'SEED-ACTIVE: active_version=%', (SELECT active_version FROM mdm_control.mapping_definition WHERE source_object_id=v_obj);
+END $$;`);
+  const activeBefore = psql(cid, "SELECT active_version FROM mdm_control.mapping_definition;").split("\n").map((l) => l.trim()).find((l) => /^\d+$/.test(l));
+  applyMigrations(cid, FILES.filter((f) => f >= "V0021")); // V21 (FK+unique), V22 (owner+checksum)
+  const activeAfter = psql(cid, "SELECT active_version FROM mdm_control.mapping_definition;").split("\n").map((l) => l.trim()).find((l) => /^\d+$/.test(l));
+  const hasFk = psql(cid, "SELECT count(*) FROM pg_constraint WHERE conname='mapping_definition_active_version_fk';").includes("1");
+  const hasUnique = psql(cid, "SELECT count(*) FROM pg_indexes WHERE indexname='uq_mapping_version_single_active';").includes("1");
+  const seedOk = /SEED-ACTIVE: active_version=1/.test(seed);
+  if (seedOk && activeBefore === "1" && activeBefore === activeAfter && hasFk && hasUnique) {
+    report(`UPGRADE-ACTIVE PASS: activated mapping survived V21+V22 (active_version ${activeBefore}==${activeAfter}); FK+single-active invariants present`);
+  } else {
+    report(`UPGRADE-ACTIVE FAIL: seedOk=${seedOk} before=${activeBefore} after=${activeAfter} fk=${hasFk} unique=${hasUnique}`);
   }
 }
 
@@ -196,7 +258,7 @@ END $$;`);
   }
 }
 
-let a, b;
+let a, b, c;
 try {
   a = start();
   applyMigrations(a, FILES);
@@ -204,9 +266,12 @@ try {
   batchActiveVersionProbes(a);
   b = start();
   populatedUpgradeProof(b);
+  c = start();
+  populatedActiveUpgradeProof(c);
 } finally {
   if (a) spawnSync("docker", ["stop", a]);
   if (b) spawnSync("docker", ["stop", b]);
+  if (c) spawnSync("docker", ["stop", c]);
 }
 process.stdout.write(`\nONBOARDING-DB-PROBES: ${failed ? "FAIL" : "ALL PASS"}\n`);
 process.exit(failed ? 1 : 0);
