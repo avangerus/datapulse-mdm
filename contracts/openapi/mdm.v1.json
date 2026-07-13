@@ -131,6 +131,64 @@
         }
       }
     },
+    "/ingestion-batches/load": {
+      "post": {
+        "operationId": "loadIngestionBatch",
+        "security": [{ "oidc": ["mdm:ingest"] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/IdempotencyKey" },
+          { "$ref": "#/components/parameters/CorrelationId" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["sourceSystem", "records", "reason"],
+            "properties": {
+              "sourceSystem": { "$ref": "#/components/schemas/Identifier" },
+              "reason": { "type": "string", "minLength": 3, "maxLength": 2000 },
+              "records": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 500,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["sourceEntityType", "externalId", "schemaVersion", "payload", "checksum"],
+                  "properties": {
+                    "sourceEntityType": { "$ref": "#/components/schemas/Identifier" },
+                    "externalId": { "type": "string", "minLength": 1, "maxLength": 255 },
+                    "schemaVersion": { "type": "integer", "minimum": 1 },
+                    "payload": { "type": "object", "additionalProperties": true },
+                    "checksum": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+                  }
+                }
+              },
+              "rejections": {
+                "type": "array",
+                "maxItems": 500,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["sourceEntityType", "errorCode", "errorMessage"],
+                  "properties": {
+                    "sourceEntityType": { "$ref": "#/components/schemas/Identifier" },
+                    "externalId": { "type": "string", "maxLength": 255 },
+                    "errorCode": { "type": "string", "maxLength": 100 },
+                    "errorMessage": { "type": "string", "maxLength": 2000 }
+                  }
+                }
+              }
+            }
+          } } }
+        },
+        "responses": {
+          "202": { "description": "Batch loaded and closed", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AcceptedCommand" } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      }
+    },
     "/entities/{entityType}": {
       "get": {
         "operationId": "listEntities",

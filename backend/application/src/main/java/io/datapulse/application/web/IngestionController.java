@@ -162,6 +162,29 @@ public class IngestionController {
         return ResponseEntity.accepted().body(new AcceptedCommand(commandId, "accepted"));
     }
 
+    @PostMapping("/ingestion-batches/load")
+    @PreAuthorize("hasAuthority('SCOPE_mdm:ingest')")
+    public ResponseEntity<AcceptedCommand> loadIngestionBatch(
+            @AuthenticationPrincipal Jwt jwt,
+            @RequestHeader("Idempotency-Key") UUID idempotencyKey,
+            @RequestHeader("X-Correlation-Id") UUID correlationId,
+            @Valid @RequestBody LoadIngestionBatchRequest request
+    ) {
+        // One atomic server call: register + append + reject + close in a single DB transaction. Either the
+        // whole batch lands closed (server-derived counts), or nothing is written — no client-driven
+        // terminalization, no abandoned-open batch. Idempotent on the request key.
+        var context = requestContexts.commandContext(jwt, correlationId);
+        var records = request.records().stream()
+                .map(r -> new IngestionService.LoadRecord(r.sourceEntityType(), r.externalId(), r.schemaVersion(), r.payload(), r.checksum()))
+                .toList();
+        var rejectionRequests = request.rejections() == null ? List.<LoadRejectionRequest>of() : request.rejections();
+        var rejections = rejectionRequests.stream()
+                .map(r -> new IngestionService.LoadRejection(r.sourceEntityType(), r.externalId(), r.errorCode(), r.errorMessage()))
+                .toList();
+        var batchId = ingestion.loadBatch(context, idempotencyKey, request.sourceSystem(), records, rejections, request.reason());
+        return ResponseEntity.accepted().body(new AcceptedCommand(batchId, "accepted"));
+    }
+
     @PostMapping("/ingestion-batches/{batchId}/close")
     @PreAuthorize("hasAuthority('SCOPE_mdm:ingest')")
     public ResponseEntity<AcceptedCommand> closeIngestionBatch(
@@ -241,6 +264,31 @@ public class IngestionController {
     public record CreateIngestionBatchRequest(
             @NotBlank @Pattern(regexp = IDENTIFIER_PATTERN) String sourceSystem,
             @Min(0) Long expectedRecordCount,
+            @NotBlank @Size(min = 3, max = 2000) String reason
+    ) {
+    }
+
+    public record LoadRecordRequest(
+            @NotBlank @Pattern(regexp = IDENTIFIER_PATTERN) String sourceEntityType,
+            @NotBlank @Size(min = 1, max = 255) String externalId,
+            @Min(1) long schemaVersion,
+            @NotNull Map<String, Object> payload,
+            @NotBlank @Pattern(regexp = CHECKSUM_PATTERN) String checksum
+    ) {
+    }
+
+    public record LoadRejectionRequest(
+            @NotBlank @Pattern(regexp = IDENTIFIER_PATTERN) String sourceEntityType,
+            @Size(max = 255) String externalId,
+            @NotBlank @Size(max = 100) String errorCode,
+            @NotBlank @Size(max = 2000) String errorMessage
+    ) {
+    }
+
+    public record LoadIngestionBatchRequest(
+            @NotBlank @Pattern(regexp = IDENTIFIER_PATTERN) String sourceSystem,
+            @NotEmpty @Size(min = 1, max = 500) List<@Valid LoadRecordRequest> records,
+            @Size(max = 500) List<@Valid LoadRejectionRequest> rejections,
             @NotBlank @Size(min = 3, max = 2000) String reason
     ) {
     }

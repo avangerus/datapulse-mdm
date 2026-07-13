@@ -4,7 +4,9 @@ import io.datapulse.kernel.CanonicalJson;
 import io.datapulse.kernel.CommandContext;
 import io.datapulse.kernel.Digests;
 import io.datapulse.sourcedata.api.NormalizationPipeline;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import org.springframework.stereotype.Service;
@@ -63,6 +65,77 @@ public class IngestionService {
                 idempotencyKey,
                 0,
                 "source record ingestion",
+                command
+        ));
+    }
+
+    public record LoadRecord(String sourceEntityType, String externalId, long schemaVersion, Map<String, Object> payload, String checksum) {
+    }
+
+    public record LoadRejection(String sourceEntityType, String externalId, String errorCode, String errorMessage) {
+    }
+
+    /**
+     * Load a whole batch atomically: the DB function registers, appends, records rejections and closes
+     * the batch in a single transaction, so a partial failure leaves no trace and the load is idempotent
+     * on one key. Normalization and checksum verification stay here (per record), mirroring
+     * {@link #appendSourceRecord}, and the prepared rows are handed to the DB as one command.
+     */
+    public UUID loadBatch(
+            CommandContext context,
+            UUID idempotencyKey,
+            String sourceSystem,
+            List<LoadRecord> records,
+            List<LoadRejection> rejections,
+            String reason
+    ) {
+        var preparedRecords = new ArrayList<Map<String, Object>>();
+        for (var record : records) {
+            var canonicalChecksum = Digests.sha256Hex(CanonicalJson.write(record.payload()));
+            if (!canonicalChecksum.equals(record.checksum())) {
+                throw new IllegalArgumentException(
+                        "checksum mismatch: client sent " + record.checksum() + " but the canonical payload hashes to " + canonicalChecksum);
+            }
+            var canonicalEntityType = record.sourceEntityType();
+            var model = models.publishedModel(context.tenantId(), canonicalEntityType);
+            var normalizedPayload = model
+                    .map(entityModel -> NormalizationPipeline.normalize(entityModel, record.payload()).normalizedPayload())
+                    .orElse(record.payload());
+            var prepared = new HashMap<String, Object>();
+            prepared.put("sourceEntityType", record.sourceEntityType());
+            prepared.put("externalId", record.externalId());
+            prepared.put("canonicalEntityType", canonicalEntityType);
+            prepared.put("schemaVersion", record.schemaVersion());
+            prepared.put("originalPayload", record.payload());
+            prepared.put("normalizedPayload", normalizedPayload);
+            prepared.put("checksum", record.checksum());
+            preparedRecords.add(prepared);
+        }
+        var preparedRejections = new ArrayList<Map<String, Object>>();
+        for (var rejection : rejections) {
+            var prepared = new HashMap<String, Object>();
+            prepared.put("sourceEntityType", rejection.sourceEntityType());
+            if (rejection.externalId() != null) {
+                prepared.put("externalId", rejection.externalId());
+            }
+            prepared.put("errorCode", rejection.errorCode());
+            prepared.put("errorMessage", rejection.errorMessage());
+            preparedRejections.add(prepared);
+        }
+        var command = new HashMap<String, Object>();
+        command.put("sourceSystem", sourceSystem);
+        command.put("records", preparedRecords);
+        command.put("rejections", preparedRejections);
+        command.put("reason", reason);
+        return gateway.execute(new CommandGateway.Command(
+                context,
+                "load-ingestion-batch",
+                "ingestion-batch",
+                UUID.randomUUID(),
+                "ingestion.batch-closed.v1",
+                idempotencyKey,
+                0,
+                reason,
                 command
         ));
     }

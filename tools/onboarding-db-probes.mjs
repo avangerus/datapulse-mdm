@@ -113,6 +113,60 @@ END $$;
   else report(`CONCURRENCY FAIL: id1=${idOf(p1)} id2=${idOf(p2)}`);
 }
 
+// Server batch contract + active-mapping-version integrity (V0021), proven directly against the DB:
+//  - a whole-batch load is idempotent on one key (replay -> same closed batch; different args -> 23505);
+//  - a load that fails partway leaves NO batch behind (atomic; nothing half-open);
+//  - active_version cannot dangle (FK -> 23503) and at most one version is active (partial unique -> 23505).
+function batchActiveVersionProbes(cid) {
+  const hex = "a".repeat(64);
+  const rec = `[{"sourceEntityType":"supplier","externalId":"L1","canonicalEntityType":"supplier","schemaVersion":1,"originalPayload":{"legalname":"X"},"normalizedPayload":{"legalname":"X"},"checksum":"${hex}"}]`;
+  const bad = `[{"sourceEntityType":"supplier","externalId":"BAD","canonicalEntityType":"supplier","schemaVersion":1,"originalPayload":{"legalname":"Y"},"normalizedPayload":{"legalname":"Y"},"checksum":"nothex"}]`;
+  const block = `
+DO $$
+DECLARE v_sys uuid; v_obj uuid; v_mv1 uuid; v_mv2 uuid; v_def uuid; k uuid := gen_random_uuid();
+  b1 uuid; b2 uuid; n_before bigint; n_after bigint;
+BEGIN
+  PERFORM set_config('datapulse.tenant_id','${TENANT}',true);
+  PERFORM set_config('datapulse.actor_id','actor-a',true);
+
+  -- whole-batch load idempotency
+  b1 := mdm_api.load_ingestion_batch('${TENANT}','actor-a',gen_random_uuid(),gen_random_uuid(),k,'loadsys','${rec}'::jsonb,'[]'::jsonb,'r');
+  b2 := mdm_api.load_ingestion_batch('${TENANT}','actor-a',gen_random_uuid(),gen_random_uuid(),k,'loadsys','${rec}'::jsonb,'[]'::jsonb,'r');
+  IF b1=b2 THEN RAISE NOTICE 'LOAD-IDEM PASS: same key -> same closed batch %', b1; ELSE RAISE NOTICE 'LOAD-IDEM FAIL: % <> %', b1, b2; END IF;
+  IF (SELECT status FROM mdm_data.ingestion_batch WHERE id=b1) = 'closed' THEN RAISE NOTICE 'LOAD-TERMINAL PASS: batch closed server-side (no client close)'; ELSE RAISE NOTICE 'LOAD-TERMINAL FAIL: batch not closed'; END IF;
+  BEGIN
+    PERFORM mdm_api.load_ingestion_batch('${TENANT}','actor-a',gen_random_uuid(),gen_random_uuid(),k,'loadsys','[]'::jsonb,'[]'::jsonb,'r');
+    RAISE NOTICE 'LOAD-CONFLICT FAIL: different args reused key';
+  EXCEPTION WHEN unique_violation THEN RAISE NOTICE 'LOAD-CONFLICT PASS: diff args same key -> 23505'; END;
+
+  -- atomicity: a load that fails partway leaves no batch open
+  SELECT count(*) INTO n_before FROM mdm_data.ingestion_batch;
+  BEGIN
+    PERFORM mdm_api.load_ingestion_batch('${TENANT}','actor-a',gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),'loadsys','${bad}'::jsonb,'[]'::jsonb,'r');
+    RAISE NOTICE 'ATOMIC FAIL: malformed load accepted';
+  EXCEPTION WHEN OTHERS THEN
+    SELECT count(*) INTO n_after FROM mdm_data.ingestion_batch;
+    IF n_before=n_after THEN RAISE NOTICE 'ATOMIC PASS: failed load -> % left no batch (rows %==%)', SQLSTATE, n_before, n_after; ELSE RAISE NOTICE 'ATOMIC FAIL: batch left behind %<>%', n_before, n_after; END IF;
+  END;
+
+  -- active_version integrity
+  v_sys := mdm_api.create_source_system('${TENANT}','actor-a',gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),'AVsys','','csv-file','r');
+  v_obj := mdm_api.create_source_object('${TENANT}','actor-a',gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),v_sys,'avobj','[{"name":"c","type":"string"}]'::jsonb,'r');
+  v_mv1 := mdm_api.save_mapping_version('${TENANT}','actor-a',gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),v_obj,'supplier','[{"sourceColumn":"c","targetAttribute":"__externalId__"}]'::jsonb, repeat('a',64),'r');
+  v_mv2 := mdm_api.save_mapping_version('${TENANT}','actor-a',gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),v_obj,'supplier','[{"sourceColumn":"c","targetAttribute":"__externalId__","transform":"trim"}]'::jsonb, repeat('b',64),'r');
+  SELECT mapping_definition_id INTO v_def FROM mdm_control.mapping_version WHERE id=v_mv1;
+  PERFORM mdm_api.activate_mapping_version('${TENANT}','actor-a',gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),v_mv1,'r');
+  BEGIN UPDATE mdm_control.mapping_definition SET active_version=9999 WHERE id=v_def; RAISE NOTICE 'ACTIVE-FK FAIL: dangling active_version accepted';
+  EXCEPTION WHEN foreign_key_violation THEN RAISE NOTICE 'ACTIVE-FK PASS: dangling active_version -> 23503'; END;
+  BEGIN UPDATE mdm_control.mapping_version SET status='active' WHERE id=v_mv2; RAISE NOTICE 'ACTIVE-UNIQUE FAIL: two active versions accepted';
+  EXCEPTION WHEN unique_violation THEN RAISE NOTICE 'ACTIVE-UNIQUE PASS: second active version -> 23505'; END;
+END $$;
+`;
+  for (const line of psql(cid, block).split("\n").map((l) => l.replace(/^NOTICE:\s+/, "").trim()).filter((l) => /LOAD-IDEM|LOAD-TERMINAL|LOAD-CONFLICT|ATOMIC|ACTIVE-FK|ACTIVE-UNIQUE/.test(l))) {
+    report(line);
+  }
+}
+
 // Populated upgrade: seed real onboarding config on V18, then apply V19 and V20 and prove the seeded rows
 // survive and the DB-authoritative validation works on the upgraded schema.
 function populatedUpgradeProof(cid) {
@@ -147,6 +201,7 @@ try {
   a = start();
   applyMigrations(a, FILES);
   invariantProbes(a);
+  batchActiveVersionProbes(a);
   b = start();
   populatedUpgradeProof(b);
 } finally {

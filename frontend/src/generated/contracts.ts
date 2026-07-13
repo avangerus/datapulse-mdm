@@ -33,6 +33,7 @@ export const operations = {
   "listQualityIssues": { method: "GET", path: "/entities/{entityType}/{entityId}/quality-issues" },
   "listSourceObjects": { method: "GET", path: "/source-systems/{sourceSystemId}/objects" },
   "listSourceSystems": { method: "GET", path: "/source-systems" },
+  "loadIngestionBatch": { method: "POST", path: "/ingestion-batches/load" },
   "mergeMatchCase": { method: "POST", path: "/match-cases/{matchCaseId}/merge" },
   "publishChangeRequest": { method: "POST", path: "/change-requests/{changeRequestId}/publish" },
   "publishModel": { method: "POST", path: "/models/{modelId}/publish" },
