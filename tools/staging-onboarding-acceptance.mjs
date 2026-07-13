@@ -14,7 +14,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { writeFileSync } from "node:fs";
 import { randomUUID, createHash } from "node:crypto";
-import { ENV_FILE, parseEnvFile } from "./staging.mjs";
+import { ENV_FILE, parseEnvFile, stagingPsql } from "./staging.mjs";
 
 const PLAYWRIGHT_HOME = process.env.PLAYWRIGHT_HOME || join(homedir(), ".datapulse", "ui-acceptance");
 const { chromium } = createRequire(join(PLAYWRIGHT_HOME, "package.json"))("playwright");
@@ -50,6 +50,36 @@ async function api(tok, method, path, body, idem) {
   const t = await r.text();
   return { status: r.status, body: t === "" ? null : JSON.parse(t) };
 }
+
+// Send a request body EXACTLY as given (raw JSON text). High-precision number tokens must NOT be routed
+// through JSON.stringify, which would first round them to a JavaScript double and defeat the whole probe.
+async function rawApi(tok, path, rawBody, idem) {
+  const headers = { Authorization: `Bearer ${tok}`, "X-Correlation-Id": randomUUID(), "Idempotency-Key": idem ?? randomUUID(), "Content-Type": "application/json" };
+  const r = await fetch(`${APP}/api/v1${path}`, { method: "POST", headers, body: rawBody });
+  const t = await r.text();
+  return { status: r.status, body: t === "" ? null : JSON.parse(t) };
+}
+const numV = (token) => `{"v":${token}}`;
+const sourceRecordBody = (sys, ext, payloadJson, checksum) =>
+  `{"sourceSystem":${JSON.stringify(sys)},"sourceEntityType":"numeric-fact","externalId":${JSON.stringify(ext)},"schemaVersion":1,"payload":${payloadJson},"checksum":"${checksum}"}`;
+// Use the running server itself as the single canonicalization oracle: POST the exact bytes with a
+// deliberately wrong checksum and read the server-computed canonical hash back from the 400 detail. This
+// drives the real HTTP -> Jackson -> CanonicalJson path and keeps a second canonicalizer out of the probe.
+// The mismatch is rejected before any side effect, so priming writes nothing.
+async function serverChecksum(tok, payloadJson) {
+  const body = sourceRecordBody("num-prime", `PRIME-${randomUUID().slice(0, 8)}`, payloadJson, "0".repeat(64));
+  const r = await rawApi(tok, "/source-records", body);
+  const m = /hashes to ([0-9a-f]{64})/u.exec(r.body?.detail ?? "");
+  if (!m) throw new Error(`could not prime server checksum (status ${r.status}): ${JSON.stringify(r.body)}`);
+  return m[1];
+}
+const sq = (value) => `'${String(value).replace(/'/gu, "''")}'`;
+function readbackExact(externalId, path, expected, sourceSystem) {
+  const where = sourceSystem ? `r.external_id=${sq(externalId)} AND r.source_system=${sq(sourceSystem)}` : `r.external_id=${sq(externalId)}`;
+  return stagingPsql(`SELECT ((v.original_payload${path})::numeric = ${sq(expected)}::numeric) FROM mdm_data.source_record_version v JOIN mdm_data.source_record r ON r.id=v.source_record_id WHERE ${where};`);
+}
+const versionCount = (externalId) =>
+  stagingPsql(`SELECT count(*) FROM mdm_data.source_record_version v JOIN mdm_data.source_record r ON r.id=v.source_record_id WHERE r.external_id=${sq(externalId)};`);
 
 async function ensureModel(tok) {
   const list = await api(tok, "GET", "/models");
@@ -214,6 +244,82 @@ async function run() {
   const f2 = await api(integ, "POST", "/ingestion-batches/load", okAgain, randomUUID());
   if (f2.status !== 202) fail(`correct checksum for the same payload -> ${f2.status}, expected 202`);
   check("checksum trust boundary: поддельный checksum отвергается (4xx), корректный принимается (202)", true, `forged -> ${f1.status}, correct -> ${f2.status}`);
+
+  // ---- Immutable source facts: numeric precision on the real HTTP -> Jackson -> PostgreSQL boundary ----
+  // Each supported number is posted as EXACT JSON bytes, accepted (202), then read back from
+  // original_payload and compared as PostgreSQL numeric — semantic equality, no rounding. A value the
+  // domain cannot store (beyond numeric range, or a U+0000 string) is rejected 4xx before any mutation.
+  const numSupported = [
+    { id: "int", payloadJson: numV("42"), path: "->>'v'", expected: "42" },
+    { id: "bigint-pos", payloadJson: numV("123456789012345678901234567890"), path: "->>'v'", expected: "123456789012345678901234567890" },
+    { id: "bigint-neg", payloadJson: numV("-123456789012345678901234567890"), path: "->>'v'", expected: "-123456789012345678901234567890" },
+    { id: "high-precision", payloadJson: numV("0.12345678901234567890123456789"), path: "->>'v'", expected: "0.12345678901234567890123456789" },
+    { id: "exp-pos", payloadJson: numV("1.5e10"), path: "->>'v'", expected: "15000000000" },
+    { id: "exp-neg", payloadJson: numV("1.5e-10"), path: "->>'v'", expected: "0.00000000015" },
+    { id: "neg-zero", payloadJson: numV("-0.0"), path: "->>'v'", expected: "0" },
+    { id: "one", payloadJson: numV("1"), path: "->>'v'", expected: "1" },
+    { id: "one-dot-zero", payloadJson: numV("1.0"), path: "->>'v'", expected: "1" },
+    { id: "nested", payloadJson: `{"obj":{"n":9007199254740993.5},"arr":[0.25,2]}`, path: "#>>'{obj,n}'", expected: "9007199254740993.5" },
+  ];
+  for (const c of numSupported) {
+    const cs = await serverChecksum(integ, c.payloadJson);
+    const ext = `NUM-${runId}-${c.id}`;
+    const r = await rawApi(integ, "/source-records", sourceRecordBody("num-sys", ext, c.payloadJson, cs));
+    if (r.status !== 202) fail(`numeric «${c.id}» -> ${r.status}: ${JSON.stringify(r.body)}`);
+    const rb = readbackExact(ext, c.path, c.expected, "num-sys");
+    if (rb.out !== "t") fail(`numeric «${c.id}» read-back not semantically exact (stored value differs): psql=${JSON.stringify(rb)}`);
+  }
+  check("числовая точность источника сохранена на реальном пути HTTP→Jackson→PostgreSQL (read-back точен)", true, `${numSupported.length} кейсов, семантически равны`);
+
+  const numUnsupported = [
+    { id: "over-range", payloadJson: numV("1e-20000"), detail: "numeric range" },
+    { id: "nul-string", payloadJson: '{"v":"a\\u0000b"}', detail: "U+0000" },
+  ];
+  for (const c of numUnsupported) {
+    const ext = `NUMBAD-${runId}-${c.id}`;
+    const r = await rawApi(integ, "/source-records", sourceRecordBody("num-sys", ext, c.payloadJson, "0".repeat(64)));
+    if (r.status < 400 || r.status >= 500) fail(`unsupported «${c.id}» -> ${r.status}, expected 4xx`);
+    if (!String(r.body?.detail ?? "").includes(c.detail)) fail(`unsupported «${c.id}» did not name the domain reason: ${JSON.stringify(r.body)}`);
+    if (versionCount(ext).out !== "0") fail(`unsupported «${c.id}» left a source-record version (accepted-then-rejected leak)`);
+  }
+  check("неподдерживаемое значение (вне numeric / U+0000) -> 4xx до мутации, ноль побочных эффектов", true, `${numUnsupported.length} кейсов`);
+
+  // Bulk: partial acceptance. A supported record is stored exactly; an unsupported one becomes an explicit
+  // rejection row — never a silently rounded source record.
+  const bulkOkJson = numV("0.98765432109876543210987654321");
+  const bulkOkCs = await serverChecksum(integ, bulkOkJson);
+  const bulkOkExt = `NUMBULK-OK-${runId}`;
+  const bulkBadExt = `NUMBULK-BAD-${runId}`;
+  const bulkRec = (ext, payloadJson, checksum) => sourceRecordBody("num-bulk", ext, payloadJson, checksum);
+  const bulkBody = `{"records":[${bulkRec(bulkOkExt, bulkOkJson, bulkOkCs)},${bulkRec(bulkBadExt, numV("1e-20000"), "0".repeat(64))}],"rejections":[]}`;
+  const rbulk = await rawApi(integ, "/source-records/bulk", bulkBody);
+  if (rbulk.status !== 202) fail(`bulk -> ${rbulk.status}: ${JSON.stringify(rbulk.body)}`);
+  if (readbackExact(bulkOkExt, "->>'v'", "0.98765432109876543210987654321", "num-bulk").out !== "t") fail("bulk supported record not stored with exact precision");
+  const bulkBadVer = versionCount(bulkBadExt).out;
+  const bulkBadRej = stagingPsql(`SELECT count(*) FROM mdm_data.source_record_rejection WHERE external_id=${sq(bulkBadExt)};`).out;
+  if (bulkBadVer !== "0" || bulkBadRej === "0") fail(`bulk unsupported record: versions=${bulkBadVer} rejections=${bulkBadRej} (want 0 versions, >=1 rejection)`);
+  check("bulk: поддерживаемая запись точна, неподдерживаемая -> явное отклонение (не округлённая запись)", true, `ok exact, bad -> rejection`);
+
+  // Atomic load: an all-supported load stores exact precision; a mixed load with one unsupported element
+  // fully rolls back (nothing persisted for any element).
+  const loadRec = (ext, payloadJson, checksum) => `{"sourceEntityType":"numeric-fact","externalId":${JSON.stringify(ext)},"schemaVersion":1,"payload":${payloadJson},"checksum":"${checksum}"}`;
+  const loadOkJson = numV("0.111213141516171819202122232425");
+  const loadOkCs = await serverChecksum(integ, loadOkJson);
+  const loadExt = `NUMLOAD-OK-${runId}`;
+  const loadBody = `{"sourceSystem":"num-load","reason":"numeric boundary: exact load","records":[${loadRec(loadExt, loadOkJson, loadOkCs)}],"rejections":[]}`;
+  const rload = await rawApi(integ, "/ingestion-batches/load", loadBody, randomUUID());
+  if (rload.status !== 202) fail(`atomic load -> ${rload.status}: ${JSON.stringify(rload.body)}`);
+  if (readbackExact(loadExt, "->>'v'", "0.111213141516171819202122232425").out !== "t") fail("atomic load supported record not stored with exact precision");
+
+  const mixOkExt = `NUMLOADMIX-OK-${runId}`;
+  const mixBadExt = `NUMLOADMIX-BAD-${runId}`;
+  const mixOkJson = numV("0.31415926535897932384626433832795");
+  const mixOkCs = await serverChecksum(integ, mixOkJson);
+  const mixBody = `{"sourceSystem":"num-load","reason":"numeric boundary: mixed load must roll back","records":[${loadRec(mixOkExt, mixOkJson, mixOkCs)},${loadRec(mixBadExt, numV("1e-20000"), "0".repeat(64))}],"rejections":[]}`;
+  const rmix = await rawApi(integ, "/ingestion-batches/load", mixBody, randomUUID());
+  if (rmix.status < 400 || rmix.status >= 500) fail(`mixed atomic load -> ${rmix.status}, expected 4xx`);
+  if (versionCount(mixOkExt).out !== "0" || versionCount(mixBadExt).out !== "0") fail("mixed atomic load persisted a record (must fully roll back on one unsupported element)");
+  check("атомарная загрузка: числа точны; один неподдерживаемый элемент -> полный откат, ноль записей", true, `ok exact, mixed -> ${rmix.status}, rows=0`);
 
   // ---- Browser: steward must NOT see or open the admin contour ------------------------------------
   const browser = await chromium.launch({ headless: true });
