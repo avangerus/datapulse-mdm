@@ -185,6 +185,24 @@ async function run() {
   if (m3.status !== 202 || m3.body.commandId !== m1.body.commandId) fail("identical mapping replay did not return the same version id");
   check("идемпотентность mapping: тот же ключ+тело -> тот же id; другое тело -> конфликт", true, `replay-diff -> ${m2.status}`);
 
+  // Whole-batch load is atomic and idempotent at the server: an identical replay returns the SAME closed
+  // batch (NOT 422), and a materially-different body under the same key conflicts (409). This is the
+  // server contract that removes the client's responsibility to terminalize the batch.
+  const loadPayload = { legalName: "ООО Батч Загрузка", taxId: "7700000042" };
+  const okLoad = { sourceSystem: "acc-load", reason: "приёмка настройки", records: [{ sourceEntityType: "supplier", externalId: "ACC-LOAD-1", schemaVersion: 1, payload: loadPayload, checksum: checksumOf(loadPayload) }], rejections: [{ sourceEntityType: "supplier", errorCode: "mapping-rejected", errorMessage: "нет внешнего ID" }] };
+  const loadKey = randomUUID();
+  const l1 = await api(integ, "POST", "/ingestion-batches/load", okLoad, loadKey);
+  if (l1.status !== 202) fail(`load -> ${l1.status}: ${JSON.stringify(l1.body)}`);
+  const loaded = await api(integ, "GET", `/ingestion-batches/${l1.body.commandId}`);
+  if (loaded.body?.status !== "closed" || loaded.body?.acceptedCount !== 1 || loaded.body?.rejectedCount !== 1) {
+    fail(`atomic load did not close server-side with derived counts: ${JSON.stringify(loaded.body)}`);
+  }
+  const l2 = await api(integ, "POST", "/ingestion-batches/load", okLoad, loadKey);
+  if (l2.status !== 202 || l2.body.commandId !== l1.body.commandId) fail(`identical load replay -> ${l2.status} (${l2.body?.commandId}), expected same batch as ${l1.body.commandId}`);
+  const l3 = await api(integ, "POST", "/ingestion-batches/load", { ...okLoad, reason: "другая причина настройки" }, loadKey);
+  if (l3.status !== 409) fail(`materially-different load replay with same key -> ${l3.status}, expected 409`);
+  check("атомарная загрузка партии: закрыта на сервере; повтор ключа -> тот же batch (не 422); другое тело -> 409", true, `closed=${loaded.body.acceptedCount}+${loaded.body.rejectedCount}, replay -> ${l2.status}, diff -> ${l3.status}`);
+
   // ---- Browser: steward must NOT see or open the admin contour ------------------------------------
   const browser = await chromium.launch({ headless: true });
   const consoleErrors = [];
@@ -303,6 +321,18 @@ async function run() {
       throw new Error("master record from the real load did not appear");
     })();
     check("реальная партия дала мастер-запись через конвейер", true, `entity ${created.entityId} создан`);
+
+    // Wait until the golden record is queryable by NAME (the same read path the UI search uses), so the
+    // subsequent UI assertion is deterministic rather than racing the golden projection.
+    await (async () => {
+      const deadline = Date.now() + 60000;
+      while (Date.now() < deadline) {
+        const r = await api(integ, "GET", `/entities/supplier?q=${encodeURIComponent(supplierName)}`);
+        if ((r.body?.items ?? []).some((item) => item.entityId === created.entityId)) return;
+        await sleep(2000);
+      }
+      throw new Error("master record not searchable by name after the load");
+    })();
 
     // Retry the same load with the same idempotency keys must not create duplicates: re-post the batch
     // records with a fixed idempotency key and confirm the source record version dedupes.

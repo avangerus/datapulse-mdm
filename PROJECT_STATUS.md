@@ -500,6 +500,47 @@ concurrency / upgrade); `staging-onboarding-acceptance` — **25/25 PASS**; `sta
 --check` / no-secrets — чисто; скриншоты 1366×768 и 1920×1080. Статус: **READY FOR REVIEW** (не ACCEPT —
 самоотчёт не заменяет независимый аудит). Отдельный remediation-коммит поверх 0e6f000, без push.
 
+## P3-I2-R3 — Server batch/retry contract & active-version integrity (поверх ae2e05d)
+
+Независимый re-audit R2 подтвердил закрытые пункты (DB mapping boundary 8/8, владельцы app_owner, clean
+V1→V20, конкурентная идемпотентность, сквозной CSV-путь, landing и Source Detail), но дал **REJECT** с
+четырьмя блокерами в серверном контракте партии и целостности активной версии. Remediation добавляет
+append-only миграцию **V0021** (V0001–V0020 не тронуты) и переводит загрузку на один атомарный серверный
+вызов. Статус **READY FOR REVIEW**.
+
+Finding → решение → negative evidence:
+1. **Идемпотентный повтор после завершения возвращал 422** (в `append_source_record_batched` гейт
+   «партия открыта» стоял ПЕРЕД idempotency-замыканием) → гейт перенесён ПОСЛЕ `begin_idempotent`:
+   записанный append воспроизводится к своему результату независимо от статуса партии; действительно новый
+   append в закрытую партию по-прежнему 22023. Evidence: db-probe LOAD-CONFLICT/LOAD-IDEM; acceptance
+   «повтор ключа → тот же batch (не 422)».
+2. **Партия могла остаться OPEN при сбое/краше** (терминализация жила во frontend-catch) → новая
+   `mdm_api.load_ingestion_batch` выполняет register + append + reject + close в ОДНОЙ транзакции: либо всё
+   зафиксировано (записи внутри, партия закрыта, счётчики выведены сервером), либо не осталось ничего.
+   Клиент делает один вызов; терминализация — серверная. Evidence: db-probe ATOMIC (сбойная загрузка →
+   22023, партий не прибавилось), LOAD-TERMINAL (партия закрыта сервером без клиентского close); acceptance
+   API «закрыта на сервере, closed=1+1».
+3. **`active_version` не защищён DB-инвариантом от висячей ссылки** → композитный FK
+   `mapping_definition(tenant_id,id,active_version) → mapping_version(tenant_id,mapping_definition_id,
+   version)` (нет висячего указателя) + частичный уникальный индекс `WHERE status='active'` (не более одной
+   активной версии на определение) — оба декларативные, а не только процедурные. Evidence: db-probe
+   ACTIVE-FK (несуществующая версия → 23503), ACTIVE-UNIQUE (вторая active → 23505).
+4. **Финальный steward-регресс не повторён независимо** → `staging-ui-acceptance` перезапущен на итоговом
+   состоянии. Evidence: **18/18 PASS**. Плюс поллинг мастер-записи по имени (тот же путь чтения, что и UI)
+   сделал onboarding-приёмку детерминированной, а не гонкой с golden-проекцией.
+
+Ownership: `load_ingestion_batch` присоединяется к существующему семейству ingestion-мутаций
+(`append_source_record_batched`/`register_ingestion_batch`/`close_ingestion_batch`) — SECURITY DEFINER,
+изоляция арендатора через `assert_caller_identity` + явные tenant-фильтры (проверено staging tenant-
+isolation). Перевод всего mdm_data-семейства на app_owner — отдельное изменение вне R3.
+
+Проверки: frontend typecheck ✓; backend build+тесты ✓ (в full-gate); **`tools/onboarding-db-probes.mjs`** —
+**ALL PASS** (плюс LOAD-IDEM / LOAD-TERMINAL / LOAD-CONFLICT / ATOMIC / ACTIVE-FK / ACTIVE-UNIQUE);
+`staging-onboarding-acceptance` — **26/26 PASS**; `staging-ui-acceptance` (независимый регресс) — **18/18
+PASS**; `staging-acceptance` — **7/7 PASS**; `full-gate` — **ALL QUALITY GATES PASSED (271s)** (DATABASE-
+гейт: checksum V0021 совпадает, чистая установка V1–V21); `git diff --check` / no-secrets — чисто. Статус:
+**READY FOR REVIEW**. Отдельный remediation-коммит поверх ae2e05d, без push.
+
 ## Следующая итерация: P2-I4 (operations readiness)
 
 Метрики, логи, алерты, backup/restore и проверенные runbooks.

@@ -46,9 +46,7 @@ type OpKeys = Readonly<{
   object: string;
   mapping: string;
   activate: string;
-  batch: string;
-  bulk: string;
-  close: string;
+  load: string;
 }>;
 
 function freshKeys(): OpKeys {
@@ -57,9 +55,7 @@ function freshKeys(): OpKeys {
     object: crypto.randomUUID(),
     mapping: crypto.randomUUID(),
     activate: crypto.randomUUID(),
-    batch: crypto.randomUUID(),
-    bulk: crypto.randomUUID(),
-    close: crypto.randomUUID(),
+    load: crypto.randomUUID(),
   };
 }
 
@@ -72,7 +68,7 @@ function loadOrCreateKeys(): OpKeys {
     const raw = window.sessionStorage.getItem(KEYS_STORAGE);
     if (raw !== null) {
       const parsed = JSON.parse(raw) as Partial<OpKeys>;
-      const ids = ["source", "object", "mapping", "activate", "batch", "bulk", "close"] as const;
+      const ids = ["source", "object", "mapping", "activate", "load"] as const;
       if (ids.every((id) => typeof parsed[id] === "string")) return parsed as OpKeys;
     }
   } catch {
@@ -358,8 +354,10 @@ function Wizard(props: Readonly<{ onExit: () => void }>) {
     }
   }
 
-  // Step 5 -> real load: register a batch, transform each row through the active mapping, post via the
-  // existing bulk ingestion API (idempotent) into the real matching/golden pipeline.
+  // Step 5 -> real load: transform each row through the active mapping and hand the whole batch to the
+  // server in ONE atomic call. The server registers, appends, records rejections and closes the batch in
+  // a single transaction — so terminalization is not a client responsibility and a failure leaves no
+  // half-open batch. Idempotent on one key: a reload/retry replays to the same closed batch.
   async function runLoad() {
     setError("");
     if (state.parsed === undefined) return;
@@ -369,12 +367,9 @@ function Wizard(props: Readonly<{ onExit: () => void }>) {
       .map((values) => buildRecord(values, state.rows, state.attributes));
     const ready = built.filter((record) => record.status !== "rejected");
     const dropped = built.filter((record) => record.status === "rejected");
-    const submittedTotal = built.length;
-    let createdBatchId = "";
     try {
       const records = await Promise.all(
         ready.map(async (record) => ({
-          sourceSystem: state.sourceCode,
           sourceEntityType: state.targetType,
           externalId: record.externalId,
           schemaVersion: 1,
@@ -385,39 +380,20 @@ function Wizard(props: Readonly<{ onExit: () => void }>) {
       // Client-rejected rows are sent as EXPLICIT rejections so the server records and counts them — the
       // batch's rejected total is server-authoritative, not derived from a client number.
       const rejections = dropped.map((record) => ({
-        sourceSystem: state.sourceCode,
         sourceEntityType: state.targetType,
         externalId: record.externalId === "" ? undefined : record.externalId,
         errorCode: "mapping-rejected",
         errorMessage: record.fieldErrors[0]?.message ?? "строка не прошла проверку сопоставления",
       }));
-      const batch = await invoke<AcceptedCommand>("createIngestionBatch", mutationContextWithKey(state.keys.batch), {
-        body: { sourceSystem: state.sourceCode, expectedRecordCount: submittedTotal, reason: state.reason },
+      const batch = await invoke<AcceptedCommand>("loadIngestionBatch", mutationContextWithKey(state.keys.load), {
+        body: { sourceSystem: state.sourceCode, records, rejections, reason: state.reason },
       });
-      createdBatchId = batch.commandId;
-      await invoke<AcceptedCommand>("appendSourceRecordsBulk", mutationContextWithKey(state.keys.bulk), {
-        body: { batchId: batch.commandId, records, rejections },
-      });
-      // Close to a terminal, consistent state; the server counts accepted and rejected itself.
-      await invoke<AcceptedCommand>("closeIngestionBatch", mutationContextWithKey(state.keys.close), {
-        params: { batchId: batch.commandId },
-        body: { status: "closed", reason: state.reason },
-      });
-      patch({ batchId: batch.commandId, submittedCount: submittedTotal, rejectedCount: dropped.length });
+      patch({ batchId: batch.commandId, submittedCount: ready.length + dropped.length, rejectedCount: dropped.length });
       clearKeys();
       setBusy(false);
     } catch (exception) {
-      // Never leave the batch open on a partial failure — close it as failed (best effort).
-      if (createdBatchId !== "") {
-        try {
-          await invoke<AcceptedCommand>("closeIngestionBatch", mutationContextWithKey(state.keys.close), {
-            params: { batchId: createdBatchId },
-            body: { status: "failed", reason: state.reason },
-          });
-        } catch {
-          /* best effort */
-        }
-      }
+      // The load is atomic server-side: on failure nothing was written, so there is no batch to
+      // terminalize from here — just surface the error.
       fail(messageOf(exception));
     }
   }

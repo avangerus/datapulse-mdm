@@ -20,6 +20,7 @@
     "database/migrations/V0017__audit8_legacy_quarantine_author_backfill.sql": "70ff0c6456c026c54588f4c473323ad29071e2b9c31763764fdf1f7fc499cdd8",
     "database/migrations/V0018__source_onboarding_mapping.sql": "ecd0fd327941efc00294db8aa63d84f9fa411db27f5a81535a150810b139b203",
     "database/migrations/V0019__source_onboarding_hardening.sql": "0dd5ffa93aca1324291b1c14a9656e022d3ec54fdcc7116e5e8acb02e6410f7f",
-    "database/migrations/V0020__source_onboarding_db_boundary.sql": "edf9736f57af32e0dde7a2aa3cd5301e6f3f21e062fdcf92843f3db6c73ecb0f"
+    "database/migrations/V0020__source_onboarding_db_boundary.sql": "edf9736f57af32e0dde7a2aa3cd5301e6f3f21e062fdcf92843f3db6c73ecb0f",
+    "database/migrations/V0021__ingestion_batch_atomic_load.sql": "714af35d1ff1f7ce2cd9f94aa15a45ce066b407c58228d52e32ae897e920cf7d"
   }
 }
