@@ -645,7 +645,9 @@ PostgreSQL persistence.
   эскалации владельцу оно не потребовало, потому что выбран **минимально-совместимый** семантический вариант
   без нового хранилища и без изменения контракта.
 - **Поддерживаемый числовой домен** = домен PostgreSQL `numeric`: до 131072 цифр до запятой и 16383 после.
-  В этих границах любое число сохраняется **точно**.
+  В этих границах любое число сохраняется **точно**. (Уточнено в **P3-I2-R8**: домен двухосный — magnitude
+  ≤131072/16383 задаёт numeric-validator, а число **значащих цифр** одного литерала ограничено парсером
+  Jackson `maxNumberLength` = 1000; см. раздел R8.)
 - **Корень**: Spring Boot 4 использует Jackson 3; `@RequestBody Map<String,Object>` по умолчанию
   десериализовал JSON-float в `Double` (потеря точности), а `CanonicalJson` направлял `Double` **и**
   `BigInteger` через `doubleValue()`. Тот же `CanonicalJson.write` формирует и checksum, и сохраняемый
@@ -764,6 +766,79 @@ audit/outbox R5–R6 не регрессировали); `numeric-boundary-stagi
 **7/7**; `full-gate` — **ALL QUALITY GATES PASSED**. V0001–V0023 byte-identical; ни один frozen-файл не
 изменён; `design/` не коммитится. Статус: **READY FOR REVIEW**. Отдельный remediation-коммит поверх 4f5b99c,
 без push.
+
+## P3-I2-R8 — публичный numeric-домен = production runtime; обязательный, защищённый HTTP→DB corpus (поверх 85cec32)
+
+Независимый аудит R7 дал REJECT: (1) заявлено «до 131072 integer digits», но production Jackson отклоняет
+даже значение ровно на этой границе в буквальной форме — раньше JsonValueDomain; (2) corpus проверял
+fractional boundary компактной экспонентой, но не реальную integer-границу; (3) outside-case допускал любой
+4xx и мог пройти лишь из-за неверного checksum; (4) corpus проверял количество кейсов, а не обязательный
+набор ID; (5) corpus не запускался активным full-gate/CI и не был механически защищён; (6) proposed markdown
+не является установленной гарантией.
+
+### Decision note (продуктовое решение согласовано с владельцем: **Вариант A**)
+Замер на **production** ObjectMapper (реальная `JacksonAutoConfiguration` + `application.yaml`): дефолтный
+`StreamReadConstraints.maxNumberLength = 1000`. Токен из 1000 цифр парсится (→ BigInteger); **1001+ →
+`StreamConstraintsException` до JsonValueDomain**. Значит домен **двухосный**:
+- **magnitude** — ≤131072 цифр до точки и ≤16383 после (PostgreSQL numeric); решает numeric-validator
+  `JsonValueDomain`. Достижимо в компактном токене экспонентой (`9e131071` = 131072-значное по модулю,
+  принимается и хранится точно; `9e131072` → отклонено numeric-validator);
+- **значащие цифры** — ≤1000 символов одного числового литерала (Jackson `maxNumberLength`); решает **парсер**
+  до значения и до домена — это **отдельный класс отказа**.
+
+Предел PostgreSQL **не** приравнивается к пределу публичного API. Поскольку честный домен уменьшает ранее
+заявленный (буквальные 131072 значащих цифры недостижимы), решение эскалировано владельцу с 3 вариантами
+(A: принять дефолт 1000 значащих цифр; B: поднять `maxNumberLength` до PG-max ценой снятия DoS-защиты и
+суперлинейного CPU/mem; C: умеренный предел). **Выбран A**: сохраняется штатная защита Jackson, нулевой новый
+resource-risk, фактически обратная совместимость; для MDM 1000 значащих цифр — колоссальный запас. Parser и
+константы `JsonValueDomain` (131072/16383) **не меняются**; синхронизированы документация, сообщения и corpus.
+
+### Реальные boundary-векторы и точные категории (не «любой 4xx»)
+`tools/numeric-boundary-corpus.mjs` шлёт для **каждого** кейса (accept и reject) КОРРЕКТНЫЙ pre-committed
+checksum (sha256 фиксированной canonical-строки, не с сервера). Поскольку приложение проверяет JsonValueDomain
+**до** checksum, magnitude-negative кейс с корректным checksum может быть отклонён только numeric-validator —
+регрессия домена дала бы 202 (тест падает), а не замаскированный 4xx. Проверяются точные категории из живого
+тела ответа:
+- **numeric-domain** (magnitude вне PG, U+0000): 400, `title:"Invalid request"`, `detail` содержит доменный
+  маркер и **не** «checksum mismatch»;
+- **parser-limit** (1001 значащих цифр): 400, Spring default `error:"Bad Request"`, **без** ProblemDetail
+  `detail`/`type` — отличимо от домена и checksum.
+
+Обе оси проверены **прямо на границе и за ней**: integer `9e131071`/`9e131072`, fraction `1E-16383`/`1E-16384`,
+significant-digits 1000/1001 цифр; плюс `-0`/`0`/`1`/`1.0`, trailing-zero, ноль с большой ±scale, вложенные
+числа, Unicode-ключи, U+0000 в значении. Для каждого accepted — обязательный read-back из живого PostgreSQL
+как numeric; для каждого rejected — обязательная проверка нулевых side effects.
+
+### Corpus integrity (обязательный набор ID, не count)
+Набор ID файловых векторов обязан **точно** равняться `EXPECTED_FILE_IDS` (16), а набор фактически выполненных
+проверок — `MANDATORY_IDS` (25: 16 файловых + 6 boundary + 3 композитных bulk/atomic). Отсутствующий,
+дублированный, переименованный или лишний ID делает gate красным. Accept/reject-исход зафиксирован на каждый ID.
+
+### Production binding (двухосность в тесте)
+`NumericProductionBindingTest` дополнен `productionParserCapsNumberTokenLengthBeforeTheDomainCheck`: на **wired**
+production ObjectMapper 1000-значный литерал → `BigInteger` (storable), 1001-значный → `StreamConstraintsException`
+с `maxNumberLength`. `JsonValueDomainTest` дополнен точными magnitude-границами (`9e131071`/`9e131072`,
+`1E-16383`/`1E-16384`).
+
+### Обязательность и механическая защита (proposed bundle → WAITING FOR HUMAN INSTALL)
+Corpus (`tools/numeric-boundary-corpus.mjs`) и его независимые векторы (`tools/numeric-golden-vectors.json`) —
+не заморожены и покрыты. Чтобы сделать corpus **обязательным** в активном full-gate (stage 7 e2e) и CI e2e-job,
+он вызывается из **замороженного** `tools/e2e-phase1.mjs` (агент править не может). Полноценные предложенные
+замены — в `tools/proposed/` (`e2e-phase1.mjs` вызывает `runNumericBoundaryCorpus`; `pre-tool.mjs` защищает
+corpus+векторы от правок/удаления; `quality-gate.mjs` добавляет структурный tripwire на вызов corpus и маркеры
+защиты), с обновлённым манифестом/reviewed-SHA в `verify-bundle.mjs`. Устаревший markdown-хунк
+`e2e-phase1-numeric-boundary.md` удалён. Агент bundle **не устанавливает**.
+
+### Regression evidence
+`backend build` — SUCCESSFUL (kernel + application тесты: parser-limit, magnitude-границы, production binding,
+decision); `numeric-boundary-staging` — **PASS 25 checks over 16 golden vectors** (обе оси, точные категории,
+read-back из живого PostgreSQL); `onboarding-db-probes` — **ALL PASS**; `staging-onboarding-acceptance` —
+**27/27**; `staging-ui-acceptance` — **18/18**; `staging-acceptance` — **7/7**; `full-gate` (до установки
+bundle) — **ALL QUALITY GATES PASSED**. V0001–V0023 byte-identical; ни один frozen-файл не изменён; `design/`
+не коммитится. **Пост-установочная regression matrix** (missing/removed/tampered vector / runner не стартовал →
+gate FAIL; полный gate → PASS) — обязательный человеческий шаг после установки. Статус до установки:
+**WAITING FOR HUMAN INSTALL**; после установки и полного прогона: **READY FOR REVIEW**. Отдельный
+remediation-коммит поверх 85cec32, без push.
 
 ## Следующая итерация: P2-I4 (operations readiness)
 

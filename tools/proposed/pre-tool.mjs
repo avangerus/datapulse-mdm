@@ -68,6 +68,14 @@
 //    PROTECTED_PATHS and PROTECTED_NAME_PATTERN, exactly like the other
 //    role-aware probe scripts.
 //
+// P3-I2-R8 hardening on top of the above:
+//  - tools/numeric-boundary-corpus.mjs (the HTTP->Jackson->PostgreSQL numeric
+//    fidelity corpus, made mandatory by being called from tools/e2e-phase1.mjs)
+//    and tools/numeric-golden-vectors.json (its independent golden vectors) are
+//    added to PROTECTED_PATHS and PROTECTED_NAME_PATTERN. Once the numeric gate
+//    depends on them, neither the runner nor its vectors may be edited, weakened
+//    or deleted by the agent — only an out-of-band human edit.
+//
 // Honest limit (unfixable inside a textual hook): a command that never names the
 // protected path (runtime string building, a self-written helper script) still
 // bypasses it. Durable enforcement needs managed permissions / a protected branch
@@ -117,6 +125,8 @@ const PROTECTED_PATHS = [
   "tools/probe-runner.mjs",
   "tools/probe-concurrency.mjs",
   "tools/upgrade-probe.mjs",
+  "tools/numeric-boundary-corpus.mjs",
+  "tools/numeric-golden-vectors.json",
   "database/verify-invariants.sql",
   ".github/workflows/quality-gates.yml",
   ".claude/settings.json",
@@ -131,7 +141,7 @@ const CHECKSUMS_PATH = "database/migrations/checksums.json";
 // resolved directly against tmpdir() below and folded into the Bash name
 // pattern like every other frozen artifact.
 const LOCK_FILE_NAME = "datapulse-full-gate.lock";
-const PROTECTED_NAME_PATTERN = /(?:quality-gate\.mjs|full-gate\.mjs|render-contracts\.mjs|migration-checksum\.mjs|e2e-phase1\.mjs|probe-runner\.mjs|probe-concurrency\.mjs|upgrade-probe\.mjs|probes-v(?:14|15|16)\.sql|pre-tool\.mjs|stop-gate\.mjs|verify-invariants\.sql|quality-gates\.yml|settings\.json|checksums\.json|datapulse-full-gate\.lock)|\.claude[\\/]|frontend[\\/]src[\\/]generated/i;
+const PROTECTED_NAME_PATTERN = /(?:quality-gate\.mjs|full-gate\.mjs|render-contracts\.mjs|migration-checksum\.mjs|e2e-phase1\.mjs|probe-runner\.mjs|probe-concurrency\.mjs|upgrade-probe\.mjs|numeric-boundary-corpus\.mjs|numeric-golden-vectors\.json|probes-v(?:14|15|16)\.sql|pre-tool\.mjs|stop-gate\.mjs|verify-invariants\.sql|quality-gates\.yml|settings\.json|checksums\.json|datapulse-full-gate\.lock)|\.claude[\\/]|frontend[\\/]src[\\/]generated/i;
 
 // Normalise to forward slashes AFTER resolve() — on win32 resolve() emits
 // backslashes, which would defeat the forward-slash path checks below.

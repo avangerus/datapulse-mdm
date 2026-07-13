@@ -38,11 +38,11 @@ node tools/proposed/verify-bundle.mjs 1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b
 
 ## Как применить — ОДНА операция из ПЯТИ файлов
 
-Установка атомарна: `settings.json`, `pre-tool.mjs`, `full-gate.mjs` и `quality-gate.mjs`
-копируются вместе (`verify-bundle.mjs` и сам `README.md` остаются в `tools/proposed/` —
-это инструменты ревью/установки, а не часть активного гейта). Копирование только части
-оставляет гейт `HOOK_INTEGRITY` (и, с аудита-5, `MANDATORY_STAGES`) красным — это
-намеренный tripwire (см. ниже).
+Установка атомарна: `settings.json`, `pre-tool.mjs`, `full-gate.mjs`, `quality-gate.mjs`
+и (с P3-I2-R8) `e2e-phase1.mjs` копируются вместе (`verify-bundle.mjs` и сам `README.md`
+остаются в `tools/proposed/` — это инструменты ревью/установки, а не часть активного
+гейта). Копирование только части оставляет гейт `HOOK_INTEGRITY` (и, с аудита-5,
+`MANDATORY_STAGES`; с R8 — `NUMERIC_BOUNDARY`) красным — это намеренный tripwire (см. ниже).
 
 Вручную, вне Claude Code (или из терминала, не управляемого хуками):
 
@@ -52,6 +52,7 @@ copy tools\proposed\settings.json    .claude\settings.json
 copy tools\proposed\pre-tool.mjs     .claude\hooks\pre-tool.mjs
 copy tools\proposed\full-gate.mjs    tools\full-gate.mjs
 copy tools\proposed\quality-gate.mjs tools\quality-gate.mjs
+copy tools\proposed\e2e-phase1.mjs   tools\e2e-phase1.mjs
 ```
 
 | Файл-источник (`tools/proposed/…`) | Заменяет (активный путь) |
@@ -60,6 +61,7 @@ copy tools\proposed\quality-gate.mjs tools\quality-gate.mjs
 | `pre-tool.mjs` | `.claude/hooks/pre-tool.mjs` |
 | `full-gate.mjs` | `tools/full-gate.mjs` |
 | `quality-gate.mjs` | `tools/quality-gate.mjs` |
+| `e2e-phase1.mjs` | `tools/e2e-phase1.mjs` |
 | `verify-bundle.mjs`, `README.md` | не копируются — вспомогательные, для ревью/установки |
 
 Затем `node tools/quality-gate.mjs` — все гейты, включая `HOOK_INTEGRITY` и
@@ -423,6 +425,25 @@ checkout: единственный красный гейт — `GIT`, из-за 
 Команды всех трёх хуков используют `$CLAUDE_PROJECT_DIR`-абсолютные пути
 (`node "$CLAUDE_PROJECT_DIR/tools/quality-gate.mjs"` и т.п.). Прежние cwd-относительные
 `node tools/…` не запускались, когда Stop срабатывал с cwd = `frontend/` (аудит 3).
+
+### e2e-phase1.mjs (P3-I2-R8)
+Копия активного 16-шагового сценария приёмки + один финальный шаг: после
+`outbox+audit` вызывается `runNumericBoundaryCorpus` из
+`tools/numeric-boundary-corpus.mjs` против того же живого стека (реальный
+HTTP → Jackson → validation → gateway → PostgreSQL → read-back, независимые
+фиксированные векторы). Corpus бросает исключение — прерывая `main()`, из-за чего
+HMAC-receipt стадии `e2e` не пишется и full-gate/CI падают громко — на любом из:
+tampered/missing набор векторов, неожиданный 202/4xx, неверная категория отказа,
+отсутствующий или округлённый read-back, side-effect для rejected-значения, либо
+executed-id-set ≠ mandatory-set. Так corpus становится **обязательным** и в локальном
+full-gate (стадия 7 `e2e`), и в CI e2e-job — без изменения других активных файлов.
+
+Аудит-R8 добавляет в `quality-gate.mjs` структурный tripwire `gateNumericBoundaryWired`
+(`NUMERIC_BOUNDARY`): установленный `tools/e2e-phase1.mjs` обязан **импортировать и
+вызывать** `runNumericBoundaryCorpus`, а `tools/numeric-boundary-corpus.mjs` и
+`tools/numeric-golden-vectors.json` — существовать; `pre-tool.mjs` защищает и runner, и
+векторы от правок/удаления (маркеры проверяет `gateHookIntegrity`). Тихое удаление вызова
+corpus или его файлов делает gate красным.
 
 ## Принципиальная граница (не решается внутри репозитория)
 

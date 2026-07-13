@@ -54,6 +54,21 @@ final class JsonValueDomainTest {
     }
 
     @Test
+    void magnitudeBoundaryMatchesTheReachableHttpValues() {
+        // These are the exact values the HTTP boundary corpus sends via compact exponent tokens.
+        // Integer magnitude: 9e131071 has exactly 131072 integer digits (PostgreSQL numeric max) — storable;
+        // 9e131072 has 131073 — rejected by the numeric validator.
+        assertDoesNotThrow(() -> JsonValueDomain.assertStorable(Map.of("v", new BigDecimal("9e131071"))));
+        var overInteger = assertThrows(IllegalArgumentException.class,
+                () -> JsonValueDomain.assertStorable(Map.of("v", new BigDecimal("9e131072"))));
+        assertTrue(overInteger.getMessage().contains("numeric range"));
+        // Fraction magnitude: 1E-16383 (scale 16383) storable; 1E-16384 (scale 16384) rejected.
+        assertDoesNotThrow(() -> JsonValueDomain.assertStorable(Map.of("v", new BigDecimal("1E-16383"))));
+        assertThrows(IllegalArgumentException.class,
+                () -> JsonValueDomain.assertStorable(Map.of("v", new BigDecimal("1E-16384"))));
+    }
+
+    @Test
     void decidesOnNormalizedValueNotRawTextualScale() {
         // Zero is storable however it was written (0E-20000 has raw scale 20000, well past the limit).
         assertDoesNotThrow(() -> JsonValueDomain.assertStorable(new BigDecimal("0E-20000")));
