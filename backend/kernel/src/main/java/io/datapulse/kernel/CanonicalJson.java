@@ -1,6 +1,7 @@
 package io.datapulse.kernel;
 
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -22,8 +23,12 @@ public final class CanonicalJson {
             case String text -> appendString(builder, text);
             case Boolean flag -> builder.append(flag.booleanValue());
             case BigDecimal number -> builder.append(number.stripTrailingZeros().toPlainString());
+            case BigInteger number -> builder.append(number.toString());
             case Integer number -> builder.append(number.intValue());
             case Long number -> builder.append(number.longValue());
+            // Fallback for Double/Float only. Every value the ingestion boundary preserves as an exact JSON
+            // number (BigDecimal for fractions, BigInteger for large integers) is matched above, so this
+            // branch is never on the source-fact path — doubleValue() would silently lose precision otherwise.
             case Number number -> builder.append(BigDecimal.valueOf(number.doubleValue()).stripTrailingZeros().toPlainString());
             case Map<?, ?> map -> appendObject(builder, map);
             case List<?> list -> appendArray(builder, list);

@@ -631,6 +631,75 @@ UPGRADE-ACTIVE); `staging-onboarding-acceptance` — **27/27 PASS**; `staging-ui
 `staging-acceptance` — **7/7 PASS**; `full-gate` — **ALL QUALITY GATES PASSED**. Статус: **READY FOR
 REVIEW**. Отдельный remediation-коммит поверх 6b3e414, без push.
 
+## P3-I2-R6 — immutable numeric precision on the real HTTP→Java→PostgreSQL boundary (поверх c117583)
+
+Независимый аудит R5 подтвердил отдельный дефект: большие integer / decimal / exponent принимались HTTP API
+с `202`, но до записи в `source_record_version.original_payload` **округлялись** (checksum считался уже от
+округлённого Java-значения) — нарушение инварианта неизменяемых исходных фактов. Прежний corpus-тест
+использовал вручную созданные Java-типы и mock gateway, поэтому не доказывал ни HTTP-десериализацию, ни
+PostgreSQL persistence.
+
+### Decision note
+- **Модель `original_payload`: семантические JSON-значения** (существующая jsonb-модель), не байтовое
+  представление. Байтовое хранение потребовало бы blob/raw storage и меняло бы публичный контракт —
+  эскалации владельцу оно не потребовало, потому что выбран **минимально-совместимый** семантический вариант
+  без нового хранилища и без изменения контракта.
+- **Поддерживаемый числовой домен** = домен PostgreSQL `numeric`: до 131072 цифр до запятой и 16383 после.
+  В этих границах любое число сохраняется **точно**.
+- **Корень**: Spring Boot 4 использует Jackson 3; `@RequestBody Map<String,Object>` по умолчанию
+  десериализовал JSON-float в `Double` (потеря точности), а `CanonicalJson` направлял `Double` **и**
+  `BigInteger` через `doubleValue()`. Тот же `CanonicalJson.write` формирует и checksum, и сохраняемый
+  `original_payload` (`JdbcAtomicMutationStore`), поэтому число молча округлялось на всех трёх шагах.
+- **Единая согласованная модель** (без второй канонизации): (1) `spring.jackson.deserialization.
+  use-big-decimal-for-floats=true` — float-токены приходят как `BigDecimal`, крупные integer как
+  `BigInteger`; (2) `CanonicalJson` рендерит `BigInteger`/`BigDecimal` точно (добавлен явный `BigInteger`
+  case перед lossy `Number`-fallback); (3) `JsonValueDomain` отклоняет непредставимые значения в приложении
+  до gateway/DB. Checksum по-прежнему считается **единственным** Java-канонизатором над тем же семантическим
+  значением, которое будет сохранено; idempotency по-прежнему зависит от payload (V0014), не от checksum.
+- **Поведение для неподдерживаемых значений**: число вне numeric-домена или строка с `U+0000` → `4xx`
+  (`400 Invalid request`, стабильное человекочитаемое `detail`) **до** любых side effects. Никогда не `202`
+  с округлением. Bulk превращает это в **explicit rejection**, атомарный load — в **полный откат**.
+- **Обратная совместимость**: для любого значения, представимого как double, канонический вывод **не
+  изменился** (`2.5→2.5`, `100.00→100`), поэтому checksum обычных payload (onboarding строковый, модели —
+  целочисленные) не меняются; изменяется только ранее **портившееся** поведение. Публичный контракт (payload —
+  произвольный JSON-объект) не тронут; миграции не требовались.
+
+### Настоящий boundary corpus (HTTP bytes → Jackson → checksum → gateway → PostgreSQL → read-back)
+`staging-onboarding-acceptance` шлёт **точные JSON-байты** (число как literal-токен, не через
+`JSON.stringify`, иначе JS-double округлил бы его первым), сервер сам выступает единственным
+канонизатор-оракулом (prime: неверный checksum → сервер возвращает вычисленный hash в `detail`), затем
+read-back `original_payload` из живого PostgreSQL и сравнение **как numeric** (семантически точно):
+- обычные integer/decimal; очень большие ± integer; decimal высокой точности (29 знаков); exponent ±;
+  `-0`/`1`/`1.0` (семантически); вложенные числа в объектах/массивах; `9007199254740993.5` (непредставимо
+  в double) — **10 кейсов, каждый семантически равен** на всех трёх внешних путях (single append, bulk,
+  atomic load).
+- **JUnit `NumericBoundaryTest`** (заменил ложноположительный `IngestionChecksumCorpusTest`): сырые
+  JSON-байты через production-настроенный Jackson → `BigDecimal`/`BigInteger`, **ни одного `Double`**; точная
+  канонизация; парити конфига с `application.yaml`; точное число доходит до gateway без округления
+  (ArgumentCaptor). Тест **не** выдаёт mock gateway за persistence — round-trip доказан на живом стеке.
+
+### Unsupported-value policy (negative evidence)
+- вне numeric-домена (`1e-20000`) и `U+0000`-строка → `4xx` с называнием причины, **ноль** source-record
+  versions (real read-back count = 0);
+- **bulk**: поддерживаемая запись сохранена точно, неподдерживаемая → строка в `source_record_rejection`
+  (не округлённая запись);
+- **atomic load**: один неподдерживаемый элемент → `4xx`, **полный откат** (0 записей ни по одному элементу);
+- forged one-bit checksum → `4xx` до мутации; identical retry → тот же batch; изменённое тело + прежний ключ
+  → `409`; concurrent identical load → один общий batch (db-probe LOAD-CONCURRENCY); actor/tenant spoof →
+  `42501`; невалидный запрос не оставляет batch/records/receipt/audit/outbox (db-probe ATOMIC).
+
+### Migration/replay/catalog evidence
+- **Миграции не потребовались** — исправление целиком в приложении (десериализация + канонизация +
+  domain-gate). V0001–V0023 **byte-identical** (git); чистая установка цепочки (DATABASE-гейт).
+- **populated-active upgrade** итоговой цепочки V20→V23 (db-probe UPGRADE-ACTIVE); существующие source
+  records/checksums, mappings, receipts, audit/outbox сохранены; owners/ACL/RLS R5 **не регрессировали**
+  (db-probe OWNER-LOAD/OWNER-APPEND/CATALOG×3, `staging-acceptance` #7 app_runtime не может admin/worker).
+
+Регрессии: backend `build` — **BUILD SUCCESSFUL** (все модули + тесты); `onboarding-db-probes` — **ALL PASS**;
+`staging-onboarding-acceptance` — **31/31 PASS** (в т.ч. 4 numeric-boundary проверки); `staging-ui-acceptance`
+— **18/18 PASS**; `staging-acceptance` — **7/7 PASS**; `full-gate` — **ALL QUALITY GATES PASSED**. Статус:
+**READY FOR REVIEW**. Отдельный remediation-коммит поверх c117583, без push.
+
 ## Следующая итерация: P2-I4 (operations readiness)
 
 Метрики, логи, алерты, backup/restore и проверенные runbooks.

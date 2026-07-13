@@ -1,6 +1,12 @@
 spring:
   application:
     name: datapulse-mdm
+  jackson:
+    deserialization:
+      # Preserve exact JSON numbers on the ingestion boundary: floating-point tokens deserialize to
+      # BigDecimal (not lossy Double) so source facts are stored without silent rounding. Large integers
+      # already deserialize to BigInteger by default; CanonicalJson renders both exactly.
+      use-big-decimal-for-floats: true
   main:
     banner-mode: "off"
   lifecycle:

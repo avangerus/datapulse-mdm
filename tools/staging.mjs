@@ -108,6 +108,14 @@ function compose(env, args, opts = {}) {
   });
 }
 
+// Read-only psql into the running staging database for acceptance read-backs. Defaults to the postgres
+// superuser (RLS bypassed) so a probe can verify exactly what was persisted, independent of tenant GUCs.
+export function stagingPsql(sql, { user = "postgres", db = "datapulse" } = {}) {
+  const env = parseEnvFile(ENV_FILE);
+  const r = compose(env, ["exec", "-T", "database", "psql", "-tAX", "-v", "ON_ERROR_STOP=1", "-U", user, "-d", db, "-c", sql], { capture: true });
+  return { status: r.status, out: (r.stdout || "").trim(), err: (r.stderr || "").trim() };
+}
+
 function renderRealm(env) {
   let realm = readFileSync(REALM_TEMPLATE, "utf8");
   for (const [placeholder, varName] of Object.entries(REALM_PLACEHOLDERS)) {

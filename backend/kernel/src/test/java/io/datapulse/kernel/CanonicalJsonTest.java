@@ -41,6 +41,14 @@ final class CanonicalJsonTest {
     }
 
     @Test
+    void rendersLargeIntegersAndHighPrecisionDecimalsExactly() {
+        assertEquals("123456789012345678901234567890",
+                CanonicalJson.write(new java.math.BigInteger("123456789012345678901234567890")));
+        assertEquals("0.12345678901234567890123456789",
+                CanonicalJson.write(new BigDecimal("0.12345678901234567890123456789")));
+    }
+
+    @Test
     void rendersNullsAndBooleans() {
         var map = new LinkedHashMap<String, Object>();
         map.put("flag", true);

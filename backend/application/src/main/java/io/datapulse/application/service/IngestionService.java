@@ -3,6 +3,7 @@ package io.datapulse.application.service;
 import io.datapulse.kernel.CanonicalJson;
 import io.datapulse.kernel.CommandContext;
 import io.datapulse.kernel.Digests;
+import io.datapulse.kernel.JsonValueDomain;
 import io.datapulse.sourcedata.api.NormalizationPipeline;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -33,6 +34,9 @@ public class IngestionService {
             Map<String, Object> payload,
             String checksum
     ) {
+        // Reject values PostgreSQL jsonb cannot store (NUL in strings, out-of-range numbers) before any
+        // side effect, so an unstorable source fact is never accepted-then-corrupted.
+        JsonValueDomain.assertStorable(payload);
         var canonicalChecksum = Digests.sha256Hex(CanonicalJson.write(payload));
         if (!canonicalChecksum.equals(checksum)) {
             throw new IllegalArgumentException(
@@ -91,6 +95,9 @@ public class IngestionService {
     ) {
         var preparedRecords = new ArrayList<Map<String, Object>>();
         for (var record : records) {
+            // All records are validated (and checksum-verified) before the single atomic command is issued,
+            // so one unstorable record aborts the whole load with zero DB side effects.
+            JsonValueDomain.assertStorable(record.payload());
             var canonicalChecksum = Digests.sha256Hex(CanonicalJson.write(record.payload()));
             if (!canonicalChecksum.equals(record.checksum())) {
                 throw new IllegalArgumentException(
