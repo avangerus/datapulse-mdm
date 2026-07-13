@@ -1,0 +1,336 @@
+{
+  "note": "Independent golden vectors: sha256 is SHA-256 over the UTF-8 bytes of the fixed canonical string, derived offline — never from the server under test. See tools/numeric-boundary-corpus.mjs and NumericProductionBindingTest.",
+  "vectors": [
+    {
+      "id": "int-small",
+      "raw": "{\"v\":42}",
+      "canonical": "{\"v\":42}",
+      "accept": true,
+      "readback": {
+        "path": "->>'v'",
+        "kind": "numeric",
+        "expected": "42"
+      },
+      "binding": [
+        {
+          "path": [
+            "v"
+          ],
+          "type": "Integer"
+        }
+      ],
+      "sha256": "fc2123546e5e27ce79550e2bb290f36634586e7d88e1d801fae8eebb030d9155"
+    },
+    {
+      "id": "bigint-pos",
+      "raw": "{\"v\":123456789012345678901234567890}",
+      "canonical": "{\"v\":123456789012345678901234567890}",
+      "accept": true,
+      "readback": {
+        "path": "->>'v'",
+        "kind": "numeric",
+        "expected": "123456789012345678901234567890"
+      },
+      "binding": [
+        {
+          "path": [
+            "v"
+          ],
+          "type": "BigInteger"
+        }
+      ],
+      "sha256": "971b9513c94c9ccfa88d31f8af8bc6e3f6475a14f61c852e985a0eda20464a0e"
+    },
+    {
+      "id": "bigint-neg",
+      "raw": "{\"v\":-123456789012345678901234567890}",
+      "canonical": "{\"v\":-123456789012345678901234567890}",
+      "accept": true,
+      "readback": {
+        "path": "->>'v'",
+        "kind": "numeric",
+        "expected": "-123456789012345678901234567890"
+      },
+      "binding": [
+        {
+          "path": [
+            "v"
+          ],
+          "type": "BigInteger"
+        }
+      ],
+      "sha256": "5a1d1ad554a7f781984bb51e07455c0f33d0c8c8779a3700543d3ffd064db4c2"
+    },
+    {
+      "id": "high-precision",
+      "raw": "{\"v\":0.12345678901234567890123456789}",
+      "canonical": "{\"v\":0.12345678901234567890123456789}",
+      "accept": true,
+      "readback": {
+        "path": "->>'v'",
+        "kind": "numeric",
+        "expected": "0.12345678901234567890123456789"
+      },
+      "binding": [
+        {
+          "path": [
+            "v"
+          ],
+          "type": "BigDecimal"
+        }
+      ],
+      "sha256": "22e28b69aa30f803efd7b1cb3afb7124f11b1fd1d42f63e5b6045e28c42e5565"
+    },
+    {
+      "id": "exp-pos",
+      "raw": "{\"v\":1.5e10}",
+      "canonical": "{\"v\":15000000000}",
+      "accept": true,
+      "readback": {
+        "path": "->>'v'",
+        "kind": "numeric",
+        "expected": "15000000000"
+      },
+      "binding": [
+        {
+          "path": [
+            "v"
+          ],
+          "type": "BigDecimal"
+        }
+      ],
+      "sha256": "95f7452630bc71ac8bb704ac9c5b323cb874be7759f625c3d7a6f083611e7f40"
+    },
+    {
+      "id": "exp-neg",
+      "raw": "{\"v\":1.5e-10}",
+      "canonical": "{\"v\":0.00000000015}",
+      "accept": true,
+      "readback": {
+        "path": "->>'v'",
+        "kind": "numeric",
+        "expected": "0.00000000015"
+      },
+      "binding": [
+        {
+          "path": [
+            "v"
+          ],
+          "type": "BigDecimal"
+        }
+      ],
+      "sha256": "1ef199c74287d81a1f4294b610782c1b628bfb700fce7d0b5274bff026ba69e0"
+    },
+    {
+      "id": "neg-zero",
+      "raw": "{\"v\":-0.0}",
+      "canonical": "{\"v\":0}",
+      "accept": true,
+      "readback": {
+        "path": "->>'v'",
+        "kind": "numeric",
+        "expected": "0"
+      },
+      "binding": [
+        {
+          "path": [
+            "v"
+          ],
+          "type": "BigDecimal"
+        }
+      ],
+      "sha256": "ec4f95abcb4e2e3dbe856c3eb2f81995eacb3823d40aa2e78ed4c5e1798f664d"
+    },
+    {
+      "id": "zero",
+      "raw": "{\"v\":0}",
+      "canonical": "{\"v\":0}",
+      "accept": true,
+      "readback": {
+        "path": "->>'v'",
+        "kind": "numeric",
+        "expected": "0"
+      },
+      "binding": [
+        {
+          "path": [
+            "v"
+          ],
+          "type": "Integer"
+        }
+      ],
+      "sha256": "ec4f95abcb4e2e3dbe856c3eb2f81995eacb3823d40aa2e78ed4c5e1798f664d"
+    },
+    {
+      "id": "one",
+      "raw": "{\"v\":1}",
+      "canonical": "{\"v\":1}",
+      "accept": true,
+      "readback": {
+        "path": "->>'v'",
+        "kind": "numeric",
+        "expected": "1"
+      },
+      "binding": [
+        {
+          "path": [
+            "v"
+          ],
+          "type": "Integer"
+        }
+      ],
+      "sha256": "afbf9d0f3560b0fd7795e81c42a0a79ee6b6fc67e064f77826aee642cad28d91"
+    },
+    {
+      "id": "one-dot-zero",
+      "raw": "{\"v\":1.0}",
+      "canonical": "{\"v\":1}",
+      "accept": true,
+      "readback": {
+        "path": "->>'v'",
+        "kind": "numeric",
+        "expected": "1"
+      },
+      "binding": [
+        {
+          "path": [
+            "v"
+          ],
+          "type": "BigDecimal"
+        }
+      ],
+      "sha256": "afbf9d0f3560b0fd7795e81c42a0a79ee6b6fc67e064f77826aee642cad28d91"
+    },
+    {
+      "id": "trailing-zeros",
+      "raw": "{\"v\":1.230000}",
+      "canonical": "{\"v\":1.23}",
+      "accept": true,
+      "readback": {
+        "path": "->>'v'",
+        "kind": "numeric",
+        "expected": "1.23"
+      },
+      "binding": [
+        {
+          "path": [
+            "v"
+          ],
+          "type": "BigDecimal"
+        }
+      ],
+      "sha256": "a3b18e44bc2c41c0d44c6a475749f2127d38b39d2448ff95653a1fd4407ee86c"
+    },
+    {
+      "id": "zero-large-pos-scale",
+      "raw": "{\"v\":0E-20000}",
+      "canonical": "{\"v\":0}",
+      "accept": true,
+      "readback": {
+        "path": "->>'v'",
+        "kind": "numeric",
+        "expected": "0"
+      },
+      "binding": [
+        {
+          "path": [
+            "v"
+          ],
+          "type": "BigDecimal"
+        }
+      ],
+      "sha256": "ec4f95abcb4e2e3dbe856c3eb2f81995eacb3823d40aa2e78ed4c5e1798f664d"
+    },
+    {
+      "id": "zero-large-neg-scale",
+      "raw": "{\"v\":0E+20000}",
+      "canonical": "{\"v\":0}",
+      "accept": true,
+      "readback": {
+        "path": "->>'v'",
+        "kind": "numeric",
+        "expected": "0"
+      },
+      "binding": [
+        {
+          "path": [
+            "v"
+          ],
+          "type": "BigDecimal"
+        }
+      ],
+      "sha256": "ec4f95abcb4e2e3dbe856c3eb2f81995eacb3823d40aa2e78ed4c5e1798f664d"
+    },
+    {
+      "id": "nested",
+      "raw": "{\"m\":{\"n\":9007199254740993.5},\"a\":[0.25,2]}",
+      "canonical": "{\"a\":[0.25,2],\"m\":{\"n\":9007199254740993.5}}",
+      "accept": true,
+      "readback": {
+        "path": "#>>'{m,n}'",
+        "kind": "numeric",
+        "expected": "9007199254740993.5"
+      },
+      "binding": [
+        {
+          "path": [
+            "m",
+            "n"
+          ],
+          "type": "BigDecimal"
+        },
+        {
+          "path": [
+            "a",
+            0
+          ],
+          "type": "BigDecimal"
+        },
+        {
+          "path": [
+            "a",
+            1
+          ],
+          "type": "Integer"
+        }
+      ],
+      "sha256": "6bdfaf6e47dd62ba4a43fa634d38bf7a9e6c8f81ffb130d88e75647e4fe6c0db"
+    },
+    {
+      "id": "unicode-control",
+      "raw": "{\"t\":\"café \\u0001\\u001f 😀\"}",
+      "canonical": "{\"t\":\"café \\u0001\\u001f 😀\"}",
+      "accept": true,
+      "readback": {
+        "path": "->>'t'",
+        "kind": "string",
+        "key": "t"
+      },
+      "binding": [
+        {
+          "path": [
+            "t"
+          ],
+          "type": "String"
+        }
+      ],
+      "sha256": "0c8907c2fadc1c099150350ef01d3b1a2a441d74769c000515f99322673e635a"
+    },
+    {
+      "id": "nul-string",
+      "raw": "{\"t\":\"a\\u0000b\"}",
+      "canonical": "{\"t\":\"a\\u0000b\"}",
+      "accept": false,
+      "reason": "U+0000",
+      "binding": [
+        {
+          "path": [
+            "t"
+          ],
+          "type": "String"
+        }
+      ],
+      "sha256": "b18794020ddc650e0ae2d18617bc31cc1291819c5ad49f606629fa117cef0e23"
+    }
+  ]
+}
