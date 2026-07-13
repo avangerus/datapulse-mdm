@@ -541,6 +541,40 @@ PASS**; `staging-acceptance` — **7/7 PASS**; `full-gate` — **ALL QUALITY GAT
 гейт: checksum V0021 совпадает, чистая установка V1–V21); `git diff --check` / no-secrets — чисто. Статус:
 **READY FOR REVIEW**. Отдельный remediation-коммит поверх ae2e05d, без push.
 
+## P3-I2-R4 — Loader ownership & DB-authoritative checksum (поверх 3fc76c0)
+
+Независимый re-audit R3 подтвердил функциональность (единый атомарный load, retry→тот же batch, 3=2+1 без
+дублей, полный rollback при сбое, spoof запрещён, старый append replay, UI и steward зелёные), но дал
+**REJECT** по двум DB-блокерам. Remediation — только БД: append-only **V0022** (V0001–V0021 не тронуты),
+без изменений UX/продукта/контракта. Статус **READY FOR REVIEW**.
+
+Finding → решение → negative evidence:
+1. **`load_ingestion_batch` — postgres-owned SECURITY DEFINER** (обход RLS суперпользователем) вместо
+   установленного app_owner → `ALTER FUNCTION … OWNER TO app_owner` + явные гранты на mdm_data
+   (`source_record`, `source_record_version`, `ingestion_batch`, `source_record_rejection`); теперь RLS
+   внутри загрузчика **enforced**, а не bypass. Evidence: db-probe OWNER-LOAD (owner=app_owner); реальная
+   загрузка под app_owner работает (acceptance 26/26).
+2. **DB принимал любой корректный по форме 64-hex checksum, не связанный с payload** (проверка жила только
+   в приложении) → `mdm_api.canonical_jsonb`/`canonical_checksum` воспроизводят kernel `CanonicalJson`
+   байт-в-байт (сортировка ключей `COLLATE "C"`, идентичное экранирование строк, числа через
+   `trim_scale`); `load_ingestion_batch` и `append_source_record_batched` теперь отклоняют checksum, не
+   связанный с payload. Evidence: db-probe CHECKSUM-PARITY (SQL-дайджест == независимо вычисленный anchor
+   kernel-канона), CHECKSUM-BIND (несвязанный checksum → 22023); реальные загрузки Java/frontend проходят
+   (checksum совпадает с DB-каноном).
+
+Исполнено как exit-evidence (ранее покрыто механизмом, но не исполнено независимо):
+- **Populated-active upgrade V20→V21→V22**: конфигурация с **активной** версией маппинга засеяна на схеме
+  V20, затем применены V21 (FK active_version + single-active индекс) и V22 — определение и активный
+  указатель выжили, инварианты на месте. Evidence: db-probe UPGRADE-ACTIVE (active_version 1==1).
+- **Конкурентность нового загрузчика исполнена**: два параллельных идентичных load по одному ключу →
+  один закрытый batch, без 23505. Evidence: db-probe LOAD-CONCURRENCY.
+
+Проверки: **`tools/onboarding-db-probes.mjs`** — **ALL PASS** (плюс OWNER-LOAD / CHECKSUM-PARITY /
+CHECKSUM-BIND / LOAD-CONCURRENCY / UPGRADE-ACTIVE); `staging-onboarding-acceptance` — **26/26 PASS**;
+`staging-ui-acceptance` — **18/18 PASS**; `staging-acceptance` — **7/7 PASS**; `full-gate` — **ALL QUALITY
+GATES PASSED** (DATABASE-гейт: checksum V0022 совпадает, чистая установка V1–V22); `git diff --check` /
+no-secrets — чисто. Статус: **READY FOR REVIEW**. Отдельный remediation-коммит поверх 3fc76c0, без push.
+
 ## Следующая итерация: P2-I4 (operations readiness)
 
 Метрики, логи, алерты, backup/restore и проверенные runbooks.
