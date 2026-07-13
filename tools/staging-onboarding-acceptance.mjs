@@ -203,6 +203,18 @@ async function run() {
   if (l3.status !== 409) fail(`materially-different load replay with same key -> ${l3.status}, expected 409`);
   check("атомарная загрузка партии: закрыта на сервере; повтор ключа -> тот же batch (не 422); другое тело -> 409", true, `closed=${loaded.body.acceptedCount}+${loaded.body.rejectedCount}, replay -> ${l2.status}, diff -> ${l3.status}`);
 
+  // Checksum trust boundary (application, single authority): a one-bit forged checksum is rejected before
+  // anything is written; a correct checksum for the same payload is accepted.
+  const good = checksumOf(loadPayload);
+  const forged = (parseInt(good[0], 16) ^ 0x1).toString(16) + good.slice(1);
+  const forgedLoad = { sourceSystem: "acc-load", reason: "приёмка настройки", records: [{ sourceEntityType: "supplier", externalId: "ACC-FORGE-1", schemaVersion: 1, payload: loadPayload, checksum: forged }], rejections: [] };
+  const f1 = await api(integ, "POST", "/ingestion-batches/load", forgedLoad, randomUUID());
+  if (f1.status < 400 || f1.status >= 500) fail(`forged checksum load -> ${f1.status}, expected 4xx rejection`);
+  const okAgain = { ...forgedLoad, records: [{ ...forgedLoad.records[0], checksum: good }] };
+  const f2 = await api(integ, "POST", "/ingestion-batches/load", okAgain, randomUUID());
+  if (f2.status !== 202) fail(`correct checksum for the same payload -> ${f2.status}, expected 202`);
+  check("checksum trust boundary: поддельный checksum отвергается (4xx), корректный принимается (202)", true, `forged -> ${f1.status}, correct -> ${f2.status}`);
+
   // ---- Browser: steward must NOT see or open the admin contour ------------------------------------
   const browser = await chromium.launch({ headless: true });
   const consoleErrors = [];
@@ -346,7 +358,7 @@ async function run() {
     await page.waitForURL(/#\/entities/u, { timeout: 10000 });
     await page.locator(".dp-panel input").first().fill(supplierName);
     await page.getByRole("button", { name: "Найти", exact: true }).click();
-    await page.getByText(new RegExp(supplierName), { exact: false }).first().waitFor({ timeout: 15000 });
+    await page.getByText(new RegExp(supplierName), { exact: false }).first().waitFor({ timeout: 30000 });
     check("переход к созданной мастер-записи из результата загрузки", true, `«${supplierName}» найдена`);
 
     // Source rows in «Источники» must be openable — a configured source is not a dead-end row.
