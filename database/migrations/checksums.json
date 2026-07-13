@@ -22,6 +22,7 @@
     "database/migrations/V0019__source_onboarding_hardening.sql": "0dd5ffa93aca1324291b1c14a9656e022d3ec54fdcc7116e5e8acb02e6410f7f",
     "database/migrations/V0020__source_onboarding_db_boundary.sql": "edf9736f57af32e0dde7a2aa3cd5301e6f3f21e062fdcf92843f3db6c73ecb0f",
     "database/migrations/V0021__ingestion_batch_atomic_load.sql": "714af35d1ff1f7ce2cd9f94aa15a45ce066b407c58228d52e32ae897e920cf7d",
-    "database/migrations/V0022__ingestion_load_owner_checksum.sql": "2bb96c499bfdfd0d6640d5e2dd9fc7cd8e3a50c49af9f27f28d0918f00535774"
+    "database/migrations/V0022__ingestion_load_owner_checksum.sql": "2bb96c499bfdfd0d6640d5e2dd9fc7cd8e3a50c49af9f27f28d0918f00535774",
+    "database/migrations/V0023__ingestion_checksum_single_authority.sql": "676f840973912c38ca5215b6ded2c648149bd148d93df9dfacfa91ae126e0465"
   }
 }

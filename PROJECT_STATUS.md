@@ -575,6 +575,62 @@ CHECKSUM-BIND / LOAD-CONCURRENCY / UPGRADE-ACTIVE); `staging-onboarding-acceptan
 GATES PASSED** (DATABASE-гейт: checksum V0022 совпадает, чистая установка V1–V22); `git diff --check` /
 no-secrets — чисто. Статус: **READY FOR REVIEW**. Отдельный remediation-коммит поверх 3fc76c0, без push.
 
+## P3-I2-R5 — Единая авторитетная checksum-модель (поверх 6b3e414)
+
+Независимый аудит V0022 дал **REJECT**: DB-side canonicalizer из R4 был второй реализацией канонизации,
+недоказуемо совпадающей с Java (control-символы, порядок Unicode-ключей, большие числа через doubleValue,
+U+0000). Remediation устраняет дублирование, а не латает частные случаи. Только БД + тесты; публичный
+контракт, семантика checksum и хранимые данные не меняются. Статус **READY FOR REVIEW**.
+
+### Decision note
+- **Что гарантирует checksum**: клиент утверждает дайджест `sha256(CanonicalJson(payload))`, связывающий
+  его с отправленным payload (integrity-assertion), не идентичность запроса.
+- **Доверенная сторона / trust boundary**: приложение (`IngestionService`) — оно верифицирует
+  `CanonicalJson(payload) == checksum` и отклоняет несовпадение (400) для обоих путей (одиночный append и
+  атомарный load) до любого обращения к БД. Это установленный дизайн всего ingestion-семейства:
+  `append_source_record` (8 аудитов) в БД только валидирует формат и хранит значение как есть; идемпотентность
+  строится на дайджесте payload (V0014), а не на checksum — гарантии разделены.
+- **Почему обратно совместимо**: R4-проверка в БД была надстройкой; её удаление возвращает поведение к
+  `append_source_record`. Корректный клиентский запрос остаётся корректным, хранимые checksum не
+  пересчитываются, публичный контракт (`payload: произвольный JSON`) не меняется.
+- **Почему отклонены альтернативы**: (B) «доказуемо-идентичный канон в БД» требует переписать Java
+  `CanonicalJson` под Postgres-нормализацию → меняет существующие checksum и ломает клиентов (versioned
+  contract); (C) «БД сама вычисляет checksum» меняет семантику (checksum перестаёт быть клиентским
+  утверждением) и хранимые данные. Владелец продукта выбрал (A): приложение — единственный канонизатор.
+
+### Реализация (V0023, append-only; V0001–V0022 не тронуты)
+- `load_ingestion_batch` и `append_source_record_batched`: убрана DB-проверка содержимого checksum
+  (остался format-check + хранение как есть), как в `append_source_record`.
+- `canonical_json_string`/`canonical_jsonb`/`canonical_checksum` **DROPPED** — единственная реализация
+  канонизации теперь только в приложении (kernel `CanonicalJson`).
+- Оставшийся superuser-owner изменяемой границы устранён: `append_source_record_batched` → `app_owner`
+  (как `load_ingestion_batch`). Лишние grants ушли вместе с DROP helper-функций.
+
+### Exit evidence
+- **Differential/compatibility corpus** на реальном Java `CanonicalJson` + реальной application boundary
+  (`IngestionChecksumCorpusTest`, в full-gate): вложенные объекты/массивы, разный порядок ключей,
+  null/boolean, integer/decimal/exponent/negative-zero, большие числа и высокая точность, Cyrillic/emoji/
+  non-BMP, quotes/backslash, U+0000..U+001F, Unicode-ключи с различным UTF-16/UTF-8 порядком — каждый
+  payload с его `CanonicalJson`-checksum **принимается** (append и атомарный load); один-битный форж
+  **отвергается** до выдачи команды. (U+0000 корректен на checksum-границе; отказ от него — отдельное
+  ограничение jsonb-хранения, не расхождение канонизации.)
+- **Negative evidence**: корректный checksum принят (202); one-bit форж → 4xx (`staging-onboarding-acceptance`
+  + JUnit); identical retry → тот же batch; изменённое тело с прежним ключом → 409; actor/tenant spoof →
+  42501; невалидный запрос не оставляет batch/records/receipt/audit/outbox (db-probe ATOMIC); обычный append
+  и атомарный CSV load проходят.
+- **Catalog evidence** (db-probe): `load_ingestion_batch`, `append_source_record_batched` → owner=app_owner,
+  SECURITY DEFINER, явный search_path; `app_owner` **не** superuser; SQL-canonicalizer helpers отсутствуют;
+  нет PUBLIC EXECUTE на границе.
+- **Migration evidence**: V0001–V0022 byte-identical (git); чистая установка V1–V23 (DATABASE-гейт);
+  populated-active upgrade через **итоговую** цепочку V20→V23 (db-probe UPGRADE-ACTIVE); V0023 не ALTER-ит
+  `source_record_version` — существующие source records/checksums, active pointer, receipts, audit, outbox
+  сохранены.
+
+Регрессии: `onboarding-db-probes` — **ALL PASS** (OWNER-LOAD/OWNER-APPEND/CATALOG×3/LOAD-*/ATOMIC/ACTIVE-*/
+UPGRADE-ACTIVE); `staging-onboarding-acceptance` — **27/27 PASS**; `staging-ui-acceptance` — **18/18 PASS**;
+`staging-acceptance` — **7/7 PASS**; `full-gate` — **ALL QUALITY GATES PASSED**. Статус: **READY FOR
+REVIEW**. Отдельный remediation-коммит поверх 6b3e414, без push.
+
 ## Следующая итерация: P2-I4 (operations readiness)
 
 Метрики, логи, алерты, backup/restore и проверенные runbooks.

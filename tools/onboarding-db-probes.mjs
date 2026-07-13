@@ -118,35 +118,26 @@ END $$;
 //  - a load that fails partway leaves NO batch behind (atomic; nothing half-open);
 //  - active_version cannot dangle (FK -> 23503) and at most one version is active (partial unique -> 23505).
 function batchActiveVersionProbes(cid) {
-  // A checksum that binds to payload {"legalname":"X"} under the kernel CanonicalJson spec (sha256 of the
-  // canonical string {"legalname":"X"}). Computed independently of the DB to anchor SQL<->Java parity.
-  const hex = "8445ca3d84228b7eac487e26b435c97a8af4ebe51e52148eef0f1dc9b62f7bf8";
-  const wrong = "a".repeat(64);
+  // Checksum content is verified by the application (kernel CanonicalJson), not the DB — the DB only
+  // format-checks and stores it as-is (single-authority model, R5). Any well-formed 64-hex is accepted here.
+  const hex = "a".repeat(64);
   const rec = `[{"sourceEntityType":"supplier","externalId":"L1","canonicalEntityType":"supplier","schemaVersion":1,"originalPayload":{"legalname":"X"},"normalizedPayload":{"legalname":"X"},"checksum":"${hex}"}]`;
-  const badChecksum = `[{"sourceEntityType":"supplier","externalId":"CK","canonicalEntityType":"supplier","schemaVersion":1,"originalPayload":{"legalname":"X"},"normalizedPayload":{"legalname":"X"},"checksum":"${wrong}"}]`;
   const bad = `[{"sourceEntityType":"supplier","externalId":"BAD","canonicalEntityType":"supplier","schemaVersion":1,"originalPayload":{"legalname":"Y"},"normalizedPayload":{"legalname":"Y"},"checksum":"nothex"}]`;
   const block = `
 DO $$
 DECLARE v_sys uuid; v_obj uuid; v_mv1 uuid; v_mv2 uuid; v_def uuid; k uuid := gen_random_uuid();
-  b1 uuid; b2 uuid; n_before bigint; n_after bigint; v_owner text;
+  b1 uuid; b2 uuid; n_before bigint; n_after bigint; v_owner text; v_owner2 text;
 BEGIN
   PERFORM set_config('datapulse.tenant_id','${TENANT}',true);
   PERFORM set_config('datapulse.actor_id','actor-a',true);
 
-  -- least-privilege ownership of the atomic loader
+  -- least-privilege ownership of the changed ingestion boundary (loader + batched append)
   SELECT r.rolname INTO v_owner FROM pg_proc p JOIN pg_roles r ON r.oid=p.proowner JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='mdm_api' AND p.proname='load_ingestion_batch' LIMIT 1;
   IF v_owner='app_owner' THEN RAISE NOTICE 'OWNER-LOAD PASS: load_ingestion_batch owned by app_owner (RLS enforced)'; ELSE RAISE NOTICE 'OWNER-LOAD FAIL: owner=%', v_owner; END IF;
+  SELECT r.rolname INTO v_owner2 FROM pg_proc p JOIN pg_roles r ON r.oid=p.proowner JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='mdm_api' AND p.proname='append_source_record_batched' LIMIT 1;
+  IF v_owner2='app_owner' THEN RAISE NOTICE 'OWNER-APPEND PASS: append_source_record_batched owned by app_owner (no superuser definer)'; ELSE RAISE NOTICE 'OWNER-APPEND FAIL: owner=%', v_owner2; END IF;
 
-  -- SQL canonical digest matches the kernel spec byte-for-byte (independent anchor)
-  IF mdm_api.canonical_checksum('{"legalname":"X"}'::jsonb) = '${hex}' THEN RAISE NOTICE 'CHECKSUM-PARITY PASS: SQL canonical digest matches kernel CanonicalJson'; ELSE RAISE NOTICE 'CHECKSUM-PARITY FAIL: got %', mdm_api.canonical_checksum('{"legalname":"X"}'::jsonb); END IF;
-
-  -- DB rejects a well-formed but payload-unbound checksum
-  BEGIN
-    PERFORM mdm_api.load_ingestion_batch('${TENANT}','actor-a',gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),'loadsys','${badChecksum}'::jsonb,'[]'::jsonb,'r');
-    RAISE NOTICE 'CHECKSUM-BIND FAIL: unbound checksum accepted';
-  EXCEPTION WHEN OTHERS THEN RAISE NOTICE 'CHECKSUM-BIND PASS: checksum not matching payload -> %', SQLSTATE; END;
-
-  -- whole-batch load idempotency (with a payload-bound checksum)
+  -- whole-batch load idempotency
   b1 := mdm_api.load_ingestion_batch('${TENANT}','actor-a',gen_random_uuid(),gen_random_uuid(),k,'loadsys','${rec}'::jsonb,'[]'::jsonb,'r');
   b2 := mdm_api.load_ingestion_batch('${TENANT}','actor-a',gen_random_uuid(),gen_random_uuid(),k,'loadsys','${rec}'::jsonb,'[]'::jsonb,'r');
   IF b1=b2 THEN RAISE NOTICE 'LOAD-IDEM PASS: same key -> same closed batch %', b1; ELSE RAISE NOTICE 'LOAD-IDEM FAIL: % <> %', b1, b2; END IF;
@@ -179,9 +170,19 @@ BEGIN
   EXCEPTION WHEN unique_violation THEN RAISE NOTICE 'ACTIVE-UNIQUE PASS: second active version -> 23505'; END;
 END $$;
 `;
-  for (const line of psql(cid, block).split("\n").map((l) => l.replace(/^NOTICE:\s+/, "").trim()).filter((l) => /OWNER-LOAD|CHECKSUM-PARITY|CHECKSUM-BIND|LOAD-IDEM|LOAD-TERMINAL|LOAD-CONFLICT|ATOMIC|ACTIVE-FK|ACTIVE-UNIQUE/.test(l))) {
+  for (const line of psql(cid, block).split("\n").map((l) => l.replace(/^NOTICE:\s+/, "").trim()).filter((l) => /OWNER-LOAD|OWNER-APPEND|LOAD-IDEM|LOAD-TERMINAL|LOAD-CONFLICT|ATOMIC|ACTIVE-FK|ACTIVE-UNIQUE/.test(l))) {
     report(line);
   }
+
+  // Catalog evidence: app_owner is NOT a superuser, the SQL canonicalizer helpers are gone (single
+  // authority), and no over-broad EXECUTE is granted on the changed ingestion boundary functions.
+  const superuser = psql(cid, "SELECT rolsuper FROM pg_roles WHERE rolname='app_owner';");
+  report(/\bf\b/.test(superuser) ? "CATALOG PASS: app_owner is not a superuser (SECURITY DEFINER runs least-privilege)" : `CATALOG FAIL: app_owner superuser flag: ${superuser.trim()}`);
+  const canonAbsent = psql(cid, "SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='mdm_api' AND p.proname IN ('canonical_jsonb','canonical_json_string','canonical_checksum');");
+  report(/(^|\s)0(\s|$)/.test(canonAbsent) ? "CATALOG PASS: SQL canonicalizer helpers absent (one canonicalization implementation)" : `CATALOG FAIL: canonical helpers still present: ${canonAbsent.trim()}`);
+  // No PUBLIC EXECUTE on the changed boundary functions (only the intended roles).
+  const pubExec = psql(cid, "SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='mdm_api' AND p.proname IN ('load_ingestion_batch','append_source_record_batched') AND has_function_privilege('public', p.oid, 'EXECUTE');");
+  report(/(^|\s)0(\s|$)/.test(pubExec) ? "CATALOG PASS: no PUBLIC EXECUTE on load/append boundary functions" : `CATALOG FAIL: PUBLIC can execute boundary functions: ${pubExec.trim()}`);
 
   // TRUE concurrency for the atomic load: two parallel identical loads on one key must converge to a
   // single closed batch (lock-first idempotency), not raise 23505.
@@ -197,9 +198,9 @@ END $$;
   else report(`LOAD-CONCURRENCY FAIL: id1=${idOf(p1)} id2=${idOf(p2)}`);
 }
 
-// Populated ACTIVE upgrade V20 -> V21 -> V22: seed onboarding config WITH an activated mapping on the V20
-// schema, then apply V21 (active_version FK + single-active index) and V22 and prove the constraints
-// validate against real active data (definition + active pointer survive; a payload-bound load still works).
+// Populated ACTIVE upgrade through the FINAL chain (V20 -> V21 -> V22 -> V23): seed onboarding config WITH
+// an activated mapping on the V20 schema, then apply every later migration and prove the active_version
+// FK + single-active invariants validate against real active data (definition + active pointer survive).
 function populatedActiveUpgradeProof(cid) {
   const upto20 = FILES.filter((f) => f < "V0021");
   applyMigrations(cid, upto20);
@@ -223,7 +224,7 @@ END $$;`);
   const hasUnique = psql(cid, "SELECT count(*) FROM pg_indexes WHERE indexname='uq_mapping_version_single_active';").includes("1");
   const seedOk = /SEED-ACTIVE: active_version=1/.test(seed);
   if (seedOk && activeBefore === "1" && activeBefore === activeAfter && hasFk && hasUnique) {
-    report(`UPGRADE-ACTIVE PASS: activated mapping survived V21+V22 (active_version ${activeBefore}==${activeAfter}); FK+single-active invariants present`);
+    report(`UPGRADE-ACTIVE PASS: activated mapping survived the final chain V21..V${FILES.length.toString().padStart(4, "0")} (active_version ${activeBefore}==${activeAfter}); FK+single-active invariants present`);
   } else {
     report(`UPGRADE-ACTIVE FAIL: seedOk=${seedOk} before=${activeBefore} after=${activeAfter} fk=${hasFk} unique=${hasUnique}`);
   }
