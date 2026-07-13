@@ -52,4 +52,22 @@ final class JsonValueDomainTest {
         assertThrows(IllegalArgumentException.class, () -> JsonValueDomain.assertStorable(
                 new BigDecimal(BigInteger.ONE, -(JsonValueDomain.MAX_INTEGER_DIGITS + 1))));
     }
+
+    @Test
+    void decidesOnNormalizedValueNotRawTextualScale() {
+        // Zero is storable however it was written (0E-20000 has raw scale 20000, well past the limit).
+        assertDoesNotThrow(() -> JsonValueDomain.assertStorable(new BigDecimal("0E-20000")));
+        assertDoesNotThrow(() -> JsonValueDomain.assertStorable(new BigDecimal("0E+20000")));
+        // Trailing zeros do not count: 1.230000 normalizes to 1.23.
+        assertDoesNotThrow(() -> JsonValueDomain.assertStorable(new BigDecimal("1.230000")));
+
+        // Raw scale 16389 (> limit) but the trailing zeros normalize the value to 1E-16383 (scale 16383,
+        // exactly the limit): the old raw-scale check wrongly rejected this; deciding on the normalized
+        // value accepts it, matching what PostgreSQL stores.
+        assertDoesNotThrow(() -> JsonValueDomain.assertStorable(
+                new BigDecimal(BigInteger.valueOf(1_000_000), JsonValueDomain.MAX_FRACTION_DIGITS + 6)));
+        // One decimal place further is a genuinely out-of-domain value (normalized scale 16384) and is rejected.
+        assertThrows(IllegalArgumentException.class, () -> JsonValueDomain.assertStorable(
+                new BigDecimal(BigInteger.valueOf(1_000_000), JsonValueDomain.MAX_FRACTION_DIGITS + 7)));
+    }
 }

@@ -700,6 +700,71 @@ read-back `original_payload` из живого PostgreSQL и сравнение 
 — **18/18 PASS**; `staging-acceptance` — **7/7 PASS**; `full-gate` — **ALL QUALITY GATES PASSED**. Статус:
 **READY FOR REVIEW**. Отдельный remediation-коммит поверх c117583, без push.
 
+## P3-I2-R7 — numeric fidelity by mathematical value + independent, mandatory HTTP→DB proof (поверх 4f5b99c)
+
+Независимый аудит R6 дал REJECT по 5 пунктам: (1) домен решал по исходному `BigDecimal.scale()` до
+нормализации → семантические `1`/`0` с большим числом trailing zeros или большой экспонентой ошибочно
+отклонялись; (2) staging-приёмка брала ожидаемый checksum из ошибки того же сервера (self-oracle — не ловит
+баг CanonicalJson); (3) unit-тест строил собственный ObjectMapper и не доказывал production Spring/Jackson
+binding; (4) реальный HTTP→Jackson→PostgreSQL corpus не был обязательным в full-gate/CI; (5) U+0000 не должен
+называться успешным round-trip.
+
+### Нормализованная числовая модель
+`JsonValueDomain` теперь решает по **нормализованному математическому значению**: ноль хранится при любой
+записи (`0E-20000`); ненулевое измеряется после `stripTrailingZeros()`, поэтому `1`, `1.0`, `1.000000` и
+`0E-20000` трактуются одинаково — ровно то, что пишет `CanonicalJson` и принимает PostgreSQL numeric. Разные
+текстовые формы одного представимого числа больше не дают произвольный accept/reject. Домен = numeric-домен
+PostgreSQL (≤131072 цифр до запятой, ≤16383 после). Единственный канонизатор — Java `CanonicalJson`;
+checksum-boundary, SQL-канонизатор, number→string, blob-storage — не тронуты; миграции не потребовались.
+
+### Независимые фиксированные векторы (не self-oracle)
+`tools/numeric-golden-vectors.json` — 16 векторов, для каждого зафиксированы `raw`, ожидаемое `canonical` и
+`sha256`. **`sha256` выведен офлайн как SHA-256 UTF-8-байтов фиксированной canonical-строки** — не сервером
+и не живым вызовом CanonicalJson во время приёмки. Приёмка шлёт заранее зафиксированный `sha256`; если
+CanonicalJson расходится, сервер вернёт 4xx (его hash ≠ фиксированного) — баг ловится, а не проходит молча.
+Покрытие: большие ± integer, высокоточные decimal, exponent ±, `-0`/`0`/`1`/`1.0`, trailing-zero формы, ноль
+с большой ±scale, вложенные числа, граница PG numeric прямо внутри (`1E-16383`) и снаружи (`1E-16384`),
+Unicode/control-строка, и U+0000 как persistence-reject. Self-oracle prime удалён из
+`staging-onboarding-acceptance`.
+
+### Production binding evidence
+`NumericProductionBindingTest` поднимает **реальную** Jackson-автоконфигурацию (`JacksonAutoConfiguration`)
+с фактическим `application.yaml` (`ConfigDataApplicationContextInitializer`) и берёт **wired** `ObjectMapper`
+bean (тот, которым Spring MVC биндит `@RequestBody`) — без собственного mapper и без строкового поиска по
+YAML. Для каждого вектора подтверждает runtime-типы после десериализации (float→`BigDecimal`, крупный
+integer→`BigInteger`, ни одного `Double`), что `CanonicalJson.write(parsed)` == фиксированной canonical, и
+что её SHA-256 == фиксированного `sha256`. `IngestionGateDecisionTest` (без mock-as-persistence) проверяет,
+что forged checksum и непредставимое число отклоняются до gateway на всех путях, а точные BigDecimal/BigInteger
+доходят до gateway без округления. Обе — в `gradle build` → обязательны в full-gate stage 2 и CI backend job.
+
+### Full boundary proof (HTTP bytes → Jackson → validation → gateway → PostgreSQL → read-back)
+`tools/numeric-boundary-corpus.mjs` (общее тело, fail-loud) прогоняет векторы через **реальный** стек:
+- accepted → 202, read-back `original_payload` и сравнение **как numeric** (или md5 для строки) — семантически
+  точно; **20 проверок** на single append, bulk и atomic load;
+- rejected (U+0000, вне numeric) → 4xx **до** мутации, ноль source record/version (checksum-valid, но
+  persistence-invalid — round-trip НЕ заявляется);
+- bulk: неподдерживаемая запись → explicit rejection (не округлённая); atomic: один неподдерживаемый элемент →
+  полный откат (ноль записей).
+Прогон против живого стека: `node tools/numeric-boundary-staging.mjs` → **PASS, 20 checks**.
+
+### Обязательность gate
+`tools/e2e-phase1.mjs` — frozen poka-yoke (hook запрещает агенту Edit/Write) и уже обязательная стадия
+full-gate (`e2e` receipt) и CI job. Тот же corpus подключается к нему одной строкой; предложение к установке
+человеком (out-of-band, как прежние proposed-замены) — `tools/proposed/e2e-phase1-numeric-boundary.md`. Агент
+**не устанавливает** proposed bundle. Зависимости (`numeric-boundary-corpus.mjs`, `numeric-golden-vectors.json`)
+уже закоммичены; предложено добавить их в PROTECTED_PATHS. После установки corpus обязателен и fail-loud
+(нет запуска / пропущенный кейс / неожиданный 4xx-202 / нет read-back / округление / побочный эффект) в
+локальном full-gate и CI.
+
+### Regression evidence
+`backend build` — SUCCESSFUL (production binding + decision + domain-нормализация); `onboarding-db-probes` —
+**ALL PASS** (single/bulk/atomic, replay/changed/concurrent, populated-active upgrade V20→V23, owners/RLS/
+audit/outbox R5–R6 не регрессировали); `numeric-boundary-staging` — **PASS 20 checks**;
+`staging-onboarding-acceptance` — **27/27**; `staging-ui-acceptance` — **18/18**; `staging-acceptance` —
+**7/7**; `full-gate` — **ALL QUALITY GATES PASSED**. V0001–V0023 byte-identical; ни один frozen-файл не
+изменён; `design/` не коммитится. Статус: **READY FOR REVIEW**. Отдельный remediation-коммит поверх 4f5b99c,
+без push.
+
 ## Следующая итерация: P2-I4 (operations readiness)
 
 Метрики, логи, алерты, backup/restore и проверенные runbooks.

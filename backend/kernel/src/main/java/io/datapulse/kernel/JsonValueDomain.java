@@ -77,12 +77,20 @@ public final class JsonValueDomain {
     }
 
     private static void assertStorableDecimal(BigDecimal number) {
-        var fractionDigits = Math.max(0, number.scale());
+        // Decide on the NORMALIZED mathematical value, not the incidental text the client wrote. Zero is
+        // always storable however it was spelled (e.g. 0E-20000); a non-zero value is measured after
+        // stripping trailing zeros, so "1.0", "1.000000" and "1" are treated identically — exactly what
+        // CanonicalJson stores and what PostgreSQL numeric accepts.
+        if (number.signum() == 0) {
+            return;
+        }
+        var normalized = number.stripTrailingZeros();
+        var fractionDigits = Math.max(0, normalized.scale());
         if (fractionDigits > MAX_FRACTION_DIGITS) {
             throw unsupportedNumber();
         }
         // precision() - scale() is the count of digits left of the decimal point (may be <= 0 for |x| < 1).
-        assertStorableIntegerDigits(number.precision() - number.scale());
+        assertStorableIntegerDigits(normalized.precision() - normalized.scale());
     }
 
     private static void assertStorableIntegerDigits(int integerDigits) {
