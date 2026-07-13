@@ -65,6 +65,16 @@
 //    from audit-5 is still required in addition to this — receipts alone,
 //    HMAC-valid or not, are never sufficient on their own.
 //
+// P3-I2-R8 adds one more thing on top of that:
+//  - gateNumericBoundaryWired: a structural tripwire proving the mandatory
+//    numeric-fidelity corpus is actually wired into the frozen e2e stage.
+//    tools/e2e-phase1.mjs (already a mandatory stage in full-gate and CI) must
+//    import AND call runNumericBoundaryCorpus from tools/numeric-boundary-corpus.mjs,
+//    and both that runner and its golden vectors (tools/numeric-golden-vectors.json)
+//    must exist. A silent removal of the corpus call — or of the corpus/vectors —
+//    turns this red. gateHookIntegrity additionally requires the pre-tool.mjs
+//    protection markers for the corpus and its vectors.
+//
 // The proposed files are a SINGLE install unit: settings.json (absolute hook
 // commands), pre-tool.mjs (extended protection set), full-gate.mjs (serialize-only
 // lock + probes stage + E2E stage + runtime receipts) and this quality-gate.mjs
@@ -312,6 +322,7 @@ function gateHookIntegrity() {
    "tools/e2e-phase1.mjs", "tools/migration-checksum.mjs", "database/verify-invariants.sql",
    "tools/probes-v14.sql", "tools/probes-v15.sql", "tools/probes-v16.sql",
    "tools/probe-runner.mjs", "tools/probe-concurrency.mjs", "tools/upgrade-probe.mjs",
+   "tools/numeric-boundary-corpus.mjs", "tools/numeric-golden-vectors.json",
    ".claude/settings.json", ".claude/hooks/", "checksums.json"]
     .filter((marker) => !preTool.includes(marker))
     .forEach((marker) => fail("HOOK_INTEGRITY", `pre-tool.mjs is missing the protection marker: ${marker}`));
@@ -424,6 +435,28 @@ function gateMandatoryStagesPresent() {
   if (!failures.some((entry) => entry.startsWith("MANDATORY_STAGES:"))) ok("MANDATORY_STAGES");
 }
 
+// P3-I2-R8: prove the mandatory HTTP->Jackson->PostgreSQL numeric-fidelity corpus
+// is actually wired into the frozen e2e stage (tools/e2e-phase1.mjs), which is
+// itself a mandatory stage of full-gate (stage 7) and the CI e2e job. This is a
+// structural tripwire: a silent removal of the corpus call — or of the runner or
+// its golden vectors — turns this gate red. The corpus and its vectors are also
+// protected from edits by pre-tool.mjs (checked by gateHookIntegrity above).
+function gateNumericBoundaryWired() {
+  const corpus = "tools/numeric-boundary-corpus.mjs";
+  const vectors = "tools/numeric-golden-vectors.json";
+  if (!existsSync(join(root, corpus))) fail("NUMERIC_BOUNDARY", `${corpus} is missing`);
+  if (!existsSync(join(root, vectors))) fail("NUMERIC_BOUNDARY", `${vectors} is missing`);
+  const e2e = read("tools/e2e-phase1.mjs");
+  // Must IMPORT the corpus from its module, and CALL it (not merely mention it in a comment).
+  if (!/import\s*\{[^}]*\brunNumericBoundaryCorpus\b[^}]*\}\s*from\s*["']\.\/numeric-boundary-corpus\.mjs["']/.test(e2e)) {
+    fail("NUMERIC_BOUNDARY", "tools/e2e-phase1.mjs does not import runNumericBoundaryCorpus from ./numeric-boundary-corpus.mjs");
+  }
+  if (!/\brunNumericBoundaryCorpus\s*\(/.test(e2e)) {
+    fail("NUMERIC_BOUNDARY", "tools/e2e-phase1.mjs does not call runNumericBoundaryCorpus (the numeric corpus is not run in the mandatory e2e stage)");
+  }
+  if (!failures.some((entry) => entry.startsWith("NUMERIC_BOUNDARY:"))) ok("NUMERIC_BOUNDARY");
+}
+
 function gateSecretsAndPins() {
   const files = walk(".").filter((path) => !path.startsWith(".git/") && ![".png", ".jpg", ".jar"].includes(extname(path)));
   const secretRules = [
@@ -487,6 +520,7 @@ gateAutomation();
 gateGit();
 gateHookIntegrity();
 gateMandatoryStagesPresent();
+gateNumericBoundaryWired();
 
 for (const gate of pass) console.log(`PASS ${gate}`);
 if (failures.length) {

@@ -47,11 +47,12 @@ const SELF_NAME = "verify-bundle.mjs";
 // the same sha256Of/selfHash functions this file uses to verify them.
 const MANIFEST = {
   "full-gate.mjs": "e81004d2ede223b0ecc629b07e9a6a49577764881c2873b5746265937895c92b",
-  "quality-gate.mjs": "08a0e3ca799e943d550ae58aad7b2422c573131c3c6f476b0f5055bf77ad7b0f",
-  "pre-tool.mjs": "2e9530748241fd2e0399bccdd123d5debdb34c67f674c7e7169fba6c4f87c690",
+  "quality-gate.mjs": "f0747db5093ecbd3bfcd7756ca900d8ebff04e91842a7787cd9494091c53debf",
+  "pre-tool.mjs": "37feb8e9005639bdb024a9b0c4a2e692f2be96c78b8a1f4a1e6b22f59b743f95",
   "settings.json": "b5e65b7cb8c4231d00324bfac35200fbc5f85ef7d6a255ab96381c5248d6f183",
-  "README.md": "0549ee9c5f6afedb9a628fc8eeba365dfbaa85ee56dcc8ede23bc7f204c0116a",
-  [SELF_NAME]: "bf3af46b83dfe1b911b7e41d961b0b907e94741c1dfa7b7e0e53a15400bdd46c",
+  "README.md": "61ff54d44dd770e73e4f984708998fd5a056cc39f021326fd4c394f0b2bf4314",
+  "e2e-phase1.mjs": "bf3a0d9fd58987022627e05c3111b3700160a46c8b4787049bee354d1940f65a",
+  [SELF_NAME]: "720e86fc36a3ee6c7ed73c9d0056e4fed3a23c08e59b81d9694f0b4d9ec8af3f",
 };
 
 function sha256Of(path) {

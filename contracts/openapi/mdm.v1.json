@@ -1112,7 +1112,7 @@
           "sourceEntityType": { "$ref": "#/components/schemas/Identifier" },
           "externalId": { "type": "string", "minLength": 1, "maxLength": 255 },
           "schemaVersion": { "type": "integer", "minimum": 1 },
-          "payload": { "type": "object" },
+          "payload": { "type": "object", "description": "Arbitrary source-fact JSON, stored exactly. Numbers are preserved with full precision within two limits: (1) magnitude — at most 131072 digits before the decimal point and 16383 after it (the PostgreSQL numeric domain); (2) significant digits — a single JSON number literal may be at most 1000 characters (the parser's number-length guard). A number outside limit (1) is rejected as a numeric-domain error (400); a literal exceeding limit (2) is rejected by the parser (400) before validation. Strings must not contain U+0000." },
           "checksum": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
         }
       },

@@ -17,6 +17,7 @@ import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.jackson.autoconfigure.JacksonAutoConfiguration;
 import org.springframework.boot.test.context.ConfigDataApplicationContextInitializer;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import tools.jackson.core.exc.StreamConstraintsException;
 import tools.jackson.databind.ObjectMapper;
 
 /**
@@ -122,6 +123,32 @@ final class NumericProductionBindingTest {
             }
             assertEquals(vectors.size(), checked);
             org.junit.jupiter.api.Assertions.assertTrue(checked >= 15, "expected the full golden corpus, saw " + checked);
+        });
+    }
+
+    /**
+     * The second axis of the public numeric domain: significant-digit / token length. The production parser
+     * (Jackson {@code StreamReadConstraints.maxNumberLength}, default 1000) caps a single number literal at
+     * 1000 characters, BEFORE any value exists and before {@link JsonValueDomain} runs. A 1000-character token
+     * is accepted (and storable); 1001 is rejected by the parser itself — a genuinely different rejection
+     * category from the magnitude domain check. This anchors the honest two-axis contract in a test against
+     * the REAL wired mapper, so a silent change to the parser limit turns this red.
+     */
+    @Test
+    void productionParserCapsNumberTokenLengthBeforeTheDomainCheck() {
+        runner.run(context -> {
+            var mapper = context.getBean(ObjectMapper.class);
+            var inside = mapper.readValue("{\"v\":" + "9".repeat(1000) + "}", Object.class);
+            assertEquals("BigInteger", ((Map<?, ?>) inside).get("v").getClass().getSimpleName(),
+                    "a 1000-digit integer must deserialize losslessly to BigInteger");
+            assertDoesNotThrow(() -> JsonValueDomain.assertStorable(inside),
+                    "1000 significant digits is well within the PostgreSQL numeric magnitude");
+            var ex = assertThrows(StreamConstraintsException.class,
+                    () -> mapper.readValue("{\"v\":" + "9".repeat(1001) + "}", Object.class),
+                    "1001 characters must be rejected by the parser, not reach the value/domain layer");
+            org.junit.jupiter.api.Assertions.assertTrue(
+                    ex.getMessage().contains("maxNumberLength") || ex.getMessage().contains("Number value length"),
+                    "expected a maxNumberLength constraint message, got: " + ex.getMessage());
         });
     }
 }

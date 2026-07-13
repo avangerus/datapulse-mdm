@@ -2,18 +2,35 @@
 //
 // Shared, transport-agnostic gate body: the caller injects postRaw() (real HTTP against a running app) and
 // dbQuery() (psql read-back against that app's PostgreSQL), and this module drives the INDEPENDENT golden
-// vectors (tools/numeric-golden-vectors.json) plus the PostgreSQL numeric boundary directly inside/outside.
+// vectors (tools/numeric-golden-vectors.json) plus the two public numeric-domain boundaries directly
+// inside/outside, on BOTH axes:
 //
-// Independence: the checksum sent for each vector is its PRE-COMMITTED sha256 from the vectors file (also
-// re-derived here from the fixed canonical string and asserted equal). It is NEVER read from the server's
-// response and NEVER produced by a live CanonicalJson call — so a CanonicalJson bug shows up as a 4xx
-// (server disagrees with the fixed hash) rather than passing silently.
+//   * MAGNITUDE (PostgreSQL numeric): at most 131072 integer digits and 16383 fraction digits. Reachable via
+//     exponent notation in a compact token, decided by the numeric validator (kernel JsonValueDomain).
+//   * SIGNIFICANT DIGITS (production Jackson maxNumberLength, default 1000): a single JSON number literal may
+//     be at most 1000 characters. Decided by the parser BEFORE the numeric validator — a DIFFERENT rejection
+//     category, honestly asserted as such.
 //
-// Fail-loud on every condition the audit lists: corpus missing/empty, a case not run, an unexpected
-// 4xx/202, a missing read-back, a rounded (non-exact) read-back, or any side effect for a rejected value.
+// Independence (no self-oracle): the checksum sent for EVERY case — accepted AND rejected — is the sha256 of
+// the fixed canonical string (from the vectors file, or constructed here for the boundary vectors). It is
+// NEVER read from the server's response and NEVER produced by a live CanonicalJson call. Because the app
+// checks JsonValueDomain BEFORE the checksum, a magnitude-negative case sent WITH its correct checksum can
+// only be rejected by the numeric validator: if that validator ever regressed, the correct checksum would
+// match and the value would be ACCEPTED (202) — turning the test red, not green. A wrong checksum (the old
+// "0".repeat(64)) could mask exactly that regression, so it is never used.
 //
-// Consumed by tools/numeric-boundary-staging.mjs (proof against the running staging stack) and, once a human
-// installs the proposed wiring, by tools/e2e-phase1.mjs (mandatory: local full-gate + CI e2e job).
+// Exact categories (not "any 4xx"): each rejected case asserts its precise error category from the real
+// response body — numeric-domain (ProblemDetail title "Invalid request" + a domain detail, never "checksum
+// mismatch") or parser-limit (Spring's default body-not-readable error: "error":"Bad Request", no ProblemDetail
+// "detail"/"type"). Both are proven distinct from a checksum mismatch.
+//
+// Corpus integrity (not a count): the set of file-vector IDs must EXACTLY equal EXPECTED_FILE_IDS, and the set
+// of checks actually executed must EXACTLY equal MANDATORY_IDS. A missing, duplicated, renamed or unexpected
+// ID turns the gate red — every accepted ID must read back, every rejected ID must show zero side effects.
+//
+// Consumed by tools/numeric-boundary-staging.mjs (proof against the running staging stack) and, once the
+// human installs the proposed bundle (tools/proposed/), by tools/e2e-phase1.mjs — making it mandatory and
+// fail-loud in local full-gate (stage 7 e2e) and the CI e2e job.
 
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -23,105 +40,175 @@ const sha256Hex = (s) => createHash("sha256").update(s, "utf8").digest("hex");
 const md5Hex = (s) => createHash("md5").update(s, "utf8").digest("hex");
 const sq = (v) => `'${String(v).replace(/'/gu, "''")}'`;
 
+// The 16 independent golden vectors that MUST be present in tools/numeric-golden-vectors.json — exactly this
+// set, no more, no less. Removing, renaming or adding a file vector fails the integrity check below.
+const EXPECTED_FILE_IDS = [
+  "int-small", "bigint-pos", "bigint-neg", "high-precision", "exp-pos", "exp-neg",
+  "neg-zero", "zero", "one", "one-dot-zero", "trailing-zeros",
+  "zero-large-pos-scale", "zero-large-neg-scale", "nested", "unicode-control", "nul-string",
+];
+
+// The complete set of check IDs this corpus MUST execute — file vectors + constructed boundary vectors +
+// composite scenarios. The run asserts the executed set equals this exactly.
+const MANDATORY_IDS = [
+  ...EXPECTED_FILE_IDS,
+  "pg-int-inside", "pg-int-outside",
+  "pg-frac-inside", "pg-frac-outside",
+  "sig-digits-inside", "sig-digits-outside",
+  "bulk-partial", "atomic-exact-load", "atomic-rollback-load",
+];
+
 export function loadVectors(root) {
   const parsed = JSON.parse(readFileSync(join(root, "tools", "numeric-golden-vectors.json"), "utf8"));
   if (!parsed.vectors?.length) throw new Error("numeric corpus: golden vectors file missing or empty");
+  const ids = parsed.vectors.map((v) => v.id);
+  const seen = new Set();
+  for (const id of ids) {
+    if (seen.has(id)) throw new Error(`numeric corpus: duplicate golden-vector id ${id}`);
+    seen.add(id);
+  }
+  const missing = EXPECTED_FILE_IDS.filter((id) => !seen.has(id));
+  const unexpected = ids.filter((id) => !EXPECTED_FILE_IDS.includes(id));
+  if (missing.length || unexpected.length) {
+    throw new Error(`numeric corpus: golden-vector set tampered (missing=[${missing}], unexpected=[${unexpected}])`);
+  }
   return parsed.vectors;
 }
 
-// PostgreSQL numeric boundary vectors. Their canonical form (0.<16382 zeros>1) is too large to keep in the
-// JSON file, so they are constructed here; the sha is still a hash of that fixed authored string.
+// Boundary vectors on both axes. Their canonical forms are too large to keep in the JSON file, so they are
+// constructed here from the exact CanonicalJson rendering (BigDecimal -> stripTrailingZeros().toPlainString();
+// BigInteger -> toString()); the sha is a hash of that fixed constructed string, still independent of the
+// server. Each carries the exact rejection category to assert for the negative cases.
 function boundaryVectors() {
-  const insideCanonical = `{"v":0.${"0".repeat(16382)}1}`;
+  const intInsideCanonical = `{"v":9${"0".repeat(131071)}}`;   // 9e131071 = 131072 integer digits (PG numeric max)
+  const intOutsideCanonical = `{"v":9${"0".repeat(131072)}}`;  // 9e131072 = 131073 integer digits (one over)
+  const fracInsideCanonical = `{"v":0.${"0".repeat(16382)}1}`; // 1E-16383 = 16383 fraction digits (PG numeric max)
+  const fracOutsideCanonical = `{"v":0.${"0".repeat(16383)}1}`;// 1E-16384 = 16384 fraction digits (one over)
+  const sigInsideDigits = "9".repeat(1000);                    // 1000-char token == Jackson maxNumberLength
+  const sigOutsideDigits = "9".repeat(1001);                   // 1001-char token, one over the parser limit
+  const sigInsideCanonical = `{"v":${sigInsideDigits}}`;
+  const sigOutsideCanonical = `{"v":${sigOutsideDigits}}`;
   return {
-    inside: { id: "pg-boundary-inside", raw: `{"v":1E-16383}`, canonical: insideCanonical, sha256: sha256Hex(insideCanonical), expected: "1E-16383" },
-    outside: { id: "pg-boundary-outside", raw: `{"v":1E-16384}` },
+    intInside: { id: "pg-int-inside", raw: `{"v":9e131071}`, canonical: intInsideCanonical, sha256: sha256Hex(intInsideCanonical), accept: true, expected: "9e131071" },
+    intOutside: { id: "pg-int-outside", raw: `{"v":9e131072}`, canonical: intOutsideCanonical, sha256: sha256Hex(intOutsideCanonical), accept: false, category: "numeric-domain", detailIncludes: "numeric range" },
+    fracInside: { id: "pg-frac-inside", raw: `{"v":1E-16383}`, canonical: fracInsideCanonical, sha256: sha256Hex(fracInsideCanonical), accept: true, expected: "1E-16383" },
+    fracOutside: { id: "pg-frac-outside", raw: `{"v":1E-16384}`, canonical: fracOutsideCanonical, sha256: sha256Hex(fracOutsideCanonical), accept: false, category: "numeric-domain", detailIncludes: "numeric range" },
+    sigInside: { id: "sig-digits-inside", raw: `{"v":${sigInsideDigits}}`, canonical: sigInsideCanonical, sha256: sha256Hex(sigInsideCanonical), accept: true, expected: sigInsideDigits },
+    sigOutside: { id: "sig-digits-outside", raw: `{"v":${sigOutsideDigits}}`, canonical: sigOutsideCanonical, sha256: sha256Hex(sigOutsideCanonical), accept: false, category: "parser-limit" },
   };
+}
+
+// Assert an exact rejection category from the real HTTP response body — never merely "some 4xx".
+function assertRejectionCategory(id, r, category, detailIncludes) {
+  if (r.status !== 400) throw new Error(`${id}: expected 400, got ${r.status}: ${JSON.stringify(r.body)}`);
+  const body = r.body ?? {};
+  if (category === "numeric-domain") {
+    // Kernel JsonValueDomain -> IllegalArgumentException -> ProblemDetail "Invalid request" with a domain detail.
+    if (body.title !== "Invalid request" || typeof body.detail !== "string") {
+      throw new Error(`${id}: expected a numeric-domain ProblemDetail, got ${JSON.stringify(body)}`);
+    }
+    if (body.detail.includes("checksum mismatch")) {
+      throw new Error(`${id}: rejected by CHECKSUM, not the numeric validator (correct checksum must reach the domain check): ${body.detail}`);
+    }
+    if (!body.detail.includes(detailIncludes)) {
+      throw new Error(`${id}: numeric-domain detail missing "${detailIncludes}": ${body.detail}`);
+    }
+  } else if (category === "parser-limit") {
+    // Jackson StreamReadConstraints (maxNumberLength) -> HttpMessageNotReadableException -> Spring's default
+    // body-not-readable error ("error":"Bad Request"); NOT a ProblemDetail, so no domain "detail"/"type".
+    if (body.error !== "Bad Request" || body.detail !== undefined || body.type !== undefined) {
+      throw new Error(`${id}: expected a parser-limit (body-not-readable) error, got ${JSON.stringify(body)}`);
+    }
+  } else {
+    throw new Error(`${id}: unknown category ${category}`);
+  }
 }
 
 export async function runNumericBoundaryCorpus({ root, postRaw, dbQuery, sourceSystem = "num-fact", runId, log = () => {} }) {
   const vectors = loadVectors(root);
   const accepted = vectors.filter((v) => v.accept);
   const rejected = vectors.filter((v) => !v.accept);
-  if (accepted.length < 14 || rejected.length < 1) {
-    throw new Error(`numeric corpus: too few vectors (accepted=${accepted.length}, rejected=${rejected.length}); refusing a thin gate`);
-  }
+  const b = boundaryVectors();
+
+  const executed = new Set();
+  const record = (id) => {
+    if (executed.has(id)) throw new Error(`numeric corpus: check ${id} ran twice`);
+    executed.add(id);
+  };
 
   const ext = (id) => `NUM-${runId}-${id}`;
   const singleBody = (system, externalId, payloadJson, checksum) =>
     `{"sourceSystem":${JSON.stringify(system)},"sourceEntityType":"numeric-fact","externalId":${JSON.stringify(externalId)},"schemaVersion":1,"payload":${payloadJson},"checksum":"${checksum}"}`;
   const versionCount = (externalId) =>
     dbQuery(`SELECT count(*) FROM mdm_data.source_record_version v JOIN mdm_data.source_record r ON r.id=v.source_record_id WHERE r.external_id=${sq(externalId)};`).trim();
-  const numericEqual = (externalId, path, expected, system) => {
-    const where = system ? `r.external_id=${sq(externalId)} AND r.source_system=${sq(system)}` : `r.external_id=${sq(externalId)}`;
-    return dbQuery(`SELECT ((v.original_payload${path})::numeric = ${sq(expected)}::numeric) FROM mdm_data.source_record_version v JOIN mdm_data.source_record r ON r.id=v.source_record_id WHERE ${where};`).trim();
-  };
+  const numericEqual = (externalId, path, expected) =>
+    dbQuery(`SELECT ((v.original_payload${path})::numeric = ${sq(expected)}::numeric) FROM mdm_data.source_record_version v JOIN mdm_data.source_record r ON r.id=v.source_record_id WHERE r.external_id=${sq(externalId)} AND r.source_system=${sq(sourceSystem)};`).trim();
 
-  let checks = 0;
-
-  // ---- single append: every accepted vector round-trips with semantic equality ----
-  for (const v of accepted) {
+  // A single accepted vector round-trips with semantic equality; a single rejected vector is rejected in its
+  // exact category with zero side effects. The checksum is ALWAYS the vector's own fixed sha.
+  const acceptSingle = async (v) => {
     if (sha256Hex(v.canonical) !== v.sha256) throw new Error(`vector ${v.id}: committed sha256 does not match its canonical (tampered vectors)`);
     const externalId = ext(v.id);
     const r = await postRaw("/source-records", singleBody(sourceSystem, externalId, v.raw, v.sha256));
     if (r.status !== 202) throw new Error(`vector ${v.id}: expected 202, got ${r.status}: ${JSON.stringify(r.body)}`);
     if (v.readback.kind === "numeric") {
-      const ok = numericEqual(externalId, v.readback.path, v.readback.expected, sourceSystem);
-      if (ok !== "t") throw new Error(`vector ${v.id}: read-back not semantically exact (stored value differs; psql='${ok}')`);
+      if (numericEqual(externalId, v.readback.path, v.readback.expected) !== "t") {
+        throw new Error(`vector ${v.id}: read-back not semantically exact (stored value differs)`);
+      }
     } else {
       const expectedString = JSON.parse(v.raw)[v.readback.key];
       const got = dbQuery(`SELECT md5(v.original_payload->>${sq(v.readback.key)}) FROM mdm_data.source_record_version v JOIN mdm_data.source_record r ON r.id=v.source_record_id WHERE r.external_id=${sq(externalId)};`).trim();
       if (got !== md5Hex(expectedString)) throw new Error(`vector ${v.id}: unicode/control string read-back md5 mismatch (got '${got}')`);
     }
-    checks++;
-  }
-  log(`single append: ${accepted.length} vectors accepted (202) and read back exactly`);
-
-  // ---- single append: rejected vectors (checksum-valid, persistence-invalid, e.g. U+0000) ----
-  for (const v of rejected) {
+    record(v.id);
+  };
+  const rejectSingle = async (v, category, detailIncludes) => {
+    if (sha256Hex(v.canonical) !== v.sha256) throw new Error(`vector ${v.id}: committed sha256 does not match its canonical (tampered vectors)`);
     const externalId = ext(v.id);
-    const r = await postRaw("/source-records", singleBody(sourceSystem, externalId, v.raw, v.sha256 ?? "0".repeat(64)));
-    if (r.status < 400 || r.status >= 500) throw new Error(`vector ${v.id}: expected 4xx, got ${r.status}: ${JSON.stringify(r.body)}`);
+    // The CORRECT checksum is always sent, so a 4xx can never be attributed to a checksum mismatch.
+    const r = await postRaw("/source-records", singleBody(sourceSystem, externalId, v.raw, v.sha256));
+    assertRejectionCategory(v.id, r, category, detailIncludes);
     if (versionCount(externalId) !== "0") throw new Error(`vector ${v.id}: a rejected value left a source-record version (accepted-then-rejected leak)`);
-    checks++;
-  }
-  log(`single append: ${rejected.length} checksum-valid-but-persistence-invalid vectors rejected 4xx with zero side effects`);
+    record(v.id);
+  };
 
-  // ---- PostgreSQL numeric boundary, directly inside and outside ----
-  const b = boundaryVectors();
-  {
-    const externalId = ext(b.inside.id);
-    const r = await postRaw("/source-records", singleBody(sourceSystem, externalId, b.inside.raw, b.inside.sha256));
-    if (r.status !== 202) throw new Error(`boundary-inside: expected 202, got ${r.status}: ${JSON.stringify(r.body)}`);
-    if (numericEqual(externalId, "->>'v'", b.inside.expected, sourceSystem) !== "t") throw new Error("boundary-inside: read-back not exact");
-    checks++;
+  // ---- single append: every accepted file vector round-trips exactly ----
+  for (const v of accepted) await acceptSingle(v);
+  log(`single append: ${accepted.length} accepted file vectors stored and read back exactly`);
+
+  // ---- single append: rejected file vectors (checksum-valid, persistence-invalid: U+0000) ----
+  for (const v of rejected) {
+    // The nul-string vector's detail says "U+0000 NUL character"; assert exactly that domain category.
+    await rejectSingle(v, "numeric-domain", "U+0000");
   }
-  {
-    const externalId = ext(b.outside.id);
-    const r = await postRaw("/source-records", singleBody(sourceSystem, externalId, b.outside.raw, "0".repeat(64)));
-    if (r.status < 400 || r.status >= 500) throw new Error(`boundary-outside: expected 4xx, got ${r.status}`);
-    if (versionCount(externalId) !== "0") throw new Error("boundary-outside: left a source-record version");
-    checks++;
-  }
-  log("pg numeric boundary: 1E-16383 stored exactly; 1E-16384 rejected 4xx with zero side effects");
+  log(`single append: ${rejected.length} checksum-valid-but-persistence-invalid vectors rejected in the numeric-domain category, zero side effects`);
+
+  // ---- both public boundaries, directly inside and outside, on both axes ----
+  await acceptSingle({ ...b.intInside, readback: { kind: "numeric", path: "->>'v'", expected: b.intInside.expected } });
+  await rejectSingle(b.intOutside, b.intOutside.category, b.intOutside.detailIncludes);
+  await acceptSingle({ ...b.fracInside, readback: { kind: "numeric", path: "->>'v'", expected: b.fracInside.expected } });
+  await rejectSingle(b.fracOutside, b.fracOutside.category, b.fracOutside.detailIncludes);
+  await acceptSingle({ ...b.sigInside, readback: { kind: "numeric", path: "->>'v'", expected: b.sigInside.expected } });
+  await rejectSingle(b.sigOutside, b.sigOutside.category, undefined);
+  log("boundaries: integer 131072 & fraction 16383 magnitude and the 1000 significant-digit token limit each accepted inside / rejected (exact category) outside");
 
   const okNumeric = accepted.find((v) => v.readback.kind === "numeric");
-  const badVector = rejected[0];
+  const badVector = b.fracOutside; // a numeric-domain reject that still parses (so it exercises the per-record gate)
 
   // ---- bulk: partial acceptance (explicit rejection, never a rounded record) ----
   {
     const okExt = ext("bulk-ok");
     const badExt = ext("bulk-bad");
     const rec = (externalId, payloadJson, checksum) => singleBody(sourceSystem, externalId, payloadJson, checksum);
-    const body = `{"records":[${rec(okExt, okNumeric.raw, okNumeric.sha256)},${rec(badExt, badVector.raw, badVector.sha256 ?? "0".repeat(64))}],"rejections":[]}`;
+    const body = `{"records":[${rec(okExt, okNumeric.raw, okNumeric.sha256)},${rec(badExt, badVector.raw, badVector.sha256)}],"rejections":[]}`;
     const r = await postRaw("/source-records/bulk", body);
     if (r.status !== 202) throw new Error(`bulk: expected 202, got ${r.status}: ${JSON.stringify(r.body)}`);
-    if (numericEqual(okExt, okNumeric.readback.path, okNumeric.readback.expected, sourceSystem) !== "t") throw new Error("bulk: supported record not stored exactly");
+    if (numericEqual(okExt, okNumeric.readback.path, okNumeric.readback.expected) !== "t") throw new Error("bulk: supported record not stored exactly");
     if (versionCount(badExt) !== "0") throw new Error("bulk: unsupported record stored a version (rounded-record leak)");
     if (dbQuery(`SELECT count(*) FROM mdm_data.source_record_rejection WHERE external_id=${sq(badExt)};`).trim() === "0") {
       throw new Error("bulk: unsupported record produced no explicit rejection");
     }
-    checks++;
+    record("bulk-partial");
   }
   log("bulk: supported record stored exactly; unsupported record -> explicit rejection (no rounded record)");
 
@@ -133,19 +220,24 @@ export async function runNumericBoundaryCorpus({ root, postRaw, dbQuery, sourceS
     const okBody = `{"sourceSystem":${JSON.stringify(sourceSystem)},"reason":"numeric boundary: exact load","records":[${loadRec(okExt, okNumeric.raw, okNumeric.sha256)}],"rejections":[]}`;
     const r = await postRaw("/ingestion-batches/load", okBody);
     if (r.status !== 202) throw new Error(`atomic load: expected 202, got ${r.status}: ${JSON.stringify(r.body)}`);
-    if (numericEqual(okExt, okNumeric.readback.path, okNumeric.readback.expected, sourceSystem) !== "t") throw new Error("atomic load: supported record not stored exactly");
+    if (numericEqual(okExt, okNumeric.readback.path, okNumeric.readback.expected) !== "t") throw new Error("atomic load: supported record not stored exactly");
+    record("atomic-exact-load");
 
     const mixOk = ext("load-mix-ok");
     const mixBad = ext("load-mix-bad");
-    const mixBody = `{"sourceSystem":${JSON.stringify(sourceSystem)},"reason":"numeric boundary: mixed load must roll back","records":[${loadRec(mixOk, okNumeric.raw, okNumeric.sha256)},${loadRec(mixBad, badVector.raw, badVector.sha256 ?? "0".repeat(64))}],"rejections":[]}`;
+    const mixBody = `{"sourceSystem":${JSON.stringify(sourceSystem)},"reason":"numeric boundary: mixed load must roll back","records":[${loadRec(mixOk, okNumeric.raw, okNumeric.sha256)},${loadRec(mixBad, badVector.raw, badVector.sha256)}],"rejections":[]}`;
     const rm = await postRaw("/ingestion-batches/load", mixBody);
-    if (rm.status < 400 || rm.status >= 500) throw new Error(`atomic mixed load: expected 4xx, got ${rm.status}`);
+    assertRejectionCategory("atomic-rollback-load", rm, "numeric-domain", "numeric range");
     if (versionCount(mixOk) !== "0" || versionCount(mixBad) !== "0") throw new Error("atomic mixed load: persisted a record (must fully roll back on one unsupported element)");
-    checks++;
+    record("atomic-rollback-load");
   }
-  log("atomic load: exact when all supported; full rollback when one element is unsupported");
+  log("atomic load: exact when all supported; full rollback (numeric-domain reject) when one element is unsupported");
 
-  const expected = accepted.length + rejected.length + 4;
-  if (checks !== expected) throw new Error(`numeric corpus: ran ${checks} checks, expected ${expected} (a case was skipped)`);
-  return { checks, vectors: vectors.length, accepted: accepted.length, rejected: rejected.length };
+  // ---- corpus integrity: the executed set must EXACTLY equal the mandatory set ----
+  const missing = MANDATORY_IDS.filter((id) => !executed.has(id));
+  const unexpected = [...executed].filter((id) => !MANDATORY_IDS.includes(id));
+  if (missing.length || unexpected.length) {
+    throw new Error(`numeric corpus: executed id set != mandatory set (missing=[${missing}], unexpected=[${unexpected}])`);
+  }
+  return { checks: executed.size, mandatory: MANDATORY_IDS.length, vectors: vectors.length, accepted: accepted.length, rejected: rejected.length };
 }
