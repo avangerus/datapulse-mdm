@@ -3,6 +3,7 @@ package io.datapulse.application.config;
 import io.datapulse.delivery.api.OutboxReadPort;
 import io.datapulse.persistence.api.AtomicMutationStore;
 import io.datapulse.persistence.api.ChangeReadPort;
+import io.datapulse.persistence.api.DeliveryReadPort;
 import io.datapulse.persistence.api.IngestionReadPort;
 import io.datapulse.persistence.api.MasterDataReadPort;
 import io.datapulse.persistence.api.ApprovalReadPort;
@@ -56,6 +57,11 @@ public class PersistenceConfig {
     @Bean
     ChangeReadPort changeReadPort(Persistence persistence) {
         return persistence.changes();
+    }
+
+    @Bean
+    DeliveryReadPort deliveryReadPort(Persistence persistence) {
+        return persistence.delivery();
     }
 
     @Bean

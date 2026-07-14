@@ -1,0 +1,88 @@
+package io.datapulse.application.service;
+
+import io.datapulse.kernel.CommandContext;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import org.springframework.stereotype.Service;
+
+/**
+ * Command side of Consumer Delivery. Every method routes through the {@link CommandGateway}
+ * to a postgres-owned SECURITY DEFINER function (V0024) that asserts the caller identity and
+ * is idempotent by the request's Idempotency-Key. Nullable arguments are OMITTED from the
+ * payload (the gateway's {@code Map.copyOf} rejects null values); an absent key binds to SQL
+ * NULL, which each function coalesces to its documented default.
+ */
+@Service
+public class DeliveryService {
+
+    private final CommandGateway gateway;
+
+    public DeliveryService(CommandGateway gateway) {
+        this.gateway = gateway;
+    }
+
+    public UUID registerConsumer(CommandContext context, UUID idempotencyKey, String iss, String sub, String azp, String displayName) {
+        var payload = new HashMap<String, Object>();
+        payload.put("iss", iss);
+        payload.put("sub", sub);
+        putIfPresent(payload, "azp", azp);
+        payload.put("displayName", displayName);
+        return gateway.execute(new CommandGateway.Command(context, "register-consumer", "delivery-consumer",
+                UUID.randomUUID(), "delivery-consumer.registered.v1", idempotencyKey, 0, "register consumer", payload));
+    }
+
+    public UUID rebindConsumer(CommandContext context, UUID idempotencyKey, UUID consumerId, String iss, String sub, String azp) {
+        var payload = new HashMap<String, Object>();
+        payload.put("consumerId", consumerId);
+        payload.put("iss", iss);
+        payload.put("sub", sub);
+        putIfPresent(payload, "azp", azp);
+        return gateway.execute(new CommandGateway.Command(context, "rebind-consumer", "delivery-consumer",
+                consumerId, "delivery-consumer.rebound.v1", idempotencyKey, 0, "rebind consumer identity", payload));
+    }
+
+    public UUID registerSubscription(CommandContext context, UUID idempotencyKey, UUID consumerId, String entityType,
+                                     Integer targetFreshnessSeconds, List<String> fieldAllowlist) {
+        var payload = new HashMap<String, Object>();
+        payload.put("consumerId", consumerId);
+        payload.put("entityType", entityType);
+        putIfPresent(payload, "targetFreshnessSeconds", targetFreshnessSeconds);
+        putIfPresent(payload, "fieldAllowlist", fieldAllowlist);
+        return gateway.execute(new CommandGateway.Command(context, "register-subscription", "delivery-subscription",
+                consumerId, "delivery-subscription.registered.v1", idempotencyKey, 0, "register subscription", payload));
+    }
+
+    public UUID setProjection(CommandContext context, UUID idempotencyKey, UUID subscriptionId, List<String> fieldAllowlist, Integer contractRevision) {
+        var payload = new HashMap<String, Object>();
+        payload.put("subscriptionId", subscriptionId);
+        putIfPresent(payload, "fieldAllowlist", fieldAllowlist);
+        putIfPresent(payload, "contractRevision", contractRevision);
+        return gateway.execute(new CommandGateway.Command(context, "set-projection", "delivery-subscription",
+                subscriptionId, "delivery-projection.revised.v1", idempotencyKey, 0, "set projection", payload));
+    }
+
+    public UUID withdrawMaster(CommandContext context, UUID idempotencyKey, UUID masterEntityId, String reason) {
+        var payload = new HashMap<String, Object>();
+        payload.put("masterEntityId", masterEntityId);
+        payload.put("reason", reason);
+        return gateway.execute(new CommandGateway.Command(context, "withdraw-master", "master-entity",
+                masterEntityId, "master.withdrawn.v1", idempotencyKey, 0, reason, payload));
+    }
+
+    public UUID buildSnapshot(CommandContext context, UUID idempotencyKey, UUID consumerId, UUID subscriptionId, Integer pageSize) {
+        var payload = new HashMap<String, Object>();
+        payload.put("consumerId", consumerId);
+        payload.put("subscriptionId", subscriptionId);
+        putIfPresent(payload, "pageSize", pageSize);
+        return gateway.execute(new CommandGateway.Command(context, "build-delivery-snapshot", "delivery-snapshot",
+                subscriptionId, "delivery-snapshot.built.v1", idempotencyKey, 0, "build consumer snapshot", payload));
+    }
+
+    private static void putIfPresent(Map<String, Object> payload, String key, Object value) {
+        if (value != null) {
+            payload.put(key, value);
+        }
+    }
+}

@@ -1,0 +1,300 @@
+package io.datapulse.application.web;
+
+import com.fasterxml.jackson.annotation.JsonInclude;
+import io.datapulse.application.service.DeliveryService;
+import io.datapulse.kernel.TenantId;
+import io.datapulse.persistence.api.DeliveryReadPort;
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.Min;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Pattern;
+import jakarta.validation.constraints.Size;
+import java.net.URI;
+import java.time.Instant;
+import java.util.List;
+import java.util.UUID;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
+import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.security.oauth2.jwt.Jwt;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.server.ResponseStatusException;
+
+/**
+ * Consumer Delivery HTTP surface (V0024). Three contours:
+ *   - delivery-admin (SCOPE_mdm:delivery-admin): register consumers/subscriptions/projections;
+ *     it grants NO publication or withdrawal authority.
+ *   - publication (SCOPE_mdm:steward): withdraw a master from the public set — the same authority
+ *     that publishes, which a delivery-admin token does not hold.
+ *   - consume (SCOPE_mdm:consume): a registered consumer builds and reads ONLY its own snapshots.
+ * The consumer identity is the verified JWT (iss, sub) pair; username/client_id/aud are not authority.
+ * GET never creates a snapshot; only POST triggers a build.
+ */
+@RestController
+@RequestMapping("/api/v1/delivery")
+public class DeliveryController {
+
+    private static final String ENTITY_TYPE = "^[a-z][a-z0-9-]{1,62}$";
+
+    private final DeliveryService delivery;
+    private final DeliveryReadPort reads;
+    private final RequestContexts requestContexts;
+
+    public DeliveryController(DeliveryService delivery, DeliveryReadPort reads, RequestContexts requestContexts) {
+        this.delivery = delivery;
+        this.reads = reads;
+        this.requestContexts = requestContexts;
+    }
+
+    // ------------------------------------------------------------------ admin
+
+    @GetMapping("/consumers")
+    @PreAuthorize("hasAuthority('SCOPE_mdm:delivery-admin')")
+    public List<ConsumerResponse> listConsumers(@AuthenticationPrincipal Jwt jwt) {
+        var tenant = requestContexts.tenantOf(jwt);
+        return reads.listConsumers(tenant).stream().map(DeliveryController::toConsumer).toList();
+    }
+
+    @PostMapping("/consumers")
+    @PreAuthorize("hasAuthority('SCOPE_mdm:delivery-admin')")
+    public ResponseEntity<AcceptedCommand> registerConsumer(
+            @AuthenticationPrincipal Jwt jwt,
+            @RequestHeader("Idempotency-Key") UUID idempotencyKey,
+            @RequestHeader("X-Correlation-Id") UUID correlationId,
+            @Valid @RequestBody RegisterConsumerBody body
+    ) {
+        var context = requestContexts.commandContext(jwt, correlationId);
+        var id = delivery.registerConsumer(context, idempotencyKey, body.iss(), body.sub(), body.azp(), body.displayName());
+        return ResponseEntity.accepted().body(new AcceptedCommand(id, "accepted"));
+    }
+
+    @PostMapping("/consumers/{consumerId}/rebind")
+    @PreAuthorize("hasAuthority('SCOPE_mdm:delivery-admin')")
+    public ResponseEntity<AcceptedCommand> rebindConsumer(
+            @AuthenticationPrincipal Jwt jwt,
+            @RequestHeader("Idempotency-Key") UUID idempotencyKey,
+            @RequestHeader("X-Correlation-Id") UUID correlationId,
+            @PathVariable UUID consumerId,
+            @Valid @RequestBody RebindConsumerBody body
+    ) {
+        var context = requestContexts.commandContext(jwt, correlationId);
+        var id = delivery.rebindConsumer(context, idempotencyKey, consumerId, body.iss(), body.sub(), body.azp());
+        return ResponseEntity.accepted().body(new AcceptedCommand(id, "accepted"));
+    }
+
+    @PostMapping("/consumers/{consumerId}/subscriptions")
+    @PreAuthorize("hasAuthority('SCOPE_mdm:delivery-admin')")
+    public ResponseEntity<AcceptedCommand> registerSubscription(
+            @AuthenticationPrincipal Jwt jwt,
+            @RequestHeader("Idempotency-Key") UUID idempotencyKey,
+            @RequestHeader("X-Correlation-Id") UUID correlationId,
+            @PathVariable UUID consumerId,
+            @Valid @RequestBody RegisterSubscriptionBody body
+    ) {
+        var context = requestContexts.commandContext(jwt, correlationId);
+        var id = delivery.registerSubscription(context, idempotencyKey, consumerId, body.entityType(),
+                body.targetFreshnessSeconds(), body.fieldAllowlist());
+        return ResponseEntity.accepted().body(new AcceptedCommand(id, "accepted"));
+    }
+
+    @PostMapping("/subscriptions/{subscriptionId}/projection")
+    @PreAuthorize("hasAuthority('SCOPE_mdm:delivery-admin')")
+    public ResponseEntity<AcceptedCommand> setProjection(
+            @AuthenticationPrincipal Jwt jwt,
+            @RequestHeader("Idempotency-Key") UUID idempotencyKey,
+            @RequestHeader("X-Correlation-Id") UUID correlationId,
+            @PathVariable UUID subscriptionId,
+            @Valid @RequestBody SetProjectionBody body
+    ) {
+        var context = requestContexts.commandContext(jwt, correlationId);
+        var id = delivery.setProjection(context, idempotencyKey, subscriptionId, body.fieldAllowlist(), body.contractRevision());
+        return ResponseEntity.accepted().body(new AcceptedCommand(id, "accepted"));
+    }
+
+    // ------------------------------------------------------------ publication
+
+    @PostMapping("/masters/{masterEntityId}/withdraw")
+    @PreAuthorize("hasAuthority('SCOPE_mdm:steward')")
+    public ResponseEntity<AcceptedCommand> withdrawMaster(
+            @AuthenticationPrincipal Jwt jwt,
+            @RequestHeader("Idempotency-Key") UUID idempotencyKey,
+            @RequestHeader("X-Correlation-Id") UUID correlationId,
+            @PathVariable UUID masterEntityId,
+            @Valid @RequestBody ReasonBody body
+    ) {
+        var context = requestContexts.commandContext(jwt, correlationId);
+        var id = delivery.withdrawMaster(context, idempotencyKey, masterEntityId, body.reason());
+        return ResponseEntity.accepted().body(new AcceptedCommand(id, "accepted"));
+    }
+
+    // --------------------------------------------------------------- consume
+
+    @GetMapping("/subscriptions")
+    @PreAuthorize("hasAuthority('SCOPE_mdm:consume')")
+    public List<SubscriptionResponse> mySubscriptions(@AuthenticationPrincipal Jwt jwt) {
+        var tenant = requestContexts.tenantOf(jwt);
+        var consumerId = resolveConsumer(jwt, tenant);
+        return reads.subscriptionsForConsumer(tenant, consumerId).stream().map(DeliveryController::toSubscription).toList();
+    }
+
+    @PostMapping("/subscriptions/{subscriptionId}/snapshots")
+    @PreAuthorize("hasAuthority('SCOPE_mdm:consume')")
+    public ResponseEntity<AcceptedCommand> buildSnapshot(
+            @AuthenticationPrincipal Jwt jwt,
+            @RequestHeader("Idempotency-Key") UUID idempotencyKey,
+            @RequestHeader("X-Correlation-Id") UUID correlationId,
+            @PathVariable UUID subscriptionId,
+            @Valid @RequestBody(required = false) BuildSnapshotBody body
+    ) {
+        var tenant = requestContexts.tenantOf(jwt);
+        var consumerId = resolveConsumer(jwt, tenant);
+        reads.subscriptionForConsumer(tenant, consumerId, subscriptionId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Subscription not found for this consumer"));
+        var context = requestContexts.commandContext(jwt, correlationId);
+        var pageSize = body == null ? null : body.pageSize();
+        var snapshotId = delivery.buildSnapshot(context, idempotencyKey, consumerId, subscriptionId, pageSize);
+        return ResponseEntity.accepted()
+                .location(URI.create("/api/v1/delivery/snapshots/" + snapshotId))
+                .body(new AcceptedCommand(snapshotId, "accepted"));
+    }
+
+    @GetMapping("/subscriptions/{subscriptionId}/snapshots/current")
+    @PreAuthorize("hasAuthority('SCOPE_mdm:consume')")
+    public SnapshotManifest currentSnapshot(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID subscriptionId) {
+        var tenant = requestContexts.tenantOf(jwt);
+        var consumerId = resolveConsumer(jwt, tenant);
+        var view = reads.currentSnapshot(tenant, consumerId, subscriptionId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "No ready snapshot for this subscription"));
+        return manifest(tenant, consumerId, view);
+    }
+
+    @GetMapping("/snapshots/{snapshotId}")
+    @PreAuthorize("hasAuthority('SCOPE_mdm:consume')")
+    public SnapshotManifest getSnapshot(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID snapshotId) {
+        var tenant = requestContexts.tenantOf(jwt);
+        var consumerId = resolveConsumer(jwt, tenant);
+        var view = reads.snapshot(tenant, consumerId, snapshotId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Snapshot not found"));
+        return manifest(tenant, consumerId, view);
+    }
+
+    @GetMapping("/snapshots/{snapshotId}/parts/{partNumber}")
+    @PreAuthorize("hasAuthority('SCOPE_mdm:consume')")
+    public ResponseEntity<byte[]> downloadPart(
+            @AuthenticationPrincipal Jwt jwt,
+            @PathVariable UUID snapshotId,
+            @PathVariable int partNumber
+    ) {
+        var tenant = requestContexts.tenantOf(jwt);
+        var consumerId = resolveConsumer(jwt, tenant);
+        var part = reads.partBytes(tenant, consumerId, snapshotId, partNumber)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Part not found"));
+        return ResponseEntity.ok()
+                .header("X-Content-SHA256", part.sha256())
+                .contentType(MediaType.parseMediaType(part.mediaType()))
+                .body(part.content());
+    }
+
+    // --------------------------------------------------------------- helpers
+
+    private UUID resolveConsumer(Jwt jwt, TenantId tenant) {
+        var iss = jwt.getIssuer() != null ? jwt.getIssuer().toString() : jwt.getClaimAsString("iss");
+        var sub = jwt.getSubject();
+        if (iss == null || iss.isBlank() || sub == null || sub.isBlank()) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Token is missing issuer or subject");
+        }
+        return reads.consumerByIdentity(tenant, iss, sub)
+                .filter(DeliveryReadPort.ConsumerView::active)
+                .map(DeliveryReadPort.ConsumerView::consumerId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.FORBIDDEN, "Caller is not a registered active consumer"));
+    }
+
+    private SnapshotManifest manifest(TenantId tenant, UUID consumerId, DeliveryReadPort.SnapshotView view) {
+        var parts = reads.parts(tenant, consumerId, view.snapshotId()).stream()
+                .map(p -> new PartInfo(p.partNumber(), p.itemCount(), p.byteCount(), p.sha256()))
+                .toList();
+        return new SnapshotManifest(view.snapshotId(), view.subscriptionId(), view.state(), view.generation(),
+                view.cutAt(), view.itemCount(), view.partCount(), view.byteCount(), view.streamSha256(),
+                view.projectionRevision(), view.contractRevision(), view.entityType(), view.mediaType(),
+                view.finalizedAt(), parts);
+    }
+
+    private static ConsumerResponse toConsumer(DeliveryReadPort.ConsumerView v) {
+        return new ConsumerResponse(v.consumerId(), v.iss(), v.sub(), v.displayName(), v.active());
+    }
+
+    private static SubscriptionResponse toSubscription(DeliveryReadPort.SubscriptionView v) {
+        return new SubscriptionResponse(v.subscriptionId(), v.consumerId(), v.entityType(), v.active(),
+                v.targetFreshnessSeconds(), v.projectionRevision(), v.contractRevision());
+    }
+
+    // ---------------------------------------------------------------- bodies
+
+    public record RegisterConsumerBody(
+            @NotBlank @Size(max = 512) String iss,
+            @NotBlank @Size(max = 255) String sub,
+            @Size(max = 255) String azp,
+            @NotBlank @Size(min = 1, max = 255) String displayName
+    ) {
+    }
+
+    public record RebindConsumerBody(
+            @NotBlank @Size(max = 512) String iss,
+            @NotBlank @Size(max = 255) String sub,
+            @Size(max = 255) String azp
+    ) {
+    }
+
+    public record RegisterSubscriptionBody(
+            @NotBlank @Pattern(regexp = ENTITY_TYPE) String entityType,
+            @Min(1) Integer targetFreshnessSeconds,
+            List<@NotBlank @Size(max = 255) String> fieldAllowlist
+    ) {
+    }
+
+    public record SetProjectionBody(
+            List<@NotBlank @Size(max = 255) String> fieldAllowlist,
+            @Min(1) Integer contractRevision
+    ) {
+    }
+
+    public record ReasonBody(@NotBlank @Size(min = 3, max = 2000) String reason) {
+    }
+
+    public record BuildSnapshotBody(@Min(1) Integer pageSize) {
+    }
+
+    // -------------------------------------------------------------- responses
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public record ConsumerResponse(UUID consumerId, String iss, String sub, String displayName, boolean active) {
+    }
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public record SubscriptionResponse(
+            UUID subscriptionId, UUID consumerId, String entityType, boolean active,
+            int targetFreshnessSeconds, int projectionRevision, int contractRevision
+    ) {
+    }
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public record PartInfo(int partNumber, int itemCount, long byteCount, String sha256) {
+    }
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public record SnapshotManifest(
+            UUID snapshotId, UUID subscriptionId, String state, long generation, Instant cutAt,
+            long itemCount, int partCount, long byteCount, String streamSha256,
+            int projectionRevision, int contractRevision, String entityType, String mediaType,
+            Instant finalizedAt, List<PartInfo> parts
+    ) {
+    }
+}
