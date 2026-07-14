@@ -324,13 +324,13 @@ async function main() {
   // both local full-gate and CI fail loud — on a missing/tampered vector set, an unexpected 202/4xx, a wrong
   // rejection category, a missing or rounded read-back, a side effect for a rejected value, or an executed-id
   // set that differs from the mandatory set.
-  const postRaw = async (path, rawBody) => {
+  const postRaw = async (path, rawBody, { correlationId, idempotencyKey }) => {
     const response = await fetch(`${baseUrl}/api/v1${path}`, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${ingestToken}`,
-        "X-Correlation-Id": randomUUID(),
-        "Idempotency-Key": randomUUID(),
+        "X-Correlation-Id": correlationId,
+        "Idempotency-Key": idempotencyKey,
         "Content-Type": "application/json",
       },
       body: rawBody,
@@ -338,7 +338,7 @@ async function main() {
     const text = await response.text();
     return { status: response.status, body: text === "" ? null : JSON.parse(text) };
   };
-  const numeric = await runNumericBoundaryCorpus({ root, postRaw, dbQuery, runId: randomUUID().slice(0, 8) });
+  const numeric = await runNumericBoundaryCorpus({ root, postRaw, dbQuery, tenantId, runId: randomUUID().slice(0, 8) });
   step("numeric-fidelity",
     `HTTP→Jackson→PostgreSQL numeric corpus: ${numeric.checks} checks over ${numeric.vectors} golden vectors (both axes, exact categories, live read-back)`);
 

@@ -36,24 +36,30 @@ node tools/proposed/verify-bundle.mjs 1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b
 грязное дерево — exit-код ненулевой; установка ДОЛЖНА быть отменена, а набор —
 пере-ревьюирован, прежде чем копировать файлы ниже.
 
-## Как применить — ОДНА операция из ПЯТИ файлов
+## Как применить — ОДНА проверяемая операция (атомарная, с откатом)
 
-Установка атомарна: `settings.json`, `pre-tool.mjs`, `full-gate.mjs`, `quality-gate.mjs`
-и (с P3-I2-R8) `e2e-phase1.mjs` копируются вместе (`verify-bundle.mjs` и сам `README.md`
-остаются в `tools/proposed/` — это инструменты ревью/установки, а не часть активного
-гейта). Копирование только части оставляет гейт `HOOK_INTEGRITY` (и, с аудита-5,
-`MANDATORY_STAGES`; с R8 — `NUMERIC_BOUNDARY`) красным — это намеренный tripwire (см. ниже).
-
-Вручную, вне Claude Code (или из терминала, не управляемого хуками):
+Раньше здесь была последовательность `copy`-команд. Она **не атомарна**: прерывание между
+копированиями оставляет активный гейт в полу-установленном состоянии. P3-I2-R9 заменяет её
+одной **fail-closed** операцией. Вручную, вне Claude Code (скрипт пишет замороженные цели —
+терминал не должен управляться хуками):
 
 ```
-node tools\proposed\verify-bundle.mjs <reviewed-HEAD-sha>
-copy tools\proposed\settings.json    .claude\settings.json
-copy tools\proposed\pre-tool.mjs     .claude\hooks\pre-tool.mjs
-copy tools\proposed\full-gate.mjs    tools\full-gate.mjs
-copy tools\proposed\quality-gate.mjs tools\quality-gate.mjs
-copy tools\proposed\e2e-phase1.mjs   tools\e2e-phase1.mjs
+node tools\proposed\install-bundle.mjs <reviewed-HEAD-sha>
 ```
+
+`install-bundle.mjs` выполняет всё как единицу и откатывает при любой ошибке:
+
+1. **verify** — запускает `verify-bundle.mjs <sha>` (reviewed-commit == HEAD, чистое дерево,
+   sha манифеста). При неудаче НИЧЕГО не трогает.
+2. **backup** — копирует все пять активных целей в свежий каталог резервных копий.
+3. **install** — копирует все пять `tools/proposed/*` поверх активных целей.
+4. **post-verify** — запускает свежеустановленный `tools/quality-gate.mjs`; он обязан выйти 0
+   (все гейты зелёные, включая `HOOK_INTEGRITY` / `MANDATORY_STAGES` / `NUMERIC_BOUNDARY`).
+5. **rollback** — если install или post-verify упал (или что-то бросило исключение), КАЖДАЯ
+   цель восстанавливается из резервной копии. Прерванная установка не оставляет полу-гейта.
+
+После успеха — `node tools/full-gate.mjs` для полного доказательства обязательных стадий,
+затем закоммитить установленные файлы.
 
 | Файл-источник (`tools/proposed/…`) | Заменяет (активный путь) |
 |---|---|
@@ -62,11 +68,10 @@ copy tools\proposed\e2e-phase1.mjs   tools\e2e-phase1.mjs
 | `full-gate.mjs` | `tools/full-gate.mjs` |
 | `quality-gate.mjs` | `tools/quality-gate.mjs` |
 | `e2e-phase1.mjs` | `tools/e2e-phase1.mjs` |
-| `verify-bundle.mjs`, `README.md` | не копируются — вспомогательные, для ревью/установки |
+| `install-bundle.mjs`, `verify-bundle.mjs`, `README.md` | не копируются — вспомогательные, для установки/ревью |
 
-Затем `node tools/quality-gate.mjs` — все гейты, включая `HOOK_INTEGRITY` и
-`MANDATORY_STAGES`, должны остаться зелёными (проверено копированием набора в отдельный
-checkout: единственный красный гейт — `GIT`, из-за отсутствия `.git` в scratch-каталоге).
+Проверено копированием набора в отдельный disposable worktree: `node tools/quality-gate.mjs`
+даёт все гейты зелёными; единственный красный — `GIT` (в worktree `.git` — файл, не каталог).
 
 ### Почему нужен именно ЧЕТвёртый файл (`quality-gate.mjs`)
 

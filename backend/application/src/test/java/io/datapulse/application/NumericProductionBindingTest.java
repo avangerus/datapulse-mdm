@@ -127,28 +127,73 @@ final class NumericProductionBindingTest {
     }
 
     /**
-     * The second axis of the public numeric domain: significant-digit / token length. The production parser
-     * (Jackson {@code StreamReadConstraints.maxNumberLength}, default 1000) caps a single number literal at
-     * 1000 characters, BEFORE any value exists and before {@link JsonValueDomain} runs. A 1000-character token
-     * is accepted (and storable); 1001 is rejected by the parser itself — a genuinely different rejection
-     * category from the magnitude domain check. This anchors the honest two-axis contract in a test against
-     * the REAL wired mapper, so a silent change to the parser limit turns this red.
+     * The second axis of the public numeric domain: the production parser (Jackson
+     * {@code StreamReadConstraints.maxNumberLength}, default 1000) caps the total number of DIGIT characters in
+     * one number literal — integer + fraction + exponent digits combined — at 1000, BEFORE any value exists and
+     * before {@link JsonValueDomain} runs. The sign, the decimal point, {@code e}/{@code E} and the exponent
+     * sign are NOT counted. This is neither "1000 significant digits" nor "1000 characters": the three
+     * differentiating cases below distinguish digit-counting from character-counting, and prove the parser (not
+     * the numeric validator) is the one that decides. A silent change to the parser limit turns this red.
      */
     @Test
-    void productionParserCapsNumberTokenLengthBeforeTheDomainCheck() {
+    void productionParserCountsDigitsNotCharacters() {
         runner.run(context -> {
             var mapper = context.getBean(ObjectMapper.class);
-            var inside = mapper.readValue("{\"v\":" + "9".repeat(1000) + "}", Object.class);
-            assertEquals("BigInteger", ((Map<?, ?>) inside).get("v").getClass().getSimpleName(),
-                    "a 1000-digit integer must deserialize losslessly to BigInteger");
-            assertDoesNotThrow(() -> JsonValueDomain.assertStorable(inside),
-                    "1000 significant digits is well within the PostgreSQL numeric magnitude");
-            var ex = assertThrows(StreamConstraintsException.class,
+            java.util.function.Function<Object, String> digits =
+                    value -> ((Map<?, ?>) value).get("v").getClass().getSimpleName();
+
+            // Baseline: 1000 digits accepted (BigInteger, storable), 1001 rejected by the parser.
+            var thousand = mapper.readValue("{\"v\":" + "9".repeat(1000) + "}", Object.class);
+            assertEquals("BigInteger", digits.apply(thousand), "1000 digits must deserialize losslessly to BigInteger");
+            assertDoesNotThrow(() -> JsonValueDomain.assertStorable(thousand));
+            var over = assertThrows(StreamConstraintsException.class,
                     () -> mapper.readValue("{\"v\":" + "9".repeat(1001) + "}", Object.class),
-                    "1001 characters must be rejected by the parser, not reach the value/domain layer");
+                    "1001 digits must be rejected by the parser, not reach the value/domain layer");
             org.junit.jupiter.api.Assertions.assertTrue(
-                    ex.getMessage().contains("maxNumberLength") || ex.getMessage().contains("Number value length"),
-                    "expected a maxNumberLength constraint message, got: " + ex.getMessage());
+                    over.getMessage().contains("maxNumberLength") || over.getMessage().contains("Number value length"),
+                    "expected a maxNumberLength constraint message, got: " + over.getMessage());
+
+            // (1) minus + 1000 digits ACCEPTED — the sign is not counted (character count would be 1001).
+            var signed = mapper.readValue("{\"v\":-" + "9".repeat(1000) + "}", Object.class);
+            assertEquals("BigInteger", digits.apply(signed), "minus + 1000 digits must be accepted (sign not counted)");
+
+            // (2) 999 digits + e1 ACCEPTED — 999 mantissa + 1 exponent digit = 1000; 'e' is not counted.
+            var withExp = mapper.readValue("{\"v\":" + "9".repeat(999) + "e1}", Object.class);
+            assertEquals("BigDecimal", digits.apply(withExp), "999 digits + e1 must be accepted (999 + 1 exponent digit = 1000)");
+
+            // (3) 1000 digits + e0 REJECTED — 1000 mantissa + 1 exponent digit = 1001 digits (over the limit).
+            var overExp = assertThrows(StreamConstraintsException.class,
+                    () -> mapper.readValue("{\"v\":" + "9".repeat(1000) + "e0}", Object.class),
+                    "1000 digits + e0 must be rejected: the exponent digit counts (1000 + 1 = 1001)");
+            org.junit.jupiter.api.Assertions.assertTrue(
+                    overExp.getMessage().contains("maxNumberLength") || overExp.getMessage().contains("Number value length"),
+                    "expected a maxNumberLength constraint message, got: " + overExp.getMessage());
+        });
+    }
+
+    /**
+     * Independent, code-pinned anchor for the {@code high-precision} vector. The file self-consistency checks
+     * (sha == sha(canonical), canonical == CanonicalJson(parsed)) all pass under a COORDINATED edit that
+     * rewrites raw + canonical + sha + readback to be mutually consistent for a different number. These literals
+     * live in a separate, separately-protected file that runs in the mandatory backend gate, so such a
+     * coordinated tamper of tools/numeric-golden-vectors.json is caught here.
+     */
+    @Test
+    void highPrecisionVectorMatchesTheCodePinnedAnchor() {
+        var pinnedRaw = "{\"v\":0.12345678901234567890123456789}";
+        var pinnedCanonical = "{\"v\":0.12345678901234567890123456789}";
+        var pinnedSha = "22e28b69aa30f803efd7b1cb3afb7124f11b1fd1d42f63e5b6045e28c42e5565";
+        // The pinned sha is the real SHA-256 of the pinned canonical, independent of the vectors file.
+        assertEquals(pinnedSha, Digests.sha256Hex(pinnedCanonical));
+        runner.run(context -> {
+            var mapper = context.getBean(ObjectMapper.class);
+            var hp = loadVectors(mapper).stream()
+                    .filter((v) -> "high-precision".equals(v.get("id")))
+                    .findFirst()
+                    .orElseThrow(() -> new IllegalStateException("high-precision vector is missing"));
+            assertEquals(pinnedRaw, hp.get("raw"), "high-precision raw drifted from the code-pinned anchor");
+            assertEquals(pinnedCanonical, hp.get("canonical"), "high-precision canonical drifted from the code-pinned anchor");
+            assertEquals(pinnedSha, hp.get("sha256"), "high-precision sha256 drifted from the code-pinned anchor");
         });
     }
 }

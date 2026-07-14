@@ -645,9 +645,10 @@ PostgreSQL persistence.
   эскалации владельцу оно не потребовало, потому что выбран **минимально-совместимый** семантический вариант
   без нового хранилища и без изменения контракта.
 - **Поддерживаемый числовой домен** = домен PostgreSQL `numeric`: до 131072 цифр до запятой и 16383 после.
-  В этих границах любое число сохраняется **точно**. (Уточнено в **P3-I2-R8**: домен двухосный — magnitude
-  ≤131072/16383 задаёт numeric-validator, а число **значащих цифр** одного литерала ограничено парсером
-  Jackson `maxNumberLength` = 1000; см. раздел R8.)
+  В этих границах любое число сохраняется **точно**. (Уточнено в **P3-I2-R8**, скорректировано в **R9**: домен
+  двухосный — magnitude ≤131072/16383 задаёт numeric-validator, а **суммарное число цифровых символов** одного
+  литерала — цифры целой части + дробной + экспоненты — ограничено парсером Jackson `maxNumberLength` = 1000
+  (знак, десятичная точка, `e`/`E` и знак экспоненты **не** считаются); см. разделы R8/R9.)
 - **Корень**: Spring Boot 4 использует Jackson 3; `@RequestBody Map<String,Object>` по умолчанию
   десериализовал JSON-float в `Double` (потеря точности), а `CanonicalJson` направлял `Double` **и**
   `BigInteger` через `doubleValue()`. Тот же `CanonicalJson.write` формирует и checksum, и сохраняемый
@@ -783,14 +784,16 @@ fractional boundary компактной экспонентой, но не ре�
 - **magnitude** — ≤131072 цифр до точки и ≤16383 после (PostgreSQL numeric); решает numeric-validator
   `JsonValueDomain`. Достижимо в компактном токене экспонентой (`9e131071` = 131072-значное по модулю,
   принимается и хранится точно; `9e131072` → отклонено numeric-validator);
-- **значащие цифры** — ≤1000 символов одного числового литерала (Jackson `maxNumberLength`); решает **парсер**
-  до значения и до домена — это **отдельный класс отказа**.
+- **число цифровых символов** — ≤1000 цифр в одном числовом литерале (Jackson `maxNumberLength`); считаются
+  цифры целой части + дробной + экспоненты, а знак, десятичная точка, `e`/`E` и знак экспоненты **не**
+  считаются; решает **парсер** до значения и до домена — это **отдельный класс отказа**. (Формулировка «1000
+  значащих цифр»/«литерал ≤1000 символов» из первой редакции R8 была неточной — исправлено в **R9**.)
 
 Предел PostgreSQL **не** приравнивается к пределу публичного API. Поскольку честный домен уменьшает ранее
 заявленный (буквальные 131072 значащих цифры недостижимы), решение эскалировано владельцу с 3 вариантами
-(A: принять дефолт 1000 значащих цифр; B: поднять `maxNumberLength` до PG-max ценой снятия DoS-защиты и
+(A: принять дефолт 1000 цифровых символов; B: поднять `maxNumberLength` до PG-max ценой снятия DoS-защиты и
 суперлинейного CPU/mem; C: умеренный предел). **Выбран A**: сохраняется штатная защита Jackson, нулевой новый
-resource-risk, фактически обратная совместимость; для MDM 1000 значащих цифр — колоссальный запас. Parser и
+resource-risk, фактически обратная совместимость; для MDM 1000 цифровых символов — колоссальный запас. Parser и
 константы `JsonValueDomain` (131072/16383) **не меняются**; синхронизированы документация, сообщения и corpus.
 
 ### Реальные boundary-векторы и точные категории (не «любой 4xx»)
@@ -815,10 +818,10 @@ significant-digits 1000/1001 цифр; плюс `-0`/`0`/`1`/`1.0`, trailing-zer
 дублированный, переименованный или лишний ID делает gate красным. Accept/reject-исход зафиксирован на каждый ID.
 
 ### Production binding (двухосность в тесте)
-`NumericProductionBindingTest` дополнен `productionParserCapsNumberTokenLengthBeforeTheDomainCheck`: на **wired**
-production ObjectMapper 1000-значный литерал → `BigInteger` (storable), 1001-значный → `StreamConstraintsException`
-с `maxNumberLength`. `JsonValueDomainTest` дополнен точными magnitude-границами (`9e131071`/`9e131072`,
-`1E-16383`/`1E-16384`).
+`NumericProductionBindingTest` дополнен production-binding-тестом (в R9 уточнён до
+`productionParserCountsDigitsNotCharacters`): на **wired** production ObjectMapper 1000-значный литерал →
+`BigInteger` (storable), 1001-значный → `StreamConstraintsException` с `maxNumberLength`. `JsonValueDomainTest`
+дополнен точными magnitude-границами (`9e131071`/`9e131072`, `1E-16383`/`1E-16384`).
 
 ### Обязательность и механическая защита (proposed bundle → WAITING FOR HUMAN INSTALL)
 Corpus (`tools/numeric-boundary-corpus.mjs`) и его независимые векторы (`tools/numeric-golden-vectors.json`) —
@@ -839,6 +842,61 @@ bundle) — **ALL QUALITY GATES PASSED**. V0001–V0023 byte-identical; ни о�
 gate FAIL; полный gate → PASS) — обязательный человеческий шаг после установки. Статус до установки:
 **WAITING FOR HUMAN INSTALL**; после установки и полного прогона: **READY FOR REVIEW**. Отдельный
 remediation-коммит поверх 85cec32, без push.
+
+## P3-I2-R9 — коррекция независимого REJECT d230239 (Вариант A остаётся; поверх d230239)
+
+Два независимых ревьюера отклонили d230239. Вариант A и константы (Jackson `maxNumberLength`=1000,
+`JsonValueDomain` 131072/16383) **не меняются** — исправлены неточность контракта, неполнота доказательств и
+ложно-зелёные гейты. Пять блокеров закрыты, каждый с различающей negative-пробой.
+
+### Блокер 1 — честный контракт парсера + различающие wired-тесты
+Эмпирически подтверждено на **production** ObjectMapper: `maxNumberLength` считает **цифровые символы**
+(цифры целой части + дробной + экспоненты), **не** считая знак, десятичную точку, `e`/`E` и знак экспоненты.
+Формулировки «1000 значащих цифр» и «литерал ≤1000 символов» были неверны — исправлены здесь, в разделе R8 и в
+OpenAPI. `NumericProductionBindingTest.productionParserCountsDigitsNotCharacters` добавляет три
+**различающих** wired-кейса, которые прошли бы при неверном толковании: `минус + 1000 цифр` → принят
+(`BigInteger`); `999 цифр + e1` (1000 цифровых символов) → принят (`BigDecimal`); `1000 цифр + e0`
+(1001 цифровой символ) → `StreamConstraintsException`. То есть предел — по числу цифр, а не по длине строки и
+не по «значащим цифрам».
+
+### Блокер 2 — единый numeric payload contract на всех путях приёма
+В `contracts/openapi/mdm.v1.json` введён компонент `SourceFactPayload` с корректным двухосным описанием; на него
+ссылаются single (`AppendSourceRecord.payload`), bulk (наследует через тот же `AppendSourceRecord`) и atomic
+`/ingestion-batches/load` (payload записи). Один источник правды контракта payload для всех трёх операций приёма.
+
+### Блокер 3 — corpus проверяет точные tenant-scoped DB side effects
+`tools/numeric-boundary-corpus.mjs` для каждого кейса читает фактические побочные эффекты, **все** запросы
+tenant-scoped (`WHERE tenant_id = <tenant>`). Эмпирически зафиксированная модель: accepted single →
+`source_record`=1, `version`=1, `rejection`=0, `receipt`=1, `audit`≥1, `outbox`≥1; rejected single (с
+**корректным** checksum, поэтому отклонить может только numeric-validator) → все нули; bulk с одной плохой
+записью → good `sr`/`ver`=1, для плохой `rejection`=1 (**разрешённый** rejection-эффект, а не нулевой),
+`receipt`=0, batch-delta=0; atomic-exact → batch-delta=+1, `receipt`=1; atomic-rollback → обе записи без
+эффектов, batch-delta=0. Проверяется именно допустимый rejection-эффект bulk, а не «нулевые side effects».
+
+### Блокер 4 — устранён ложно-зелёный гейт (три negative-пробы, все красные)
+`quality-gate.mjs` получил string-aware `stripComments`, применённый там, где закомментированный вызов маскировал
+защиту: (a) `// runNumericBoundaryCorpus();` в e2e → `NUMERIC_BOUNDARY` **красный**; (b) удаление защиты
+corpus/векторов в `pre-tool.mjs` при сохранённых комментах-упоминаниях → `HOOK_INTEGRITY` **красный**;
+(c) координированная самосогласованная подмена raw/canonical/readback/sha high-precision вектора (файл проходит
+собственные self-consistency проверки) → ловится **только** code-pinned якорем
+`NumericProductionBindingTest.highPrecisionVectorMatchesTheCodePinnedAnchor` (pinned sha
+`22e28b69…`) → тест **красный**. `MANDATORY_STAGES` намеренно оставлен без strip: его авторитетная гарантия —
+HMAC-квитанция рантайма, структурная проверка — лишь tripwire.
+
+### Блокер 5 — атомарная human-install операция
+`tools/proposed/install-bundle.mjs` заменяет последовательные copy-команды одной операцией:
+verify-bundle(reviewed-SHA) → backup 5 активных целей → copy proposed→active → post-verify (`quality-gate.mjs`)
+→ **rollback** всех бэкапов при любом сбое copy или незелёном post-verify. Прерванная/частичная установка
+fail-closed: активные файлы восстанавливаются, exit≠0.
+
+### Regression evidence (R9)
+`backend build` (kernel+application) — **SUCCESSFUL** (три различающих parser-кейса, magnitude-границы,
+high-precision anchor); numeric staging corpus — **PASS 25 checks over 16 golden vectors** (точные категории,
+tenant-scoped read-back и side effects); три negative-пробы блокера 4 — **все красные**; неизменённый bundle,
+установленный в одноразовом клоне, — 15/15 гейтов зелёные (включая GIT), install-bundle rollback и success
+проверены end-to-end; `full-gate` на активном (до установки) дереве — **ALL QUALITY GATES PASSED**. Ни один
+активный frozen-файл не изменён; bundle **не установлен**; `design/` не коммитится. Статус:
+**WAITING FOR HUMAN INSTALL**. Отдельный remediation-коммит поверх d230239, без push.
 
 ## Следующая итерация: P2-I4 (operations readiness)
 

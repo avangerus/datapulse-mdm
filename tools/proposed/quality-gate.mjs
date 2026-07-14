@@ -110,6 +110,33 @@ const walk = (dir) => {
 };
 const sha256 = (value) => createHash("sha256").update(value).digest("hex");
 
+// P3-I2-R9: a string-aware comment remover. Structural source checks below (a mandatory spawn target, a
+// mandatory corpus call, a protection marker) must be satisfied by real CODE, never by a comment. A naive
+// grep is fooled by `// runNumericBoundaryCorpus();` or by leaving a path only in a comment after deleting it
+// from PROTECTED_PATHS. This drops `//` line comments and `/* */` block comments while preserving string
+// literals (so a `//` inside a URL string is not mistaken for a comment). It is not a full JS parser, but every
+// protection marker it must find is a plain string literal that appears before any regex-with-quotes, so a
+// later imperfectly-scanned regex cannot hide an earlier real marker.
+function stripComments(src) {
+  let out = "";
+  let quote = null;
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i];
+    const d = src[i + 1];
+    if (quote) {
+      out += c;
+      if (c === "\\") { out += d ?? ""; i++; continue; }
+      if (c === quote) quote = null;
+      continue;
+    }
+    if (c === '"' || c === "'" || c === "`") { quote = c; out += c; continue; }
+    if (c === "/" && d === "/") { while (i < src.length && src[i] !== "\n") i++; out += "\n"; continue; }
+    if (c === "/" && d === "*") { i += 2; while (i < src.length && !(src[i] === "*" && src[i + 1] === "/")) i++; i++; continue; }
+    out += c;
+  }
+  return out;
+}
+
 function gateRepositoryShape() {
   const required = [
     "architecture/modules.json", "contracts/openapi/mdm.v1.json",
@@ -314,7 +341,9 @@ function gateGit() {
 }
 
 function gateHookIntegrity() {
-  const preTool = read(".claude/hooks/pre-tool.mjs");
+  // R9: strip comments so a marker only counts when it is real CODE (a PROTECTED_PATHS entry / name pattern),
+  // never a leftover mention in a comment after the actual protection was deleted.
+  const preTool = stripComments(read(".claude/hooks/pre-tool.mjs"));
   // The proposed pre-tool.mjs extends the frozen set with the E2E scenario, the
   // checksum tool, verify-invariants and (audit-5) the role-aware probes, so
   // require those markers too.
@@ -374,6 +403,11 @@ function gateMandatoryStagesPresent() {
   // still real subprocess targets in tools/full-gate.mjs's source. This alone
   // is NOT proof of execution — see the runtime-receipt check below — but a
   // literal deletion of the spawn call must still go red immediately.
+  // NOTE (R9): this structural check is deliberately left as-is — its authoritative guarantee is the HMAC
+  // runtime receipt below, not this source grep (which, for the probe/upgrade helpers, is satisfied by
+  // full-gate.mjs's own descriptive comments; the real calls use runTracked()). Comment-stripping is applied
+  // only to the numeric-corpus wiring and the pre-tool protection markers (gateNumericBoundaryWired /
+  // gateHookIntegrity), where a commented mention would otherwise be a genuine false PASS.
   const fullGate = read("tools/full-gate.mjs");
   const requiredSpawnTargets = ["tools/e2e-phase1.mjs", "tools/probe-runner.mjs", "tools/probe-concurrency.mjs", "tools/upgrade-probe.mjs"];
   for (const target of requiredSpawnTargets) {
@@ -446,7 +480,8 @@ function gateNumericBoundaryWired() {
   const vectors = "tools/numeric-golden-vectors.json";
   if (!existsSync(join(root, corpus))) fail("NUMERIC_BOUNDARY", `${corpus} is missing`);
   if (!existsSync(join(root, vectors))) fail("NUMERIC_BOUNDARY", `${vectors} is missing`);
-  const e2e = read("tools/e2e-phase1.mjs");
+  // R9: strip comments so a commented-out `// runNumericBoundaryCorpus();` cannot satisfy this tripwire.
+  const e2e = stripComments(read("tools/e2e-phase1.mjs"));
   // Must IMPORT the corpus from its module, and CALL it (not merely mention it in a comment).
   if (!/import\s*\{[^}]*\brunNumericBoundaryCorpus\b[^}]*\}\s*from\s*["']\.\/numeric-boundary-corpus\.mjs["']/.test(e2e)) {
     fail("NUMERIC_BOUNDARY", "tools/e2e-phase1.mjs does not import runNumericBoundaryCorpus from ./numeric-boundary-corpus.mjs");
