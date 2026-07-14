@@ -9,9 +9,12 @@
 //     exponent notation in a compact token, decided by the numeric validator (kernel JsonValueDomain).
 //   * DIGIT COUNT (production Jackson maxNumberLength, default 1000): the total number of DIGIT characters in
 //     one number literal — integer + fraction + exponent digits combined — is at most 1000. The sign, the
-//     decimal point, 'e'/'E' and the exponent sign are NOT counted (verified on the wired production mapper:
-//     -<1000 digits> and <999 digits>e1 pass; <1000 digits>e0 and <1000 digits>.5 fail). Decided by the
-//     PARSER, before the numeric validator — a DIFFERENT rejection category, honestly asserted as such.
+//     decimal point, 'e'/'E' and the exponent sign are NOT counted. This is asserted with LIVE HTTP->DB cases
+//     that isolate each rule: "0." + 999 fraction digits (=1000 digit chars) is ACCEPTED and read back exactly
+//     (the decimal point is not counted); "0." + 1000 fraction digits (=1001) is REJECTED by the parser (the
+//     fraction digits ARE counted); <999 digits> + "e+1" (=1000 digit chars) is ACCEPTED and read back exactly
+//     (the exponent sign is not counted). Decided by the PARSER, before the numeric validator — a DIFFERENT
+//     rejection category, honestly asserted as such.
 //
 // Independence (no self-oracle): the checksum sent for EVERY case — accepted AND rejected — is the sha256 of
 // the fixed canonical string (from the vectors file, or constructed here for the boundary vectors). It is
@@ -28,27 +31,62 @@
 // Exact side effects (tenant-scoped): every read-back query is scoped to the caller's tenantId. Each request
 // carries a unique correlation id, idempotency key and externalId, so side effects are asserted exactly per
 // table: source_record, source_record_version, source_record_rejection (by externalId), command_receipt (by
-// idempotency key), audit_event and outbox_event (by correlation id), and ingestion_batch (by a before/after
-// count where it applies). An accepted single append leaves source_record=1, version=1, receipt=1, audit>=1,
-// outbox>=1, rejection=0. A rejected value leaves ZERO in all of them. Bulk is NOT zero-side-effect: its
-// unsupported record leaves an ALLOWED explicit rejection row (=1) and no version; bulk writes no receipt.
-// Atomic load creates exactly one batch on success and rolls it (and everything else) back on any bad element.
+// idempotency key, AND its command_type), audit_event and outbox_event (by correlation id AND exact event
+// name), and ingestion_batch (by a before/after count). Every SINGLE request — accepted or rejected — asserts a
+// tenant/source-scoped ingestion_batch delta of exactly 0. An accepted single append leaves source_record=1,
+// version=1, receipt=1, audit>=1, outbox>=1, rejection=0. A rejected value leaves ZERO in all of them. Bulk is
+// NOT zero-side-effect and NOT receipt-free: the supported record's derived key <base>|0 carries an
+// append-source-record receipt and the unsupported record's derived key <base>|reject|1 carries a
+// reject-source-record receipt — exactly two, none under the base key or the failed append key <base>|1; the
+// correlation carries BOTH a source-record.appended and a source-record.rejected audit event and BOTH a
+// source-record.received.v1 and a source-record.rejected.v1 outbox event. Atomic load creates exactly one batch
+// on success and rolls it (and everything else) back on any bad element.
 //
 // Corpus integrity (not a count): the set of file-vector IDs must EXACTLY equal EXPECTED_FILE_IDS, and the set
 // of checks actually executed must EXACTLY equal MANDATORY_IDS. A missing, duplicated, renamed or unexpected
 // ID turns the gate red.
 //
+// Runtime-proof completion (Sol constraint: presence of a call is NOT proof it ran): when the caller supplies
+// a { receipt: { path, challenge, secret } }, this module — and ONLY after the executed id-set EXACTLY equals
+// MANDATORY_IDS — writes a completion receipt to that path binding, under an HMAC keyed by the caller's secret,
+// the protocol, the caller's fresh challenge, the sha256 digest of the WHOLE numeric-golden-vectors.json
+// bytes, the exact executed ids and their count. The caller verifies that receipt (verifyNumericReceipt below)
+// with its OWN secret before printing PASS, so a commented-out, if(false)-guarded or stubbed corpus call leaves
+// no valid receipt and fails the caller. The receipt is written by THIS module, not fabricated by the caller
+// from a returned summary.
+//
 // Consumed by tools/numeric-boundary-staging.mjs (proof against the running staging stack) and, once the
 // human installs the proposed bundle (tools/proposed/), by tools/e2e-phase1.mjs — making it mandatory and
 // fail-loud in local full-gate (stage 7 e2e) and the CI e2e job.
 
-import { createHash, randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { createHash, createHmac, randomUUID } from "node:crypto";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const sha256Hex = (s) => createHash("sha256").update(s, "utf8").digest("hex");
 const md5Hex = (s) => createHash("md5").update(s, "utf8").digest("hex");
 const sq = (v) => `'${String(v).replace(/'/gu, "''")}'`;
+
+const RECEIPT_PROTOCOL = "datapulse-numeric-corpus/1";
+const VECTORS_RELATIVE = ["tools", "numeric-golden-vectors.json"];
+
+// Java UUID.nameUUIDFromBytes(name) — RFC 4122 v3 (MD5) name-based UUID, no namespace prefix, exactly as the
+// bulk ingestion controller derives per-record idempotency keys (idempotencyKey + "|" + index, etc.). Replicated
+// here so the corpus can assert the exact derived command_receipt keys rather than a self-invented convention.
+function javaNameUUID(name) {
+  const h = createHash("md5").update(Buffer.from(name, "utf8")).digest();
+  h[6] = (h[6] & 0x0f) | 0x30; // version 3
+  h[8] = (h[8] & 0x3f) | 0x80; // IETF variant
+  const x = h.toString("hex");
+  return `${x.slice(0, 8)}-${x.slice(8, 12)}-${x.slice(12, 16)}-${x.slice(16, 20)}-${x.slice(20, 32)}`;
+}
+
+// sha256 of the EXACT bytes of the whole golden-vectors file. Pinned independently in tools/quality-gate.mjs
+// (frozen) and re-bound into every completion receipt, so a coordinated self-consistent tamper of ANY vector's
+// raw/canonical/sha/readback — including the unicode-control vector — changes these bytes and turns the gate red.
+export function vectorOracleDigest(root) {
+  return createHash("sha256").update(readFileSync(join(root, ...VECTORS_RELATIVE))).digest("hex");
+}
 
 // The 16 independent golden vectors that MUST be present in tools/numeric-golden-vectors.json — exactly this
 // set, no more, no less. Removing, renaming or adding a file vector fails the integrity check below.
@@ -65,11 +103,16 @@ const MANDATORY_IDS = [
   "pg-int-inside", "pg-int-outside",
   "pg-frac-inside", "pg-frac-outside",
   "sig-digits-inside", "sig-digits-outside",
+  // Digit-count rule isolation (live HTTP->DB): decimal point not counted, fraction digits counted,
+  // exponent sign not counted.
+  "digitcount-point-inside", "digitcount-point-outside", "digitcount-exp-inside",
   "bulk-partial", "atomic-exact-load", "atomic-rollback-load",
 ];
 
+export { MANDATORY_IDS };
+
 export function loadVectors(root) {
-  const parsed = JSON.parse(readFileSync(join(root, "tools", "numeric-golden-vectors.json"), "utf8"));
+  const parsed = JSON.parse(readFileSync(join(root, ...VECTORS_RELATIVE), "utf8"));
   if (!parsed.vectors?.length) throw new Error("numeric corpus: golden vectors file missing or empty");
   const ids = parsed.vectors.map((v) => v.id);
   const seen = new Set();
@@ -98,6 +141,21 @@ function boundaryVectors() {
   const sigOutsideDigits = "9".repeat(1001);                   // 1001 digit chars, one over the parser limit
   const sigInsideCanonical = `{"v":${sigInsideDigits}}`;
   const sigOutsideCanonical = `{"v":${sigOutsideDigits}}`;
+
+  // Digit-count rule isolation (boundary verified empirically against the PRODUCTION HTTP path — the Jackson
+  // UTF8 byte parser Spring MVC binds @RequestBody with). "Number value length" counts every DIGIT character
+  // (integer part INCLUDING a leading zero, fraction, and exponent digits) and excludes the sign, the decimal
+  // point, 'e'/'E' and the exponent sign. So "0." + 999 fraction digits = 1 (the "0") + 999 = 1000 (== limit) is
+  // ACCEPTED and read back exactly (the point is not counted); "0." + 1000 fraction digits = 1001 is parser-
+  // REJECTED (the fraction digits ARE counted); <999 digits> + "e+1" = 999 + 1 exponent digit = 1000 is ACCEPTED
+  // (the exponent sign "+" is not counted) and 9..9e1 canonicalises to a 1000-digit integer. (NB: Jackson's
+  // Reader-based parser used for readValue(String) does NOT count the leading zero — a UTF8-vs-Reader quirk — so
+  // the wired backend test reads BYTES to reproduce this exact HTTP behaviour.)
+  const pointInsideFrac = "1".repeat(999);
+  const pointInsideCanonical = `{"v":0.${pointInsideFrac}}`;   // 0.<999 ones> = 1000 digits, ACCEPT, read back exactly
+  const pointOutsideFrac = "1".repeat(1000);                   // 0.<1000 ones> = 1001 digits, parser REJECT
+  const expInsideDigits = "9".repeat(999);
+  const expInsideCanonical = `{"v":${expInsideDigits}0}`;      // <999 nines>e+1 == <999 nines>0 (1000-digit int)
   return {
     intInside: { id: "pg-int-inside", raw: `{"v":9e131071}`, canonical: intInsideCanonical, sha256: sha256Hex(intInsideCanonical), accept: true, expected: "9e131071" },
     intOutside: { id: "pg-int-outside", raw: `{"v":9e131072}`, canonical: intOutsideCanonical, sha256: sha256Hex(intOutsideCanonical), accept: false, category: "numeric-domain", detailIncludes: "numeric range" },
@@ -105,6 +163,9 @@ function boundaryVectors() {
     fracOutside: { id: "pg-frac-outside", raw: `{"v":1E-16384}`, canonical: fracOutsideCanonical, sha256: sha256Hex(fracOutsideCanonical), accept: false, category: "numeric-domain", detailIncludes: "numeric range" },
     sigInside: { id: "sig-digits-inside", raw: `{"v":${sigInsideDigits}}`, canonical: sigInsideCanonical, sha256: sha256Hex(sigInsideCanonical), accept: true, expected: sigInsideDigits },
     sigOutside: { id: "sig-digits-outside", raw: `{"v":${sigOutsideDigits}}`, canonical: sigOutsideCanonical, sha256: sha256Hex(sigOutsideCanonical), accept: false, category: "parser-limit" },
+    pointInside: { id: "digitcount-point-inside", raw: `{"v":0.${pointInsideFrac}}`, canonical: pointInsideCanonical, sha256: sha256Hex(pointInsideCanonical), accept: true, expected: `0.${pointInsideFrac}` },
+    pointOutside: { id: "digitcount-point-outside", raw: `{"v":0.${pointOutsideFrac}}`, canonical: `{"v":0.${pointOutsideFrac}}`, sha256: sha256Hex(`{"v":0.${pointOutsideFrac}}`), accept: false, category: "parser-limit" },
+    expInside: { id: "digitcount-exp-inside", raw: `{"v":${expInsideDigits}e+1}`, canonical: expInsideCanonical, sha256: sha256Hex(expInsideCanonical), accept: true, expected: `${expInsideDigits}0` },
   };
 }
 
@@ -131,7 +192,47 @@ function assertRejectionCategory(id, r, category, detailIncludes) {
   }
 }
 
-export async function runNumericBoundaryCorpus({ root, postRaw, dbQuery, tenantId, sourceSystem = "num-fact", runId, log = () => {} }) {
+// The HMAC-signed message a completion receipt binds. Keyed by the caller's per-run secret; verified with the
+// caller's own secret in verifyNumericReceipt. Order-stable so writer and verifier agree byte-for-byte.
+function receiptMessage({ challenge, oracleDigest, executedIds, count }) {
+  return [RECEIPT_PROTOCOL, challenge, oracleDigest, executedIds.join(","), String(count)].join("\n");
+}
+
+// Caller-side verification of a completion receipt. Returns { ok, reason }. The caller passes the SAME secret
+// and challenge it handed to runNumericBoundaryCorpus, plus the root (to recompute the oracle digest). A
+// missing/short/forged/stale receipt, a digest that no longer matches the on-disk vectors, an executed-id set
+// that is not exactly MANDATORY_IDS, or an HMAC that does not verify under the caller's secret all return ok:false.
+export function verifyNumericReceipt({ root, receiptPath, challenge, secret }) {
+  let receipt;
+  try {
+    receipt = JSON.parse(readFileSync(receiptPath, "utf8"));
+  } catch (error) {
+    return { ok: false, reason: `receipt unreadable at ${receiptPath} (${error.message}) — corpus did not run to completion` };
+  }
+  if (receipt.protocol !== RECEIPT_PROTOCOL) return { ok: false, reason: `receipt protocol mismatch (${receipt.protocol})` };
+  if (receipt.challenge !== challenge) return { ok: false, reason: "receipt challenge does not match this run's challenge" };
+  const oracleDigest = vectorOracleDigest(root);
+  if (receipt.oracleDigest !== oracleDigest) return { ok: false, reason: "receipt vector-oracle digest does not match the on-disk vectors" };
+  const executedIds = Array.isArray(receipt.executedIds) ? [...receipt.executedIds].sort() : [];
+  const mandatory = [...MANDATORY_IDS].sort();
+  if (executedIds.length !== mandatory.length || executedIds.some((id, i) => id !== mandatory[i])) {
+    return { ok: false, reason: "receipt executed-id set is not exactly MANDATORY_IDS" };
+  }
+  if (receipt.count !== executedIds.length) return { ok: false, reason: "receipt count does not match its executed-id set" };
+  const expected = createHmac("sha256", secret)
+    .update(receiptMessage({ challenge, oracleDigest, executedIds, count: receipt.count }))
+    .digest("hex");
+  if (typeof receipt.hmac !== "string" || receipt.hmac.length !== expected.length) {
+    return { ok: false, reason: "receipt hmac missing or malformed" };
+  }
+  // constant-time-ish compare (length already equal)
+  let diff = 0;
+  for (let i = 0; i < expected.length; i++) diff |= expected.charCodeAt(i) ^ receipt.hmac.charCodeAt(i);
+  if (diff !== 0) return { ok: false, reason: "receipt hmac does not verify under this run's secret" };
+  return { ok: true, reason: "ok" };
+}
+
+export async function runNumericBoundaryCorpus({ root, postRaw, dbQuery, tenantId, sourceSystem = "num-fact", runId, receipt, log = () => {} }) {
   if (!tenantId) throw new Error("numeric corpus: tenantId is required so every read-back is tenant-scoped");
   const vectors = loadVectors(root);
   const accepted = vectors.filter((v) => v.accept);
@@ -155,8 +256,11 @@ export async function runNumericBoundaryCorpus({ root, postRaw, dbQuery, tenantI
   const versionCount = (externalId) => num1(`SELECT count(*) FROM mdm_data.source_record_version v JOIN mdm_data.source_record r ON r.id=v.source_record_id AND r.tenant_id=v.tenant_id WHERE v.tenant_id=${sq(T)} AND r.external_id=${sq(externalId)};`);
   const rejectionCount = (externalId) => num1(`SELECT count(*) FROM mdm_data.source_record_rejection WHERE tenant_id=${sq(T)} AND external_id=${sq(externalId)};`);
   const receiptCount = (idem) => num1(`SELECT count(*) FROM mdm_delivery.command_receipt WHERE tenant_id=${sq(T)} AND idempotency_key=${sq(idem)};`);
+  const receiptTypeCount = (idem, commandType) => num1(`SELECT count(*) FROM mdm_delivery.command_receipt WHERE tenant_id=${sq(T)} AND idempotency_key=${sq(idem)} AND command_type=${sq(commandType)};`);
   const auditCount = (corr) => num1(`SELECT count(*) FROM mdm_audit.audit_event WHERE tenant_id=${sq(T)} AND correlation_id=${sq(corr)};`);
+  const auditActionCount = (corr, action) => num1(`SELECT count(*) FROM mdm_audit.audit_event WHERE tenant_id=${sq(T)} AND correlation_id=${sq(corr)} AND action=${sq(action)};`);
   const outboxCount = (corr) => num1(`SELECT count(*) FROM mdm_delivery.outbox_event WHERE tenant_id=${sq(T)} AND correlation_id=${sq(corr)};`);
+  const outboxTypeCount = (corr, eventType) => num1(`SELECT count(*) FROM mdm_delivery.outbox_event WHERE tenant_id=${sq(T)} AND correlation_id=${sq(corr)} AND event_type=${sq(eventType)};`);
   const batchCount = () => num1(`SELECT count(*) FROM mdm_data.ingestion_batch WHERE tenant_id=${sq(T)} AND source_system=${sq(sourceSystem)};`);
   const numericEqual = (externalId, path, expected) =>
     dbQuery(`SELECT ((v.original_payload${path})::numeric = ${sq(expected)}::numeric) FROM mdm_data.source_record_version v JOIN mdm_data.source_record r ON r.id=v.source_record_id AND r.tenant_id=v.tenant_id WHERE v.tenant_id=${sq(T)} AND r.external_id=${sq(externalId)} AND r.source_system=${sq(sourceSystem)};`).trim();
@@ -175,12 +279,11 @@ export async function runNumericBoundaryCorpus({ root, postRaw, dbQuery, tenantI
     eq(`${label}: outbox`, outboxCount(corr), 0);
   };
 
-  let checks = 0;
-
   const acceptSingle = async (v) => {
     if (sha256Hex(v.canonical) !== v.sha256) throw new Error(`vector ${v.id}: committed sha256 does not match its canonical (tampered vectors)`);
     const externalId = ext(v.id);
     const { correlationId, idempotencyKey } = ids();
+    const batchBefore = batchCount();
     const r = await postRaw("/source-records", singleBody(sourceSystem, externalId, v.raw, v.sha256), { correlationId, idempotencyKey });
     if (r.status !== 202) throw new Error(`vector ${v.id}: expected 202, got ${r.status}: ${JSON.stringify(r.body)}`);
     if (v.readback.kind === "numeric") {
@@ -192,35 +295,39 @@ export async function runNumericBoundaryCorpus({ root, postRaw, dbQuery, tenantI
       const got = dbQuery(`SELECT md5(v.original_payload->>${sq(v.readback.key)}) FROM mdm_data.source_record_version v JOIN mdm_data.source_record r ON r.id=v.source_record_id AND r.tenant_id=v.tenant_id WHERE v.tenant_id=${sq(T)} AND r.external_id=${sq(externalId)};`).trim();
       if (got !== md5Hex(expectedString)) throw new Error(`vector ${v.id}: unicode/control string read-back md5 mismatch (got '${got}')`);
     }
-    // Exact accepted side effects (single append writes a command receipt).
+    // Exact accepted side effects (single append writes ONE append-source-record command receipt; a single
+    // request never opens an ingestion batch, so the tenant/source batch count must not move).
     eq(`${v.id}: source_record`, srCount(externalId), 1);
     eq(`${v.id}: version`, versionCount(externalId), 1);
     eq(`${v.id}: rejection`, rejectionCount(externalId), 0);
-    eq(`${v.id}: receipt`, receiptCount(idempotencyKey), 1);
-    ge(`${v.id}: audit`, auditCount(correlationId), 1);
-    ge(`${v.id}: outbox`, outboxCount(correlationId), 1);
+    eq(`${v.id}: receipt`, receiptTypeCount(idempotencyKey, "append-source-record"), 1);
+    ge(`${v.id}: audit`, auditActionCount(correlationId, "source-record.appended"), 1);
+    ge(`${v.id}: outbox`, outboxTypeCount(correlationId, "source-record.received.v1"), 1);
+    eq(`${v.id}: batch delta`, batchCount() - batchBefore, 0);
     record(v.id);
   };
   const rejectSingle = async (v, category, detailIncludes) => {
     if (sha256Hex(v.canonical) !== v.sha256) throw new Error(`vector ${v.id}: committed sha256 does not match its canonical (tampered vectors)`);
     const externalId = ext(v.id);
     const { correlationId, idempotencyKey } = ids();
+    const batchBefore = batchCount();
     // The CORRECT checksum is always sent, so a 4xx can never be attributed to a checksum mismatch.
     const r = await postRaw("/source-records", singleBody(sourceSystem, externalId, v.raw, v.sha256), { correlationId, idempotencyKey });
     assertRejectionCategory(v.id, r, category, detailIncludes);
     assertNoSideEffects(v.id, externalId, correlationId, idempotencyKey);
+    eq(`${v.id}: batch delta`, batchCount() - batchBefore, 0);
     record(v.id);
   };
 
   // ---- single append: every accepted file vector round-trips exactly, with exact side effects ----
   for (const v of accepted) await acceptSingle(v);
-  log(`single append: ${accepted.length} accepted file vectors stored, read back exactly, side effects exact`);
+  log(`single append: ${accepted.length} accepted file vectors stored, read back exactly, side effects exact (batch delta 0)`);
 
   // ---- single append: rejected file vectors (checksum-valid, persistence-invalid: U+0000), zero side effects ----
   for (const v of rejected) await rejectSingle(v, "numeric-domain", "U+0000");
-  log(`single append: ${rejected.length} checksum-valid-but-persistence-invalid vectors rejected (numeric-domain), zero side effects in every table`);
+  log(`single append: ${rejected.length} checksum-valid-but-persistence-invalid vectors rejected (numeric-domain), zero side effects in every table (batch delta 0)`);
 
-  // ---- both public boundaries, directly inside and outside, on both axes ----
+  // ---- both public magnitude boundaries + the 1000 digit-count limit, directly inside and outside ----
   await acceptSingle({ ...b.intInside, readback: { kind: "numeric", path: "->>'v'", expected: b.intInside.expected } });
   await rejectSingle(b.intOutside, b.intOutside.category, b.intOutside.detailIncludes);
   await acceptSingle({ ...b.fracInside, readback: { kind: "numeric", path: "->>'v'", expected: b.fracInside.expected } });
@@ -229,37 +336,55 @@ export async function runNumericBoundaryCorpus({ root, postRaw, dbQuery, tenantI
   await rejectSingle(b.sigOutside, b.sigOutside.category, undefined);
   log("boundaries: integer 131072 & fraction 16383 magnitude and the 1000 digit-count token limit each accepted inside / rejected (exact category, zero side effects) outside");
 
+  // ---- digit-count rule isolation (live HTTP->DB): point not counted, fraction counted, exp sign not counted ----
+  await acceptSingle({ ...b.pointInside, readback: { kind: "numeric", path: "->>'v'", expected: b.pointInside.expected } });
+  await rejectSingle(b.pointOutside, b.pointOutside.category, undefined);
+  await acceptSingle({ ...b.expInside, readback: { kind: "numeric", path: "->>'v'", expected: b.expInside.expected } });
+  log("digit-count (HTTP byte parser): 0.+999frac (1000 digits) accepted & read back exactly (point not counted, leading 0 counted); 0.+1000frac (1001) parser-rejected (fraction counted); 999+e+1 (1000 digits) accepted & read back exactly (exp sign not counted)");
+
   const okNumeric = accepted.find((v) => v.readback.kind === "numeric");
   const badVector = b.fracOutside; // a numeric-domain reject that still parses (so it exercises the per-record gate)
 
-  // ---- bulk: partial acceptance. The unsupported record leaves an ALLOWED rejection row (NOT zero side
-  //      effect); the supported record is stored exactly; bulk writes no command receipt and no batch. ----
+  // ---- bulk: partial acceptance. Per-record derived keys carry receipts (supported record -> append under
+  //      <base>|0; unsupported record -> reject under <base>|reject|1); the base key and the failed append key
+  //      <base>|1 carry NONE; the unsupported record leaves ONE allowed rejection row and no version; bulk opens
+  //      no ingestion batch; the correlation carries BOTH an appended and a rejected audit + outbox event. ----
   {
     const okExt = ext("bulk-ok");
     const badExt = ext("bulk-bad");
     const { correlationId, idempotencyKey } = ids();
+    const appendKey0 = javaNameUUID(`${idempotencyKey}|0`);
+    const rejectKey1 = javaNameUUID(`${idempotencyKey}|reject|1`);
+    const failedAppendKey1 = javaNameUUID(`${idempotencyKey}|1`);
     const rec = (externalId, payloadJson, checksum) => singleBody(sourceSystem, externalId, payloadJson, checksum);
     const body = `{"records":[${rec(okExt, okNumeric.raw, okNumeric.sha256)},${rec(badExt, badVector.raw, badVector.sha256)}],"rejections":[]}`;
     const batchBefore = batchCount();
     const r = await postRaw("/source-records/bulk", body, { correlationId, idempotencyKey });
     if (r.status !== 202) throw new Error(`bulk: expected 202, got ${r.status}: ${JSON.stringify(r.body)}`);
-    // supported record: stored exactly, no rejection
+    // supported record (index 0): stored exactly, no rejection
     if (numericEqual(okExt, okNumeric.readback.path, okNumeric.readback.expected) !== "t") throw new Error("bulk: supported record not stored exactly");
     eq("bulk-ok: source_record", srCount(okExt), 1);
     eq("bulk-ok: version", versionCount(okExt), 1);
     eq("bulk-ok: rejection", rejectionCount(okExt), 0);
-    // unsupported record: NO version, but ONE allowed explicit rejection row (this is the permitted effect)
+    // unsupported record (index 1): NO version, but ONE allowed explicit rejection row (the permitted effect)
     eq("bulk-bad: source_record", srCount(badExt), 0);
     eq("bulk-bad: version", versionCount(badExt), 0);
     eq("bulk-bad: rejection (allowed effect)", rejectionCount(badExt), 1);
-    // request-level: bulk writes no receipt and no batch; the accepted record still emits audit + outbox
-    eq("bulk: receipt", receiptCount(idempotencyKey), 0);
+    // exactly two receipts under the DERIVED keys, with the exact command_type; none under base or failed-append key
+    eq("bulk: append receipt <base>|0", receiptTypeCount(appendKey0, "append-source-record"), 1);
+    eq("bulk: reject receipt <base>|reject|1", receiptTypeCount(rejectKey1, "reject-source-record"), 1);
+    eq("bulk: no receipt under base key", receiptCount(idempotencyKey), 0);
+    eq("bulk: no receipt under failed append key <base>|1", receiptCount(failedAppendKey1), 0);
+    // bulk opens no ingestion batch
     eq("bulk: batch delta", batchCount() - batchBefore, 0);
-    ge("bulk: audit", auditCount(correlationId), 1);
-    ge("bulk: outbox", outboxCount(correlationId), 1);
+    // the correlation carries BOTH an appended and a rejected event, on both audit and outbox
+    ge("bulk: audit appended", auditActionCount(correlationId, "source-record.appended"), 1);
+    ge("bulk: audit rejected", auditActionCount(correlationId, "source-record.rejected"), 1);
+    ge("bulk: outbox received", outboxTypeCount(correlationId, "source-record.received.v1"), 1);
+    ge("bulk: outbox rejected", outboxTypeCount(correlationId, "source-record.rejected.v1"), 1);
     record("bulk-partial");
   }
-  log("bulk: supported record stored exactly (side effects exact); unsupported record -> ONE allowed rejection row, no version; no receipt, no batch");
+  log("bulk: derived-key receipts exact (append <base>|0, reject <base>|reject|1; none for base or failed append key); one allowed rejection row, no version, no batch; appended+rejected on audit and outbox");
 
   // ---- atomic load: all-supported exact (creates exactly one batch + receipt); mixed with one unsupported
   //      -> full rollback (zero side effects everywhere, no batch). ----
@@ -278,8 +403,8 @@ export async function runNumericBoundaryCorpus({ root, postRaw, dbQuery, tenantI
     eq("atomic-exact: rejection", rejectionCount(okExt), 0);
     eq("atomic-exact: receipt", receiptCount(okIds.idempotencyKey), 1);
     eq("atomic-exact: batch delta", batchCount() - batchBeforeOk, 1);
-    ge("atomic-exact: audit", auditCount(okIds.correlationId), 1);
-    ge("atomic-exact: outbox", outboxCount(okIds.correlationId), 1);
+    ge("atomic-exact: audit", auditActionCount(okIds.correlationId, "source-record.appended"), 1);
+    ge("atomic-exact: outbox", outboxTypeCount(okIds.correlationId, "source-record.received.v1"), 1);
     record("atomic-exact-load");
 
     const mixOk = ext("load-mix-ok");
@@ -303,5 +428,27 @@ export async function runNumericBoundaryCorpus({ root, postRaw, dbQuery, tenantI
   if (missing.length || unexpected.length) {
     throw new Error(`numeric corpus: executed id set != mandatory set (missing=[${missing}], unexpected=[${unexpected}])`);
   }
-  return { checks: executed.size, mandatory: MANDATORY_IDS.length, vectors: vectors.length, accepted: accepted.length, rejected: rejected.length };
+
+  // ---- runtime-proof completion receipt (only reached after the exact MANDATORY_IDS run above) ----
+  const executedIds = [...executed].sort();
+  const oracleDigest = vectorOracleDigest(root);
+  let receiptWritten = null;
+  if (receipt && receipt.path && receipt.challenge && receipt.secret) {
+    const hmac = createHmac("sha256", receipt.secret)
+      .update(receiptMessage({ challenge: receipt.challenge, oracleDigest, executedIds, count: executedIds.length }))
+      .digest("hex");
+    const payload = {
+      protocol: RECEIPT_PROTOCOL,
+      challenge: receipt.challenge,
+      oracleDigest,
+      executedIds,
+      count: executedIds.length,
+      hmac,
+    };
+    writeFileSync(receipt.path, JSON.stringify(payload));
+    receiptWritten = receipt.path;
+    log(`completion receipt written (${executedIds.length} checks, oracle ${oracleDigest.slice(0, 12)}…) -> ${receipt.path}`);
+  }
+
+  return { checks: executed.size, mandatory: MANDATORY_IDS.length, vectors: vectors.length, accepted: accepted.length, rejected: rejected.length, oracleDigest, receiptWritten };
 }

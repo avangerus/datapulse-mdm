@@ -8,10 +8,12 @@
 //
 // Fail-loud: any unexpected status, missing read-back, rounded value or side effect aborts non-zero.
 
-import { randomUUID } from "node:crypto";
-import { resolve } from "node:path";
+import { randomUUID, randomBytes } from "node:crypto";
+import { join, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { mkdtempSync, rmSync } from "node:fs";
 import { ENV_FILE, parseEnvFile, stagingPsql } from "./staging.mjs";
-import { runNumericBoundaryCorpus } from "./numeric-boundary-corpus.mjs";
+import { runNumericBoundaryCorpus, verifyNumericReceipt } from "./numeric-boundary-corpus.mjs";
 
 const APP = "http://localhost:8080";
 const KEYCLOAK = "http://localhost:8081/realms/datapulse/protocol/openid-connect/token";
@@ -43,11 +45,23 @@ async function main() {
     return res.out;
   };
 
-  const result = await runNumericBoundaryCorpus({
-    root, postRaw, dbQuery, tenantId, runId: randomUUID().slice(0, 8),
-    log: (m) => process.stdout.write(`[numeric] ${m}\n`),
-  });
-  process.stdout.write(`\nNUMERIC-BOUNDARY: PASS — ${result.checks} checks over ${result.vectors} golden vectors (${result.accepted} accepted, ${result.rejected} rejected) against real HTTP -> Jackson -> PostgreSQL\n`);
+  const receipt = {
+    path: join(mkdtempSync(join(tmpdir(), "numeric-receipt-")), "receipt.json"),
+    challenge: randomBytes(24).toString("hex"),
+    secret: randomBytes(32).toString("hex"),
+  };
+  let result;
+  try {
+    result = await runNumericBoundaryCorpus({
+      root, postRaw, dbQuery, tenantId, runId: randomUUID().slice(0, 8), receipt,
+      log: (m) => process.stdout.write(`[numeric] ${m}\n`),
+    });
+    const verdict = verifyNumericReceipt({ root, receiptPath: receipt.path, challenge: receipt.challenge, secret: receipt.secret });
+    if (!verdict.ok) throw new Error(`completion receipt did not verify: ${verdict.reason}`);
+  } finally {
+    try { rmSync(receipt.path, { force: true }); } catch { /* best effort */ }
+  }
+  process.stdout.write(`\nNUMERIC-BOUNDARY: PASS — ${result.checks} checks over ${result.vectors} golden vectors (${result.accepted} accepted, ${result.rejected} rejected) against real HTTP -> Jackson -> PostgreSQL, completion receipt verified\n`);
 }
 
 main().catch((error) => {

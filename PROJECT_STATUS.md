@@ -898,6 +898,72 @@ tenant-scoped read-back и side effects); три negative-пробы блоке�
 активный frozen-файл не изменён; bundle **не установлен**; `design/` не коммитится. Статус:
 **WAITING FOR HUMAN INSTALL**. Отдельный remediation-коммит поверх d230239, без push.
 
+## P3-I2-R10 — коррекция независимого REJECT 617e444 (constraint Sol; поверх 617e444)
+
+Два независимых ревьюера снова отклонили 617e444. Принятое архитектурное решение **Sol**: наличие
+regex/маркера/вызова в исходнике **больше не считается** доказательством исполнения или защиты. Variant A,
+Jackson-limit и `JsonValueDomain`-константы не меняются; production ingestion logic и миграции не трогаются.
+Шесть направлений закрыты, каждое с воспроизводимой negative/fault-пробой (все прогонялись в disposable clone).
+
+### 1. Runtime-proof numeric corpus (challenge-response HMAC receipt)
+Только `runNumericBoundaryCorpus` и только после того, как исполненный набор РОВНО равен `MANDATORY_IDS`
+(теперь 28), пишет completion-receipt: protocol, свежий challenge от вызывающего, `sha256` всего vector-oracle,
+точные executed-ids/count и `HMAC` на секрете вызывающего. `e2e` генерирует случайные path/challenge/secret
+(или берёт из env, когда его запускает full-gate) и проверяет receipt **до** печати PASS. `full-gate` передаёт
+СВОИ значения, независимо проверяет receipt после `e2e` и только затем пишет отдельную обязательную расписку
+стадии `numeric-corpus`. `MANDATORY_STAGES` требует и `e2e`, и `numeric-corpus`. Receipt пишется самим corpus
+(не фабрикуется вызывающим из summary). **Negative-пробы** (закомментированный вызов, `if(false)`, подстановка
+`{checks:25,vectors:16}`) не оставляют валидного receipt → и direct-e2e, и full-gate краснеют.
+
+### 2. Весь vector-oracle заморожен (не один anchor)
+`quality-gate` (`NUMERIC_BOUNDARY`) зашивает `sha256` точных байтов всего `numeric-golden-vectors.json`
+(`1638378f…`); тот же digest входит в каждый receipt. **Проба:** согласованная, внутренне самосогласованная
+подмена high-precision вектора (файл проходит собственную проверку `sha==sha(canonical)`) — `NUMERIC_BOUNDARY`
+красный по несовпадению whole-file pin (ловит все 16 векторов, включая unicode-control).
+
+### 3. Живые parser-cases (эмпирически выверенный счёт цифр на HTTP-пути)
+Corpus (live HTTP→DB) и wired-mapper тест добавляют кейсы, изолирующие подправила. Эмпирически (проба на BYTES
+через UTF8-парсер Jackson, которым Spring MVC биндит `@RequestBody`) подтверждено: `Number value length` считает
+каждый цифровой символ (целая часть **включая ведущий ноль**, дробная, экспонента) и НЕ считает знак, десятичную
+точку, `e`/`E` и знак экспоненты: `0.`+999 дробных = 1000 (accept, read-back точный); `0.`+1000 = 1001 (parser
+REJECT); `<999>e+1` = 1000 (accept). Это **подтверждает** исходную границу координатора. (Нюанс: Reader-парсер
+Jackson для `readValue(String)` ведущий ноль НЕ считает — quirk UTF8-vs-Reader; поэтому wired-тест читает BYTES,
+воспроизводя ровно HTTP-поведение.) Добавлены в `MANDATORY_IDS`.
+
+### 4. Точный DB-effect oracle
+Для каждого single (в т.ч. reject) — tenant/source-scoped дельта `ingestion_batch` = 0. Bulk mixed проверяет
+derived-UUID ключи (`nameUUIDFromBytes`, сверено с эталоном Java) и РОВНО две расписки: `append-source-record`
+для `<base>|0`, `reject-source-record` для `<base>|reject|1`; ни одной для base и для failed-append `<base>|1`;
+в `audit_event.action` присутствуют и `source-record.appended`, и `source-record.rejected`, в
+`outbox_event.event_type` — и `source-record.received.v1`, и `source-record.rejected.v1`.
+
+### 5. Поведенческий HOOK_INTEGRITY
+`quality-gate` реально спаунит установленный `.claude/hooks/pre-tool.mjs` с настоящим `PreToolUse`-JSON и
+проверяет решения: relative `Edit` corpus → deny; absolute `Write` vectors → deny; Bash-write КАЖДОГО
+защищённого файла → deny; benign control вне набора → allow; `settings`-matcher реально покрывает `Edit|Write|Bash`.
+**Проба:** удаление `numeric-boundary-corpus.mjs` из `PROTECTED_PATHS` при сохранённом комментарии → `HOOK_INTEGRITY`
+красный («pre-tool must DENY… returned "allow"»). Строки-маркеры/комментарии/dead-arrays больше не доказательство.
+
+### 6. Журналируемый recoverable installer
+`install-bundle.mjs` — durable-транзакция: журнал+backups (исходные `sha256`/mode) под `.git` до первой записи;
+per-file same-dir temp+`fsync`+atomic `rename`; `quality-gate` ставится первым и откатывается последним;
+post-verify только по транзакционному `INSTALL_TX_NONCE`; идемпотентный откат; recover-first при leftover-журнале.
+Новый гейт `INSTALL_JOURNAL` держит обычный прогон красным, пока журнал открыт. **Fault-пробы:** abrupt-kill
+после copy-boundary → следующий запуск восстанавливает оригинал (дерево чистое); незелёный post-verify → полный
+откат (байтовое равенство); повреждённый backup при восстановлении → `RECOVERY_REQUIRED` (журнал/копии
+сохранены, «rollback complete» НЕ печатается, новая установка запрещена). (SIGINT/SIGTERM на Windows завершают
+процесс без graceful-хендлера — это тот же abrupt-kill, чьё восстановление доказано; хендлеры вызывают тот же
+идемпотентный откат на POSIX.)
+
+### Regression evidence (R10)
+Неизменённый bundle установлен в disposable clone journaled-инсталлером (16/16 гейтов зелёные, включая
+поведенческий `HOOK_INTEGRITY`, `INSTALL_JOURNAL` по nonce, `NUMERIC_BOUNDARY` whole-file pin, `SUPPLY_CHAIN`);
+`full-gate` на нём — все стадии + `numeric-corpus`-receipt зелёные (backend build с тремя wired parser-кейсами,
+probes, upgrade, compose, e2e + live numeric corpus 28 checks с точным DB-oracle). Все перечисленные
+negative/fault-пробы воспроизводимо красные. Новый манифест полностью совпадает с proposed bundle. Активные
+frozen-файлы не изменены; bundle **не установлен** в основном репозитории. Статус: **WAITING FOR HUMAN INSTALL**.
+Отдельный remediation-коммит поверх 617e444, без push.
+
 ## Следующая итерация: P2-I4 (operations readiness)
 
 Метрики, логи, алерты, backup/restore и проверенные runbooks.

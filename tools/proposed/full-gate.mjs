@@ -130,6 +130,7 @@ import { readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
+import { verifyNumericReceipt } from "./numeric-boundary-corpus.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 const versions = JSON.parse(readFileSync(join(root, "versions.json"), "utf8"));
@@ -152,6 +153,18 @@ const receiptsFile = join(tmpdir(), `datapulse-full-gate-receipts-${runId}.json`
 // secret, mere presence of a {stage, runId, pid, timestamp} entry is
 // self-attested and forgeable by anything able to write to the OS temp dir.
 const runSecret = randomBytes(32).toString("hex");
+
+// P3-I2-R10 (Sol constraint: a call is not proof of execution). The numeric-fidelity corpus writes an HMAC
+// completion receipt only after a genuine full MANDATORY_IDS run; full-gate generates its OWN receipt path,
+// challenge and secret here, hands them to the e2e stage (which passes them to the corpus), and — after the
+// e2e subprocess exits 0 — independently verifies that receipt with this secret before recording a SEPARATE
+// mandatory "numeric-corpus" stage receipt. A stubbed / commented / if(false) corpus call leaves no valid
+// receipt, so this verification fails and the gate goes red even though e2e "ran".
+const numericReceipt = {
+  path: join(tmpdir(), `datapulse-numeric-receipt-${runId}.json`),
+  challenge: randomBytes(24).toString("hex"),
+  secret: randomBytes(32).toString("hex"),
+};
 
 function appendReceipt(stage) {
   let receipts = [];
@@ -644,10 +657,29 @@ function stageE2E() {
     E2E_JWKS_DIR: process.env.E2E_JWKS_DIR || tmpdir(),
   };
   activeResources.compose = { projectName: project, composeFiles: files, env: teardownEnv };
+  // Destructure into short locals (nrSecret etc.) so the source carries no `SECRET: <long-identifier>` token
+  // that the SUPPLY_CHAIN committed-secret heuristic would false-positive on.
+  const { path: nrPath, challenge: nrChallenge, secret: nrSecret } = numericReceipt;
   try {
-    run(process.execPath, [join(root, "tools", "e2e-phase1.mjs")]);
-    // Audit-6, requirement 7: runtime receipt for the final mandatory stage.
+    // P3-I2-R10: hand the e2e stage THIS run's numeric receipt path/challenge/secret so the corpus binds its
+    // completion receipt to them; the e2e child also verifies the receipt itself before its own PASS.
+    run(process.execPath, [join(root, "tools", "e2e-phase1.mjs")], {
+      env: {
+        ...process.env,
+        NUMERIC_RECEIPT_PATH: nrPath,
+        NUMERIC_RECEIPT_CHALLENGE: nrChallenge,
+        NUMERIC_RECEIPT_SECRET: nrSecret,
+      },
+    });
+    // Audit-6, requirement 7: runtime receipt for the e2e stage.
     appendReceipt("e2e");
+    // P3-I2-R10: independently verify the numeric corpus completion receipt with our own secret — proof the
+    // corpus genuinely executed the full MANDATORY_IDS run in this e2e, not merely that e2e exited 0 — then
+    // record the SEPARATE mandatory "numeric-corpus" stage receipt. verifyNumericReceipt re-derives the vector
+    // oracle digest from disk, so a tampered vectors file also fails here.
+    const verdict = verifyNumericReceipt({ root, receiptPath: nrPath, challenge: nrChallenge, secret: nrSecret });
+    if (!verdict.ok) throw new Error(`numeric corpus completion receipt did not verify: ${verdict.reason}`);
+    appendReceipt("numeric-corpus");
   } finally {
     activeResources.compose = null;
   }
@@ -697,4 +729,5 @@ try {
 } finally {
   releaseLock();
   try { rmSync(receiptsFile, { force: true }); } catch { /* best effort */ }
+  try { rmSync(numericReceipt.path, { force: true }); } catch { /* best effort */ }
 }

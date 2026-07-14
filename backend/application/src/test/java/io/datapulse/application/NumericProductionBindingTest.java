@@ -172,6 +172,49 @@ final class NumericProductionBindingTest {
     }
 
     /**
+     * P3-I2-R10: isolate the three digit-count sub-rules on the wired production mapper against BYTES — the exact
+     * path Spring MVC binds {@code @RequestBody} with (Jackson's UTF8 stream parser), matching the live HTTP→DB
+     * cases the boundary corpus asserts (tools/numeric-boundary-corpus.mjs). On that path "Number value length"
+     * counts every DIGIT character (integer part INCLUDING a leading zero, fraction, exponent) and excludes the
+     * sign, the decimal point, {@code e}/{@code E} and the exponent sign. So {@code "0." + 999} fraction digits is
+     * length 1000 (== limit) and is ACCEPTED — the point is not counted; {@code "0." + 1000} is 1001 and is
+     * parser-REJECTED — the fraction digits are counted; {@code <999 digits>e+1} is 999 + 1 exponent digit = 1000
+     * and is ACCEPTED — the exponent sign is not counted. This reads BYTES deliberately: Jackson's Reader-based
+     * parser (readValue(String)) does NOT count the leading zero (a UTF8-vs-Reader quirk), so a String-based test
+     * would diverge from real HTTP on the leading-zero case.
+     */
+    @Test
+    void productionParserCountsFractionDigitsNotPointOrExponentSign() {
+        runner.run(context -> {
+            var mapper = context.getBean(ObjectMapper.class);
+            java.util.function.Function<Object, String> type =
+                    value -> ((Map<?, ?>) value).get("v").getClass().getSimpleName();
+            java.util.function.Function<String, byte[]> utf8 =
+                    s -> s.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+
+            // (1) "0." + 999 fraction digits = 1000 digit chars -> ACCEPTED (decimal point not counted).
+            var pointInside = mapper.readValue(utf8.apply("{\"v\":0." + "1".repeat(999) + "}"), Object.class);
+            assertEquals("BigDecimal", type.apply(pointInside), "0. + 999 fraction digits must deserialize to BigDecimal");
+            assertDoesNotThrow(() -> JsonValueDomain.assertStorable(pointInside),
+                    "0. + 999 fraction digits (1000 digit chars) must be storable — the decimal point is not a digit");
+
+            // (2) "0." + 1000 fraction digits = 1001 digit chars -> parser REJECT (fraction digits are counted).
+            var pointOver = assertThrows(StreamConstraintsException.class,
+                    () -> mapper.readValue(utf8.apply("{\"v\":0." + "1".repeat(1000) + "}"), Object.class),
+                    "0. + 1000 fraction digits must be rejected by the parser: fraction digits count (1 leading 0 + 1000 = 1001)");
+            org.junit.jupiter.api.Assertions.assertTrue(
+                    pointOver.getMessage().contains("maxNumberLength") || pointOver.getMessage().contains("Number value length"),
+                    "expected a maxNumberLength constraint message, got: " + pointOver.getMessage());
+
+            // (3) <999 digits> + "e+1" = 1000 digit chars -> ACCEPTED (exponent sign '+' not counted).
+            var expSignInside = mapper.readValue(utf8.apply("{\"v\":" + "9".repeat(999) + "e+1}"), Object.class);
+            assertEquals("BigDecimal", type.apply(expSignInside), "999 digits + e+1 must deserialize to BigDecimal");
+            assertDoesNotThrow(() -> JsonValueDomain.assertStorable(expSignInside),
+                    "999 digits + e+1 (999 + 1 exponent digit = 1000; '+' not counted) must be storable");
+        });
+    }
+
+    /**
      * Independent, code-pinned anchor for the {@code high-precision} vector. The file self-consistency checks
      * (sha == sha(canonical), canonical == CanonicalJson(parsed)) all pass under a COORDINATED edit that
      * rewrites raw + canonical + sha + readback to be mutually consistent for a different number. These literals
