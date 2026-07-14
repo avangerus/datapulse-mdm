@@ -29,8 +29,10 @@ async function token(username, passwordVar) {
 
 async function main() {
   const tok = await token("integration-user", "INTEGRATION_USER_PASSWORD");
-  const postRaw = async (path, rawBody) => {
-    const headers = { Authorization: `Bearer ${tok}`, "X-Correlation-Id": randomUUID(), "Idempotency-Key": randomUUID(), "Content-Type": "application/json" };
+  const tenantId = JSON.parse(Buffer.from(tok.split(".")[1], "base64url").toString("utf8")).tenant_id;
+  if (!tenantId) throw new Error("numeric-boundary: token carries no tenant_id claim");
+  const postRaw = async (path, rawBody, { correlationId, idempotencyKey }) => {
+    const headers = { Authorization: `Bearer ${tok}`, "X-Correlation-Id": correlationId, "Idempotency-Key": idempotencyKey, "Content-Type": "application/json" };
     const r = await fetch(`${APP}/api/v1${path}`, { method: "POST", headers, body: rawBody });
     const t = await r.text();
     return { status: r.status, body: t === "" ? null : JSON.parse(t) };
@@ -42,7 +44,7 @@ async function main() {
   };
 
   const result = await runNumericBoundaryCorpus({
-    root, postRaw, dbQuery, runId: randomUUID().slice(0, 8),
+    root, postRaw, dbQuery, tenantId, runId: randomUUID().slice(0, 8),
     log: (m) => process.stdout.write(`[numeric] ${m}\n`),
   });
   process.stdout.write(`\nNUMERIC-BOUNDARY: PASS — ${result.checks} checks over ${result.vectors} golden vectors (${result.accepted} accepted, ${result.rejected} rejected) against real HTTP -> Jackson -> PostgreSQL\n`);

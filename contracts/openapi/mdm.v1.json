@@ -160,7 +160,7 @@
                     "sourceEntityType": { "$ref": "#/components/schemas/Identifier" },
                     "externalId": { "type": "string", "minLength": 1, "maxLength": 255 },
                     "schemaVersion": { "type": "integer", "minimum": 1 },
-                    "payload": { "type": "object", "additionalProperties": true },
+                    "payload": { "$ref": "#/components/schemas/SourceFactPayload" },
                     "checksum": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
                   }
                 }
@@ -1103,6 +1103,10 @@
     "schemas": {
       "Uuid": { "type": "string", "format": "uuid" },
       "Identifier": { "type": "string", "pattern": "^[a-z][a-z0-9-]{1,62}$" },
+      "SourceFactPayload": {
+        "type": "object",
+        "description": "Arbitrary source-fact JSON, stored exactly. This same numeric contract applies to every ingestion path (single append, bulk append, and atomic batch load). A JSON number is preserved with full precision within two independent limits: (1) magnitude — at most 131072 digits before the decimal point and 16383 after it (the PostgreSQL numeric domain); (2) digit count — the total number of digit characters in one number literal (integer + fraction + exponent digits combined) is at most 1000, and the sign, decimal point, 'e'/'E' and exponent sign are NOT counted. A number outside limit (1) is rejected as a numeric-domain error (HTTP 400); a literal whose digit count exceeds limit (2) is rejected by the parser (HTTP 400) before validation. Strings (and object keys) must not contain the U+0000 NUL character."
+      },
       "AppendSourceRecord": {
         "type": "object",
         "additionalProperties": false,
@@ -1112,7 +1116,7 @@
           "sourceEntityType": { "$ref": "#/components/schemas/Identifier" },
           "externalId": { "type": "string", "minLength": 1, "maxLength": 255 },
           "schemaVersion": { "type": "integer", "minimum": 1 },
-          "payload": { "type": "object", "description": "Arbitrary source-fact JSON, stored exactly. Numbers are preserved with full precision within two limits: (1) magnitude — at most 131072 digits before the decimal point and 16383 after it (the PostgreSQL numeric domain); (2) significant digits — a single JSON number literal may be at most 1000 characters (the parser's number-length guard). A number outside limit (1) is rejected as a numeric-domain error (400); a literal exceeding limit (2) is rejected by the parser (400) before validation. Strings must not contain U+0000." },
+          "payload": { "$ref": "#/components/schemas/SourceFactPayload" },
           "checksum": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
         }
       },
