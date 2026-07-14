@@ -17,10 +17,13 @@
   Заявки, Качество, Публикации) на основе утверждённого макета, без изменения frozen-артефактов.
 - Состояние: DB/API-инварианты, upgrade safety, executable probes, E2E, локальные механические
   gates, production-like staging и рабочий vertical slice steward готовы.
+- OWNER DECISION: Consumer Delivery V1 назначен текущей итерацией **`P3-I3` (IN PROGRESS)**;
+  Release Candidate перенесён на `P3-I4`, Production rollout — на `P3-I5`.
 - `P2-I1` — PARTIAL/DEFERRED: Synology Git Server даёт только bare git (нет PR/required CI).
-- Следующая итерация: `P2-I4` — operations readiness (метрики, логи, алерты, backup/restore, runbooks).
-- До production: эксплуатационная готовность, NFR/security, UAT/pilot, Release Candidate и
-  контролируемый rollout.
+- Текущая итерация: `P3-I3` — Consumer Delivery V1. `P2-I4` (operations readiness) и `P2-I5`
+  (NFR/security) остаются PLANNED и являются обязательными prerequisites до Release Candidate.
+- До production: эксплуатационная готовность (`P2-I4`), NFR/security (`P2-I5`), UAT/pilot,
+  Release Candidate (`P3-I4`) и контролируемый rollout (`P3-I5`).
 
 ## Как именуем работу
 
@@ -57,8 +60,9 @@ Exit gate: ...
 | `P2-I5` | NFR и security | Load/soak, concurrency, tenant penetration, dependency/license checks | PLANNED |
 | `P3-I1` | Supplier Stewardship vertical slice | Рабочий контур ответственного за данные (Обзор, Мастер-данные, Проверка дублей, Заявки, Качество) на реальных API; два раунда независимого UX-аудита пройдены (R1, R2); Публикации и онбординг источников вынесены в P3-I2 | ACCEPT |
 | `P3-I2` | Source onboarding & mapping vertical slice | Контур интеграционного специалиста: источник → CSV → объект → сопоставление → dry run → активация → реальная загрузка через конвейер → мастер-записи; V0018 Control Plane, роль mdm:configure | DONE (CSV) |
-| `P3-I3` | Release Candidate | Freeze, tag `v0.1.0-rc.1`, SBOM, pinned/signed images, upgrade rehearsal | PLANNED |
-| `P3-I3` | Production rollout | Backup, миграция, canary, go/no-go и проверенный rollback | PLANNED |
+| `P3-I3` | Consumer delivery V1 | Внешний потребитель безопасно обновляет свою локальную реплику периодическим immutable snapshot только явно опубликованного current state | IN PROGRESS (S1) |
+| `P3-I4` | Release Candidate | Freeze, tag `v0.1.0-rc.1`, SBOM, pinned/signed images, upgrade rehearsal; prerequisites: `P2-I4`, `P2-I5` | PLANNED |
+| `P3-I5` | Production rollout | Backup, миграция, canary, go/no-go и проверенный rollback | PLANNED |
 | `P4-I1` | Post-release stabilization | 24–72 часа наблюдения, triage и подтверждённые SLO | PLANNED |
 
 ## P2-I1 — PARTIAL/DEFERRED
@@ -1013,9 +1017,102 @@ fault-пробы воспроизводимо красные; манифест v
 bundle в основном репозитории **не установлен**. Отдельный correction-коммит поверх 33b82bd, без push. Статус
 исполнителя: **READY FOR REVIEW**.
 
-## Следующая итерация: P2-I4 (operations readiness)
+## Consumer Delivery — owner decision (P3-I3, IN PROGRESS)
 
-Метрики, логи, алерты, backup/restore и проверенные runbooks.
+**Coordinate:** `P3-I3` (owner decision). Consumer Delivery V1 — текущая итерация; Release Candidate
+перенесён на `P3-I4`, Production rollout — на `P3-I5`; `P2-I4`/`P2-I5` остаются PLANNED и обязательны до RC.
+Реализация начата со slice S1.
+
+**Дополнительно утверждено владельцем (не эскалировать повторно):**
+
+- **Explicit withdrawal:** merge/unmerge сами по себе не меняют публичный набор; ранее опубликованный master
+  остаётся в snapshot до отдельного явного `WITHDRAW`; `WITHDRAW` — идемпотентное, audited
+  publication-действие с теми же authority/SoD, что публикация; winner/new master появляется только после
+  собственной явной публикации; redirect/alias в V1 отсутствует; смена identity для потребителя выглядит как
+  remove old + add new.
+- **Consumer identity** = проверенная пара `(iss, sub)` внутри tenant из JWT claims; username/`client_id`/`aud`
+  не являются authority identity; `azp` — только для audit/diagnostics.
+- **Capabilities:** `mdm:delivery-admin` — регистрация consumers/subscriptions; `mdm:consume` — доступ
+  consumer только к своим subscriptions/snapshots; delivery-admin не получает publication/withdraw authority
+  автоматически.
+- **Representation V1:** immutable UTF-8 NDJSON parts (LF framing) с SHA-256 точных несжатых байтов каждой
+  part и всего потока; retry part byte-identical.
+- **NFR-assumption для S3:** 100 000 записей проекции, freshness 15 минут.
+
+**Outcome:** внешняя бизнес-система получает предназначенный ей, tenant-bound справочник и поддерживает
+принадлежащую ей локальную реплику для собственных запросов и фильтрации, не читая внутреннюю БД DataPulse.
+V1 гарантирует периодическое обновление до согласованного опубликованного current state, но не наблюдение
+каждого промежуточного изменения и не continuous event sync.
+
+**User journey:** администратор регистрирует потребителя и отдельную подписку на один тип сущности, выбирает
+разрешённую проекцию полей и её ревизию, привязывает OAuth service identity и целевую свежесть. Потребитель
+аутентифицируется, получает manifest неизменяемого снимка, переносит полный набор во временную область своей
+БД, сверяет ревизию, количество и hash и только после успешной проверки атомарно заменяет локальную копию.
+При сбое старая копия остаётся рабочей. После установки потребитель подтверждает конкретный снимок, а оператор
+видит последнее подтверждение, возраст данных и ошибку нарушения freshness.
+
+**In scope V1:**
+
+- periodic pull полного current-state snapshot; одна подписка обслуживает один entity type;
+- только последняя явно опубликованная версия каждой сущности из одного согласованного среза; более новый
+  draft/calculated state не вытесняет ранее опубликованное значение;
+- tenant- и consumer-bound авторизация, версия проекции и явный allowlist передаваемых полей;
+- immutable snapshot и manifest с identity снимка, ревизией контракта, количеством, размером и checksum/hash;
+- безопасный consumer flow `staging → validate → atomic replace`, повторяемая установка того же снимка и
+  явная семантика исчезнувшей из нового полного набора записи;
+- installed acknowledgement, наблюдаемая freshness/error state и доказательство работоспособности на
+  целевом объёме данных.
+
+**Out of scope V1:**
+
+- near-real-time delivery, ordered change feed, гарантия наблюдения каждого изменения и exactly-once;
+- запись DataPulse напрямую в БД потребителя, хранение его DB credentials или SQL-доступ потребителя к MDM;
+- multi-entity atomic bundles, универсальные DB agents/connectors и произвольные ETL join/transform;
+- использование текущего stewardship API чтения latest-state или сырого webhook/outbox как публичного
+  delivery-контракта: оба механизма для V1 непригодны.
+
+**Product and safety invariants:**
+
+- публичный набор образуют только явно опубликованные данные; публикация и доставка остаются разными действиями;
+- снимок неизменяем и внутренне согласован: параллельная публикация не может смешать страницы разных срезов;
+- неполный набор, неверная ревизия, count/hash mismatch или недостаточная ёмкость fail closed и не активируют
+  частичную локальную копию;
+- смена проекции является явной ревизией контракта, а не скрытым breaking change;
+- tenant isolation, consumer identity binding и least-privilege field projection применяются до выдачи данных;
+- подтверждение установки описывает состояние конкретного потребителя и не меняет published truth в MDM.
+
+**Exit evidence:**
+
+1. Независимый reference consumer с OAuth identity получает один published-only snapshot, проверяет manifest
+   и атомарно устанавливает его в consumer-owned локальную реплику.
+2. Новый неопубликованный state не попадает в снимок; чужие tenant/consumer/subscription и запрещённые поля
+   недоступны.
+3. Concurrent publish не создаёт смешанный срез; tamper, truncation, count/hash/revision mismatch и
+   недостаточная ёмкость воспроизводимо оставляют прежнюю локальную копию активной.
+4. Retry того же снимка безопасен; новый полный снимок сходится к опубликованному current state, включая
+   согласованную обработку выбывших записей.
+5. Installed acknowledgement, freshness и ошибки видимы оператору; capacity test подтверждает принятый
+   целевой объём и интервал обновления.
+6. Регрессионный gate и независимые проверки публичного контракта, tenant/data correctness и fail-loud
+   доказательств пройдены; self-report исполнителя не является приёмкой.
+
+**After V1 (separate decisions):** V2 добавляет initial snapshot + ordered delta, consumer checkpoint,
+full-record replacement вместо patch, tombstone, idempotent replay, обязательный resnapshot для устаревшей
+позиции и webhook только как wake-up signal; поддерживаемые DB agents допускаются после доказательства этого
+протокола. Когда-нибудь возможны broker delivery, object storage/Parquet для больших снимков, согласованные
+multi-entity bundles и дополнительные готовые connectors — только при подтверждённой потребности.
+
+**Handoff constraints:** будущий исполнитель сначала сверяет publication semantics и существующие API, а затем
+сам выбирает внутренние имена, routes, tables и механику в рамках этих инвариантов. Текущие latest-read и raw
+webhook нельзя переименовать в delivery без нового публичного контракта. Изменение приоритета, назначение
+координаты, frozen artifacts, NAS push и необратимые trust-boundary решения требуют отдельного разрешения
+владельца.
+
+## Текущая итерация: P3-I3 (Consumer Delivery V1)
+
+Slice S1 — published immutable consumer snapshot (publication ledger + consumer/subscription +
+NDJSON snapshot contract). `P2-I4` (operations readiness) и `P2-I5` (NFR/security) остаются PLANNED
+prerequisites до Release Candidate (`P3-I4`).
 
 ## Правило завершения итерации
 
