@@ -35,6 +35,16 @@
       "attributes": { "include.in.token.scope": "true", "display.on.consent.screen": "false" }
     },
     {
+      "name": "mdm:delivery-admin",
+      "protocol": "openid-connect",
+      "attributes": { "include.in.token.scope": "true", "display.on.consent.screen": "false" }
+    },
+    {
+      "name": "mdm:consume",
+      "protocol": "openid-connect",
+      "attributes": { "include.in.token.scope": "true", "display.on.consent.screen": "false" }
+    },
+    {
       "name": "datapulse-tenant",
       "protocol": "openid-connect",
       "attributes": { "include.in.token.scope": "false", "display.on.consent.screen": "false" },
@@ -131,6 +141,48 @@
       "attributes": { "post.logout.redirect.uris": "http://localhost:8080/*" },
       "defaultClientScopes": ["mdm:read", "mdm:ingest", "mdm:steward", "mdm:change", "mdm:model", "datapulse-tenant"],
       "optionalClientScopes": []
+    },
+    {
+      "clientId": "datapulse-delivery-admin",
+      "name": "DataPulse delivery admin (registers consumers/subscriptions; NO publication authority)",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "secret": "__DELIVERY_ADMIN_CLIENT_SECRET__",
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": true,
+      "fullScopeAllowed": false,
+      "defaultClientScopes": ["mdm:delivery-admin", "datapulse-tenant"],
+      "optionalClientScopes": []
+    },
+    {
+      "clientId": "datapulse-consumer-a",
+      "name": "DataPulse delivery consumer A",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "secret": "__CONSUMER_A_CLIENT_SECRET__",
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": true,
+      "fullScopeAllowed": false,
+      "defaultClientScopes": ["mdm:consume", "datapulse-tenant"],
+      "optionalClientScopes": []
+    },
+    {
+      "clientId": "datapulse-consumer-b",
+      "name": "DataPulse delivery consumer B",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "secret": "__CONSUMER_B_CLIENT_SECRET__",
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": true,
+      "fullScopeAllowed": false,
+      "defaultClientScopes": ["mdm:consume", "datapulse-tenant"],
+      "optionalClientScopes": []
     }
   ],
   "users": [
@@ -195,6 +247,27 @@
       "attributes": { "tenant_id": ["11111111-1111-1111-1111-111111111111"] },
       "realmRoles": ["mdm:configure"],
       "credentials": [{ "type": "password", "value": "__INTEGRATION_USER_PASSWORD__", "temporary": false }]
+    },
+    {
+      "id": "30000000-0000-0000-0000-000000000001",
+      "username": "service-account-datapulse-delivery-admin",
+      "enabled": true,
+      "serviceAccountClientId": "datapulse-delivery-admin",
+      "attributes": { "tenant_id": ["11111111-1111-1111-1111-111111111111"] }
+    },
+    {
+      "id": "30000000-0000-0000-0000-000000000002",
+      "username": "service-account-datapulse-consumer-a",
+      "enabled": true,
+      "serviceAccountClientId": "datapulse-consumer-a",
+      "attributes": { "tenant_id": ["11111111-1111-1111-1111-111111111111"] }
+    },
+    {
+      "id": "30000000-0000-0000-0000-000000000003",
+      "username": "service-account-datapulse-consumer-b",
+      "enabled": true,
+      "serviceAccountClientId": "datapulse-consumer-b",
+      "attributes": { "tenant_id": ["11111111-1111-1111-1111-111111111111"] }
     }
   ]
 }

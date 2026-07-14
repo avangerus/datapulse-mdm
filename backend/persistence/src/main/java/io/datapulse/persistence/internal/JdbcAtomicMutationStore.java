@@ -85,6 +85,7 @@ public final class JdbcAtomicMutationStore implements AtomicMutationStore {
         if (value == null) {
             switch (param.kind()) {
                 case BIGINT -> statement.setNull(index, Types.BIGINT);
+                case INTEGER -> statement.setNull(index, Types.INTEGER);
                 case NUMERIC -> statement.setNull(index, Types.NUMERIC);
                 case BOOLEAN -> statement.setNull(index, Types.BOOLEAN);
                 case TEXT -> statement.setNull(index, Types.VARCHAR);
@@ -96,6 +97,7 @@ public final class JdbcAtomicMutationStore implements AtomicMutationStore {
             case UUID -> statement.setObject(index, asUuid(value));
             case TEXT -> statement.setString(index, String.valueOf(value));
             case BIGINT -> statement.setLong(index, ((Number) value).longValue());
+            case INTEGER -> statement.setInt(index, ((Number) value).intValue());
             case NUMERIC -> statement.setBigDecimal(index, value instanceof BigDecimal decimal ? decimal : new BigDecimal(value.toString()));
             case BOOLEAN -> statement.setBoolean(index, (Boolean) value);
             case JSONB -> statement.setObject(index, JsonCodec.write(value), Types.OTHER);

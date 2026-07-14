@@ -7,6 +7,129 @@
   "servers": [{ "url": "/api/v1" }],
   "security": [{ "oidc": [] }],
   "paths": {
+    "/delivery/consumers": {
+      "get": {
+        "operationId": "listDeliveryConsumers",
+        "security": [{ "oidc": ["mdm:delivery-admin"] }],
+        "responses": {
+          "200": { "description": "Registered consumers", "content": { "application/json": { "schema": { "type": "array", "items": { "$ref": "#/components/schemas/DeliveryConsumer" } } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      },
+      "post": {
+        "operationId": "registerDeliveryConsumer",
+        "security": [{ "oidc": ["mdm:delivery-admin"] }],
+        "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }, { "$ref": "#/components/parameters/CorrelationId" }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RegisterDeliveryConsumer" } } } },
+        "responses": {
+          "202": { "description": "Accepted", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AcceptedCommand" } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      }
+    },
+    "/delivery/consumers/{consumerId}/rebind": {
+      "post": {
+        "operationId": "rebindDeliveryConsumer",
+        "security": [{ "oidc": ["mdm:delivery-admin"] }],
+        "parameters": [{ "name": "consumerId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } }, { "$ref": "#/components/parameters/IdempotencyKey" }, { "$ref": "#/components/parameters/CorrelationId" }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RebindDeliveryConsumer" } } } },
+        "responses": {
+          "202": { "description": "Accepted", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AcceptedCommand" } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      }
+    },
+    "/delivery/consumers/{consumerId}/subscriptions": {
+      "post": {
+        "operationId": "registerDeliverySubscription",
+        "security": [{ "oidc": ["mdm:delivery-admin"] }],
+        "parameters": [{ "name": "consumerId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } }, { "$ref": "#/components/parameters/IdempotencyKey" }, { "$ref": "#/components/parameters/CorrelationId" }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RegisterDeliverySubscription" } } } },
+        "responses": {
+          "202": { "description": "Accepted", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AcceptedCommand" } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      }
+    },
+    "/delivery/subscriptions/{subscriptionId}/projection": {
+      "post": {
+        "operationId": "setDeliveryProjection",
+        "security": [{ "oidc": ["mdm:delivery-admin"] }],
+        "parameters": [{ "name": "subscriptionId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } }, { "$ref": "#/components/parameters/IdempotencyKey" }, { "$ref": "#/components/parameters/CorrelationId" }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SetDeliveryProjection" } } } },
+        "responses": {
+          "202": { "description": "Accepted", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AcceptedCommand" } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      }
+    },
+    "/delivery/masters/{masterEntityId}/withdraw": {
+      "post": {
+        "operationId": "withdrawMaster",
+        "security": [{ "oidc": ["mdm:steward"] }],
+        "parameters": [{ "name": "masterEntityId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } }, { "$ref": "#/components/parameters/IdempotencyKey" }, { "$ref": "#/components/parameters/CorrelationId" }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WithdrawMaster" } } } },
+        "responses": {
+          "202": { "description": "Accepted", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AcceptedCommand" } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      }
+    },
+    "/delivery/subscriptions": {
+      "get": {
+        "operationId": "listMyDeliverySubscriptions",
+        "security": [{ "oidc": ["mdm:consume"] }],
+        "responses": {
+          "200": { "description": "The caller's subscriptions", "content": { "application/json": { "schema": { "type": "array", "items": { "$ref": "#/components/schemas/DeliverySubscription" } } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      }
+    },
+    "/delivery/subscriptions/{subscriptionId}/snapshots": {
+      "post": {
+        "operationId": "buildDeliverySnapshot",
+        "security": [{ "oidc": ["mdm:consume"] }],
+        "parameters": [{ "name": "subscriptionId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } }, { "$ref": "#/components/parameters/IdempotencyKey" }, { "$ref": "#/components/parameters/CorrelationId" }],
+        "requestBody": { "required": false, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/BuildDeliverySnapshot" } } } },
+        "responses": {
+          "202": { "description": "Snapshot build accepted", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AcceptedCommand" } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      }
+    },
+    "/delivery/subscriptions/{subscriptionId}/snapshots/current": {
+      "get": {
+        "operationId": "currentDeliverySnapshot",
+        "security": [{ "oidc": ["mdm:consume"] }],
+        "parameters": [{ "name": "subscriptionId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } }],
+        "responses": {
+          "200": { "description": "Latest ready snapshot manifest", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/DeliverySnapshotManifest" } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      }
+    },
+    "/delivery/snapshots/{snapshotId}": {
+      "get": {
+        "operationId": "getDeliverySnapshot",
+        "security": [{ "oidc": ["mdm:consume"] }],
+        "parameters": [{ "name": "snapshotId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } }],
+        "responses": {
+          "200": { "description": "Snapshot manifest", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/DeliverySnapshotManifest" } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      }
+    },
+    "/delivery/snapshots/{snapshotId}/parts/{partNumber}": {
+      "get": {
+        "operationId": "downloadDeliverySnapshotPart",
+        "security": [{ "oidc": ["mdm:consume"] }],
+        "parameters": [{ "name": "snapshotId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } }, { "name": "partNumber", "in": "path", "required": true, "schema": { "type": "integer", "minimum": 1 } }],
+        "responses": {
+          "200": { "description": "Exact NDJSON part bytes", "headers": { "X-Content-SHA256": { "description": "SHA-256 hex of the exact part bytes", "schema": { "type": "string", "pattern": "^[a-f0-9]{64}$" } } }, "content": { "application/x-ndjson": { "schema": { "type": "string", "format": "binary" } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      }
+    },
     "/source-records": {
       "post": {
         "operationId": "appendSourceRecord",
@@ -1101,6 +1224,16 @@
       }
     },
     "schemas": {
+      "RegisterDeliveryConsumer": { "type": "object", "additionalProperties": false, "required": ["iss", "sub", "displayName"], "properties": { "iss": { "type": "string", "maxLength": 512 }, "sub": { "type": "string", "maxLength": 255 }, "azp": { "type": "string", "maxLength": 255 }, "displayName": { "type": "string", "minLength": 1, "maxLength": 255 } } },
+      "RebindDeliveryConsumer": { "type": "object", "additionalProperties": false, "required": ["iss", "sub"], "properties": { "iss": { "type": "string", "maxLength": 512 }, "sub": { "type": "string", "maxLength": 255 }, "azp": { "type": "string", "maxLength": 255 } } },
+      "RegisterDeliverySubscription": { "type": "object", "additionalProperties": false, "required": ["entityType"], "properties": { "entityType": { "$ref": "#/components/schemas/Identifier" }, "targetFreshnessSeconds": { "type": "integer", "minimum": 1 }, "fieldAllowlist": { "type": "array", "items": { "type": "string", "maxLength": 255 } } } },
+      "SetDeliveryProjection": { "type": "object", "additionalProperties": false, "properties": { "fieldAllowlist": { "type": "array", "items": { "type": "string", "maxLength": 255 } }, "contractRevision": { "type": "integer", "minimum": 1 } } },
+      "WithdrawMaster": { "type": "object", "additionalProperties": false, "required": ["reason"], "properties": { "reason": { "type": "string", "minLength": 3, "maxLength": 2000 } } },
+      "BuildDeliverySnapshot": { "type": "object", "additionalProperties": false, "properties": { "pageSize": { "type": "integer", "minimum": 1 } } },
+      "DeliveryConsumer": { "type": "object", "required": ["consumerId", "iss", "sub", "displayName", "active"], "properties": { "consumerId": { "$ref": "#/components/schemas/Uuid" }, "iss": { "type": "string" }, "sub": { "type": "string" }, "displayName": { "type": "string" }, "active": { "type": "boolean" } } },
+      "DeliverySubscription": { "type": "object", "required": ["subscriptionId", "consumerId", "entityType", "active"], "properties": { "subscriptionId": { "$ref": "#/components/schemas/Uuid" }, "consumerId": { "$ref": "#/components/schemas/Uuid" }, "entityType": { "$ref": "#/components/schemas/Identifier" }, "active": { "type": "boolean" }, "targetFreshnessSeconds": { "type": "integer" }, "projectionRevision": { "type": "integer" }, "contractRevision": { "type": "integer" } } },
+      "DeliverySnapshotPart": { "type": "object", "required": ["partNumber", "itemCount", "byteCount", "sha256"], "properties": { "partNumber": { "type": "integer" }, "itemCount": { "type": "integer" }, "byteCount": { "type": "integer" }, "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" } } },
+      "DeliverySnapshotManifest": { "type": "object", "required": ["snapshotId", "subscriptionId", "state", "streamSha256", "parts"], "properties": { "snapshotId": { "$ref": "#/components/schemas/Uuid" }, "subscriptionId": { "$ref": "#/components/schemas/Uuid" }, "state": { "type": "string", "enum": ["BUILDING", "READY", "FAILED"] }, "generation": { "type": "integer" }, "cutAt": { "type": "string", "format": "date-time" }, "itemCount": { "type": "integer" }, "partCount": { "type": "integer" }, "byteCount": { "type": "integer" }, "streamSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" }, "projectionRevision": { "type": "integer" }, "contractRevision": { "type": "integer" }, "entityType": { "$ref": "#/components/schemas/Identifier" }, "mediaType": { "type": "string" }, "finalizedAt": { "type": "string", "format": "date-time" }, "parts": { "type": "array", "items": { "$ref": "#/components/schemas/DeliverySnapshotPart" } } } },
       "Uuid": { "type": "string", "format": "uuid" },
       "Identifier": { "type": "string", "pattern": "^[a-z][a-z0-9-]{1,62}$" },
       "SourceFactPayload": {

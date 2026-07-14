@@ -4,6 +4,7 @@ import io.datapulse.delivery.api.OutboxReadPort;
 import io.datapulse.persistence.internal.Db;
 import io.datapulse.persistence.internal.JdbcAtomicMutationStore;
 import io.datapulse.persistence.internal.JdbcChangeReadPort;
+import io.datapulse.persistence.internal.JdbcDeliveryReadPort;
 import io.datapulse.persistence.internal.JdbcIngestionReadPort;
 import io.datapulse.persistence.internal.JdbcMasterDataReadPort;
 import io.datapulse.persistence.internal.JdbcModelReadPort;
@@ -23,6 +24,7 @@ public final class Persistence implements AutoCloseable {
     private final MasterDataReadPort masterData;
     private final StewardshipReadPort stewardship;
     private final ChangeReadPort changes;
+    private final DeliveryReadPort delivery;
     private final ModelReadPort models;
     private final IngestionReadPort ingestion;
     private final WorkerReadPort worker;
@@ -39,6 +41,7 @@ public final class Persistence implements AutoCloseable {
         this.masterData = new JdbcMasterDataReadPort(db);
         this.stewardship = new JdbcStewardshipReadPort(db);
         this.changes = new JdbcChangeReadPort(db);
+        this.delivery = new JdbcDeliveryReadPort(db);
         this.models = new JdbcModelReadPort(db);
         this.ingestion = new JdbcIngestionReadPort(db);
         this.worker = new JdbcWorkerReadPort(db);
@@ -64,6 +67,10 @@ public final class Persistence implements AutoCloseable {
 
     public ChangeReadPort changes() {
         return changes;
+    }
+
+    public DeliveryReadPort delivery() {
+        return delivery;
     }
 
     public ModelReadPort models() {

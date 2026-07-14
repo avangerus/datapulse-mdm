@@ -5,7 +5,7 @@ import java.util.Map;
 
 public final class FunctionRegistry {
 
-    public enum Kind { UUID, TEXT, BIGINT, NUMERIC, BOOLEAN, JSONB, UUID_ARRAY, TIMESTAMPTZ }
+    public enum Kind { UUID, TEXT, BIGINT, INTEGER, NUMERIC, BOOLEAN, JSONB, UUID_ARRAY, TIMESTAMPTZ }
 
     public record SqlParam(String name, Kind kind) {
     }
@@ -192,7 +192,35 @@ public final class FunctionRegistry {
                     new SqlParam("p_reason", Kind.TEXT))),
             Map.entry("activate-mapping-version", binding("mdm_api.activate_mapping_version",
                     new SqlParam("p_mapping_version_id", Kind.UUID),
-                    new SqlParam("p_reason", Kind.TEXT)))
+                    new SqlParam("p_reason", Kind.TEXT))),
+            // Consumer Delivery (V0024): publication withdrawal + consumer/subscription/projection
+            // registry + consistent-cut snapshot build. All postgres-owned SECURITY DEFINER.
+            Map.entry("withdraw-master", binding("mdm_api.withdraw_master",
+                    new SqlParam("p_master_entity_id", Kind.UUID),
+                    new SqlParam("p_reason", Kind.TEXT))),
+            Map.entry("register-consumer", binding("mdm_api.register_consumer",
+                    new SqlParam("p_iss", Kind.TEXT),
+                    new SqlParam("p_sub", Kind.TEXT),
+                    new SqlParam("p_azp", Kind.TEXT),
+                    new SqlParam("p_display_name", Kind.TEXT))),
+            Map.entry("rebind-consumer", binding("mdm_api.rebind_consumer",
+                    new SqlParam("p_consumer_id", Kind.UUID),
+                    new SqlParam("p_iss", Kind.TEXT),
+                    new SqlParam("p_sub", Kind.TEXT),
+                    new SqlParam("p_azp", Kind.TEXT))),
+            Map.entry("register-subscription", binding("mdm_api.register_subscription",
+                    new SqlParam("p_consumer_id", Kind.UUID),
+                    new SqlParam("p_entity_type", Kind.TEXT),
+                    new SqlParam("p_target_freshness_seconds", Kind.INTEGER),
+                    new SqlParam("p_field_allowlist", Kind.JSONB))),
+            Map.entry("set-projection", binding("mdm_api.set_projection",
+                    new SqlParam("p_subscription_id", Kind.UUID),
+                    new SqlParam("p_field_allowlist", Kind.JSONB),
+                    new SqlParam("p_contract_revision", Kind.INTEGER))),
+            Map.entry("build-delivery-snapshot", binding("mdm_api.build_delivery_snapshot",
+                    new SqlParam("p_consumer_id", Kind.UUID),
+                    new SqlParam("p_subscription_id", Kind.UUID),
+                    new SqlParam("p_page_size", Kind.INTEGER)))
     );
 
     private FunctionRegistry() {
