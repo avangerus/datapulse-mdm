@@ -50,10 +50,10 @@ const MANIFEST = {
   "quality-gate.mjs": "b21afecb317b01a73aa1a0fc51968da4ad579ad5c0ebe037102e540527862825",
   "pre-tool.mjs": "37feb8e9005639bdb024a9b0c4a2e692f2be96c78b8a1f4a1e6b22f59b743f95",
   "settings.json": "b5e65b7cb8c4231d00324bfac35200fbc5f85ef7d6a255ab96381c5248d6f183",
-  "README.md": "e7b461b224d3624328b1b18892939deecdc885f73eeb43309d83cb7494f36024",
+  "README.md": "b8cd3c9164084b4854934dcd6af1ae11242704cfd7265144b932299542a55c05",
   "e2e-phase1.mjs": "fcb07d95e5212999cf36371e1fcf088a9b302985a3a25554357d42c6beab90e9",
-  "install-bundle.mjs": "a6b4517716bc7c1d1133f9354d1e18bcefdedc76090ab8622d46ef1b0cf605a5",
-  [SELF_NAME]: "66a36f813f0bf0ab08bc5b0a7c1aba583ecc51385dd00f9b5760de4d8755c807",
+  "install-bundle.mjs": "18d154718715a6a8d384598c372e7acf769e1fc982ba61058ea01515cc6e0d7b",
+  [SELF_NAME]: "1bc8b347fbc18d941e5f150cac47b547fbe4c30c4aea530009e65dde1bb98491",
 };
 
 function sha256Of(path) {

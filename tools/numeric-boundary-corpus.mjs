@@ -39,7 +39,14 @@
 // append-source-record receipt and the unsupported record's derived key <base>|reject|1 carries a
 // reject-source-record receipt — exactly two, none under the base key or the failed append key <base>|1; the
 // correlation carries BOTH a source-record.appended and a source-record.rejected audit event and BOTH a
-// source-record.received.v1 and a source-record.rejected.v1 outbox event. Atomic load creates exactly one batch
+// source-record.received.v1 and a source-record.rejected.v1 outbox event. The bulk receipts are TRANSACTIONALLY
+// BOUND: the tenant's ingestion-command receipt count grows by EXACTLY two and the new key set equals EXACTLY
+// the two derived keys, and each receipt's result_id must equal the id of the REAL created object (append ->
+// the good source_record_version id; reject -> the source_record_rejection id), each resolved by its full
+// business identity (tenant + source system + source entity type + external id). The delta is measured over the
+// ingestion command types — everything the bulk request itself can write — because the async outbox worker
+// legitimately writes OTHER receipt types (add-membership et al.) for the same tenant at poller cadence, which
+// no immediate around-the-request count can deterministically include. Atomic load creates exactly one batch
 // on success and rolls it (and everything else) back on any bad element.
 //
 // Corpus integrity (not a count): the set of file-vector IDs must EXACTLY equal EXPECTED_FILE_IDS, and the set
@@ -66,6 +73,7 @@ import { join } from "node:path";
 const sha256Hex = (s) => createHash("sha256").update(s, "utf8").digest("hex");
 const md5Hex = (s) => createHash("md5").update(s, "utf8").digest("hex");
 const sq = (v) => `'${String(v).replace(/'/gu, "''")}'`;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 const RECEIPT_PROTOCOL = "datapulse-numeric-corpus/1";
 const VECTORS_RELATIVE = ["tools", "numeric-golden-vectors.json"];
@@ -246,9 +254,10 @@ export async function runNumericBoundaryCorpus({ root, postRaw, dbQuery, tenantI
   };
 
   const T = tenantId;
+  const ENTITY_TYPE = "numeric-fact"; // the sourceEntityType every corpus request carries; also the full-business-identity key below
   const ext = (id) => `NUM-${runId}-${id}`;
   const singleBody = (system, externalId, payloadJson, checksum) =>
-    `{"sourceSystem":${JSON.stringify(system)},"sourceEntityType":"numeric-fact","externalId":${JSON.stringify(externalId)},"schemaVersion":1,"payload":${payloadJson},"checksum":"${checksum}"}`;
+    `{"sourceSystem":${JSON.stringify(system)},"sourceEntityType":${JSON.stringify(ENTITY_TYPE)},"externalId":${JSON.stringify(externalId)},"schemaVersion":1,"payload":${payloadJson},"checksum":"${checksum}"}`;
   const num1 = (sql) => Number(dbQuery(sql).trim());
 
   // --- tenant-scoped side-effect counters ---
@@ -257,6 +266,19 @@ export async function runNumericBoundaryCorpus({ root, postRaw, dbQuery, tenantI
   const rejectionCount = (externalId) => num1(`SELECT count(*) FROM mdm_data.source_record_rejection WHERE tenant_id=${sq(T)} AND external_id=${sq(externalId)};`);
   const receiptCount = (idem) => num1(`SELECT count(*) FROM mdm_delivery.command_receipt WHERE tenant_id=${sq(T)} AND idempotency_key=${sq(idem)};`);
   const receiptTypeCount = (idem, commandType) => num1(`SELECT count(*) FROM mdm_delivery.command_receipt WHERE tenant_id=${sq(T)} AND idempotency_key=${sq(idem)} AND command_type=${sq(commandType)};`);
+  // P3-I2-R10 (continuation): the bulk request path can write receipts ONLY through the two ingestion command
+  // types below (append -> 'append-source-record'; per-record and explicit rejects -> 'reject-source-record').
+  // The async outbox worker writes OTHER command types for the SAME tenant at poller cadence — live ground
+  // truth: 'add-membership' for every accepted ingest without a published model (MatchingHandler's
+  // standalone-master path; 91 such receipts / 83 numeric-fact masters observed on staging) — so an ALL-types
+  // tenant count taken immediately around the bulk request is inherently racy. The transactional-binding delta
+  // is therefore taken over the ingestion command types (everything the bulk transaction itself can write) and
+  // additionally as an exact SET difference of idempotency keys, which is stronger than a bare count: the two
+  // new receipts must be EXACTLY the two derived keys — nothing extra, nothing missing, nothing else's.
+  const INGESTION_RECEIPT_TYPES = "('append-source-record','reject-source-record')";
+  const ingestionReceiptCount = () => num1(`SELECT count(*) FROM mdm_delivery.command_receipt WHERE tenant_id=${sq(T)} AND command_type IN ${INGESTION_RECEIPT_TYPES};`);
+  const ingestionReceiptKeys = () => new Set(dbQuery(`SELECT idempotency_key::text FROM mdm_delivery.command_receipt WHERE tenant_id=${sq(T)} AND command_type IN ${INGESTION_RECEIPT_TYPES};`).split(/\r?\n/).map((s) => s.trim()).filter(Boolean));
+  const receiptResultId = (idem, commandType) => dbQuery(`SELECT result_id::text FROM mdm_delivery.command_receipt WHERE tenant_id=${sq(T)} AND idempotency_key=${sq(idem)} AND command_type=${sq(commandType)};`).trim();
   const auditCount = (corr) => num1(`SELECT count(*) FROM mdm_audit.audit_event WHERE tenant_id=${sq(T)} AND correlation_id=${sq(corr)};`);
   const auditActionCount = (corr, action) => num1(`SELECT count(*) FROM mdm_audit.audit_event WHERE tenant_id=${sq(T)} AND correlation_id=${sq(corr)} AND action=${sq(action)};`);
   const outboxCount = (corr) => num1(`SELECT count(*) FROM mdm_delivery.outbox_event WHERE tenant_id=${sq(T)} AND correlation_id=${sq(corr)};`);
@@ -359,6 +381,8 @@ export async function runNumericBoundaryCorpus({ root, postRaw, dbQuery, tenantI
     const rec = (externalId, payloadJson, checksum) => singleBody(sourceSystem, externalId, payloadJson, checksum);
     const body = `{"records":[${rec(okExt, okNumeric.raw, okNumeric.sha256)},${rec(badExt, badVector.raw, badVector.sha256)}],"rejections":[]}`;
     const batchBefore = batchCount();
+    const receiptsBefore = ingestionReceiptCount();
+    const receiptKeysBefore = ingestionReceiptKeys();
     const r = await postRaw("/source-records/bulk", body, { correlationId, idempotencyKey });
     if (r.status !== 202) throw new Error(`bulk: expected 202, got ${r.status}: ${JSON.stringify(r.body)}`);
     // supported record (index 0): stored exactly, no rejection
@@ -375,6 +399,25 @@ export async function runNumericBoundaryCorpus({ root, postRaw, dbQuery, tenantI
     eq("bulk: reject receipt <base>|reject|1", receiptTypeCount(rejectKey1, "reject-source-record"), 1);
     eq("bulk: no receipt under base key", receiptCount(idempotencyKey), 0);
     eq("bulk: no receipt under failed append key <base>|1", receiptCount(failedAppendKey1), 0);
+    // P3-I2-R10 (continuation): FULL transactional binding of the bulk receipts.
+    // (a) The tenant gained EXACTLY two ingestion-command receipts, and as a SET the new keys are EXACTLY the
+    //     two derived ones — a third receipt appearing in the window, or one of ours missing, fails here.
+    eq("bulk: tenant receipt delta (ingestion command types)", ingestionReceiptCount() - receiptsBefore, 2);
+    const newKeys = [...ingestionReceiptKeys()].filter((key) => !receiptKeysBefore.has(key)).sort();
+    const expectedNewKeys = [appendKey0, rejectKey1].sort();
+    if (newKeys.length !== 2 || newKeys[0] !== expectedNewKeys[0] || newKeys[1] !== expectedNewKeys[1]) {
+      throw new Error(`bulk: new tenant receipt key set is not exactly the two derived keys (expected [${expectedNewKeys}], got [${newKeys}])`);
+    }
+    // (b) The append receipt binds to the REAL created object: its result_id must equal the id of the good
+    //     source_record_version resolved by FULL business identity (tenant + source system + source entity type
+    //     + external id). A receipt with the right key/type but an arbitrary result_id fails here.
+    const goodVersionId = dbQuery(`SELECT v.id::text FROM mdm_data.source_record_version v JOIN mdm_data.source_record r ON r.id=v.source_record_id AND r.tenant_id=v.tenant_id WHERE v.tenant_id=${sq(T)} AND r.source_system=${sq(sourceSystem)} AND r.source_entity_type=${sq(ENTITY_TYPE)} AND r.external_id=${sq(okExt)};`).trim();
+    if (!UUID_RE.test(goodVersionId)) throw new Error(`bulk: could not resolve exactly one good source_record_version by full business identity (got '${goodVersionId}')`);
+    eq("bulk: append receipt result_id binds to the created source_record_version", receiptResultId(appendKey0, "append-source-record"), goodVersionId);
+    // (c) The reject receipt binds the same way to the REAL created rejection row.
+    const badRejectionId = dbQuery(`SELECT id::text FROM mdm_data.source_record_rejection WHERE tenant_id=${sq(T)} AND source_system=${sq(sourceSystem)} AND source_entity_type=${sq(ENTITY_TYPE)} AND external_id=${sq(badExt)};`).trim();
+    if (!UUID_RE.test(badRejectionId)) throw new Error(`bulk: could not resolve exactly one source_record_rejection by full business identity (got '${badRejectionId}')`);
+    eq("bulk: reject receipt result_id binds to the created source_record_rejection", receiptResultId(rejectKey1, "reject-source-record"), badRejectionId);
     // bulk opens no ingestion batch
     eq("bulk: batch delta", batchCount() - batchBefore, 0);
     // the correlation carries BOTH an appended and a rejected event, on both audit and outbox
@@ -384,7 +427,7 @@ export async function runNumericBoundaryCorpus({ root, postRaw, dbQuery, tenantI
     ge("bulk: outbox rejected", outboxTypeCount(correlationId, "source-record.rejected.v1"), 1);
     record("bulk-partial");
   }
-  log("bulk: derived-key receipts exact (append <base>|0, reject <base>|reject|1; none for base or failed append key); one allowed rejection row, no version, no batch; appended+rejected on audit and outbox");
+  log("bulk: transactional receipt binding exact (ingestion-type delta 2; new keys == {append <base>|0, reject <base>|reject|1}; result_id -> real version/rejection ids by full business identity; none for base or failed append key); one allowed rejection row, no version, no batch; appended+rejected on audit and outbox");
 
   // ---- atomic load: all-supported exact (creates exactly one batch + receipt); mixed with one unsupported
   //      -> full rollback (zero side effects everywhere, no batch). ----

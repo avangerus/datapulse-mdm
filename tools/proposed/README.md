@@ -66,13 +66,19 @@ node tools\proposed\install-bundle.mjs <reviewed-HEAD-sha>
    транзакционным `INSTALL_TX_NONCE` (единственный запуск, которому разрешено пройти при открытом
    журнале); он обязан выйти 0 (все гейты зелёные, включая `HOOK_INTEGRITY` / `MANDATORY_STAGES` /
    `NUMERIC_BOUNDARY` / `INSTALL_JOURNAL`).
-6. **commit / rollback** — при успехе журнал и резервные копии удаляются. При любой ошибке (сбой
-   копирования, незелёный post-verify, `SIGINT`/`SIGTERM`) выполняется идемпотентный откат: каждая
-   цель восстанавливается из резервной копии (`quality-gate.mjs` — **последним**), и `sha256`
-   каждого восстановленного файла сверяется с исходным. Только если ВСЕ файлы побайтово равны
-   оригиналу — журнал/копии удаляются и дерево объявляется неизменным. Если хоть один restore не
-   удался/не совпал по hash — журнал и копии СОХРАНЯЮТСЯ, печатается `RECOVERY_REQUIRED`, новая
-   установка запрещена, а `rollback complete` НЕ печатается.
+6. **commit / rollback c барьером** — при успехе журнал и резервные копии удаляются. При любой ошибке
+   (сбой копирования, незелёный post-verify, `SIGINT`/`SIGTERM`) выполняется идемпотентный откат за
+   **commit barrier** (продолжение R10): (0) до ПЕРВОГО restore каждая резервная копия обязана
+   существовать и совпасть по `sha256` с записанным оригиналом — иначе НИЧЕГО не восстанавливается и
+   journal-aware `quality-gate` остаётся активным; (1) все цели, КРОМЕ `quality-gate.mjs`,
+   восстанавливаются и hash-проверяются с остановкой на первой ошибке — старый (journal-unaware)
+   `quality-gate` при любой ошибке НЕ восстанавливается; (2) старый `quality-gate` — **последним**,
+   только после успешной проверки всех остальных original-hash'ей; (3) затем повторно сверяется ВЕСЬ
+   original-набор. Только после полного совпадения журнал/копии удаляются и печатается
+   `rollback complete`. На любом сбое барьера журнал и копии СОХРАНЯЮТСЯ, печатается
+   `RECOVERY_REQUIRED`, новая установка запрещена, `rollback complete` НЕ печатается — и, поскольку
+   активным остаётся journal-aware `quality-gate`, обычный прогон гейта над смешанным деревом
+   гарантированно красный (`INSTALL_JOURNAL`).
 
 После успеха — `node tools/full-gate.mjs` для полного доказательства обязательных стадий (включая
 receipt-проверку numeric-corpus), затем закоммитить установленные файлы.
@@ -505,6 +511,26 @@ control вне набора → allow; `settings`-matcher реально пок�
 post-verify, идемпотентный откат по сигналу, recover-first при leftover-журнале, `RECOVERY_REQUIRED`
 при сбое restore). Новый гейт `INSTALL_JOURNAL` держит обычный прогон красным, пока журнал открыт,
 кроме запуска с транзакционным nonce.
+
+### P3-I2-R10, продолжение (после независимого REJECT 33b82bd) — два blocker'а той же матрицы
+
+**A. Transactional binding bulk-receipts (`tools/numeric-boundary-corpus.mjs`):** corpus фиксирует
+количество и точное МНОЖЕСТВО ingestion-receipt-ключей tenant'а до/после bulk: дельта РОВНО 2 и новые
+ключи РОВНО {`<base>|0`, `<base>|reject|1`}; `result_id` каждого receipt обязан равняться id реально
+созданного объекта — good `source_record_version` для append, `source_record_rejection` для reject, —
+найденного по полному business identity (tenant + source_system + source_entity_type + external_id);
+для base-ключа и failed-append `<base>|1` receipts нет. Дельта считается по ingestion-типам команд
+(`append-source-record`/`reject-source-record`) — всему, что bulk-путь способен записать: асинхронный
+outbox-воркер легитимно пишет в ту же таблицу ДРУГИЕ типы (`add-membership` на каждый ingest без
+опубликованной модели — standalone-master путь MatchingHandler), поэтому «все типы разом» вокруг
+запроса недетерминированы by design; SET-равенство новых ключей строго сильнее голого счётчика.
+
+**B. Rollback commit barrier (`tools/proposed/install-bundle.mjs`):** см. пункт 6 выше — валидация
+всех backups до первого restore (иначе restore-nothing + `RECOVERY_REQUIRED` при живом journal-aware
+гейте), stop-on-first-error для non-gate целей, старый `quality-gate` строго последним, полная сверка
+original-набора перед удалением журнала и печатью `rollback complete`. Fault-knobs для проб:
+`INSTALL_FAULT=fail-restore-<basename>` и `INSTALL_FAULT=crash-before-gate-restore` (в дополнение к
+`crash-after-copy-<n>`).
 
 ## Принципиальная граница (не решается внутри репозитория)
 

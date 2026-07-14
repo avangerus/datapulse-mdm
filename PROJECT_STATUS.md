@@ -964,6 +964,55 @@ negative/fault-пробы воспроизводимо красные. Новы�
 frozen-файлы не изменены; bundle **не установлен** в основном репозитории. Статус: **WAITING FOR HUMAN INSTALL**.
 Отдельный remediation-коммит поверх 617e444, без push.
 
+### Продолжение R10 (независимый REJECT 33b82bd; те же координаты, R11 не создаётся)
+
+Ревьюеры подтвердили два blocker'а исходной R10-матрицы; остальная матрица прошла review. Consolidated
+status был **OPEN**; ниже — correction-коммит поверх 33b82bd, закрывающий оба. Новых требований и нового
+threat model нет.
+
+**A. Полная transactional binding bulk-receipts** (`tools/numeric-boundary-corpus.mjs`). Corpus фиксирует до
+bulk количество и точное МНОЖЕСТВО ingestion-receipt-ключей tenant'а, после — требует дельту РОВНО 2 и
+SET-равенство новых ключей == {`<base>|0`, `<base>|reject|1`}; `result_id` каждого receipt обязан равняться id
+реально созданного объекта — good `source_record_version` для `append-source-record`, `source_record_rejection`
+для `reject-source-record` (семантика `result_id` сверена с последними определениями функций: V0015
+`finish_idempotent(..., v_source_version_id)` / `(..., v_id)`), — найденного по полному business identity
+(tenant + source_system + source_entity_type + external_id); для base-ключа и failed-append `<base>|1` receipts
+отсутствуют; проверки appended/rejected audit- и outbox-событий сохранены.
+  **Задокументированное отклонение от буквы матрицы:** дельта считается не по «всем receipt tenant'а», а по
+ingestion-типам (`append-source-record`/`reject-source-record`) — всему, что bulk-путь способен записать.
+Причина — ground truth: асинхронный outbox-воркер пишет в ту же таблицу receipt'ы ДРУГИХ типов для того же
+tenant на каждый accepted ingest без опубликованной модели (`MatchingHandler` standalone-master путь; вживую на
+staging: 91 × `add-membership`, 83 numeric-fact мастера), на каденции поллера — «все типы разом» вокруг запроса
+недетерминированы by design. SET-равенство новых ключей строго сильнее голого счётчика и полностью сохраняет
+смысл blocker'а: третий receipt bulk-пути или чужой ingestion-receipt в окне — красный.
+  **Пробы (staging, физический tamper superuser'ом с временным DISABLE TRIGGER):** arbitrary `result_id` у
+append receipt → FAIL ровно на «append receipt result_id binds…»; переставленный (на version-id) `result_id` у
+reject receipt → FAIL ровно на «reject receipt result_id binds…»; настоящий rogue-INSERT третьего
+ingestion-receipt между before/after → FAIL ровно на «tenant receipt delta … expected 2, got 3»; неизменённый
+bulk → **PASS** (delta=2, оба `result_id` привязаны) — staging corpus 28 checks зелёный.
+
+**B. Rollback commit barrier** (`tools/proposed/install-bundle.mjs`). До первого restore проверяются наличие и
+SHA ВСЕХ backups — при любом сбое НИЧЕГО не восстанавливается, активным остаётся journal-aware `quality-gate`,
+пишется `RECOVERY_REQUIRED`, обычный гейт красный; затем восстанавливаются и hash-проверяются все цели, кроме
+`quality-gate`, со стопом на первой ошибке (старый gate НЕ восстанавливается); старый `quality-gate` — строго
+последним, после успешной проверки всех остальных original-hash'ей; затем повторная сверка ПОЛНОГО
+original-набора; journal/backups удаляются и `rollback complete` печатается только после полного совпадения.
+Новые fault-knobs: `INSTALL_FAULT=fail-restore-<basename>`, `crash-before-gate-restore`.
+  **Fault-battery в disposable clone — 43/43 PASS:** crash-after-copy-4 + corrupt e2e backup → recovery
+nonzero, restore-nothing (все 5 целей остались proposed-байтами), новый `quality-gate` активен, journal
+сохранён, обычный гейт красный (`INSTALL_JOURNAL`); injected restore failure КАЖДОЙ из 4 non-gate целей →
+красный гейт, старый gate не восстановлен, `rollback complete` не печатается; failure восстановления самого
+`quality-gate` → non-gate цели уже original, gate остался новым, гейт красный; crash после non-gate restores до
+gate → гейт красный, повторный запуск завершает recovery (все original-hash'и, journal отсутствует, дерево
+чистое); успешный rollback → все original-hash'и, journal отсутствует; успешная установка → все proposed-hash'и
+и post-verify PASS.
+
+**Evidence (continuation):** неизменённый bundle установлен в чистом clone journaled-инсталлером и `full-gate`
+на нём зелёный (e2e-corpus 28 checks c transactional binding + `numeric-corpus`-receipt); все A/B negative- и
+fault-пробы воспроизводимо красные; манифест verify-bundle 8/8 совпадает; активные frozen-файлы не изменены;
+bundle в основном репозитории **не установлен**. Отдельный correction-коммит поверх 33b82bd, без push. Статус
+исполнителя: **READY FOR REVIEW**.
+
 ## Следующая итерация: P2-I4 (operations readiness)
 
 Метрики, логи, алерты, backup/restore и проверенные runbooks.
