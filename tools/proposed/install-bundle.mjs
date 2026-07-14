@@ -14,13 +14,18 @@
 //   * Post-verify runs the freshly-installed quality-gate WITH the transaction nonce (INSTALL_TX_NONCE) — the only
 //     invocation allowed to pass while the journal is open.
 //   * On success the journal + backups are removed (commit). On ANY failure — a copy error, a non-green
-//     post-verify, or a SIGINT/SIGTERM — it performs an idempotent rollback: every target is restored from its
-//     backup (quality-gate LAST, so the guard stays red until the very end) and each restored file's sha256 is
-//     checked against the recorded original. Only if every file is byte-identical to its original are the journal
-//     and backups removed and the tree declared unchanged.
-//   * If a restore fails or a restored hash does not match, the journal and backups are KEPT, the phase is set to
-//     recovery-required, and it prints RECOVERY_REQUIRED and exits non-zero — it never prints "rollback complete"
-//     and refuses to start a new install until recovery succeeds.
+//     post-verify, or a SIGINT/SIGTERM — it performs an idempotent rollback behind a COMMIT BARRIER
+//     (P3-I2-R10 continuation): (0) before the FIRST restore every backup must exist and hash-match its recorded
+//     original, else NOTHING is restored and the journal-aware quality-gate stays in place; (1) every NON-GATE
+//     target is restored and hash-verified, stopping at the first failure, with the old quality-gate NOT
+//     restored on any failure; (2) the old (journal-unaware) quality-gate is restored LAST, only after every
+//     other original hash verified; (3) the FULL original set is re-verified, and only after a complete match
+//     are the journal and backups removed and "rollback complete" printed.
+//   * If any barrier phase fails, the journal and backups are KEPT, the phase is set to recovery-required, and
+//     it prints RECOVERY_REQUIRED and exits non-zero — it never prints "rollback complete" on any failure path
+//     and refuses to start a new install until recovery succeeds. Because the journal-aware quality-gate is the
+//     one left active in every failure state, an ordinary `node tools/quality-gate.mjs` stays red
+//     (INSTALL_JOURNAL) over any mixed tree.
 //   * A subsequent run first detects a leftover journal (from an abrupt kill) and recovers from it before doing
 //     anything else, so the outcome is always either fully-original or an explicit RECOVERY_REQUIRED — never a
 //     mixed/half-installed tree reported as success.
@@ -42,6 +47,10 @@ const gitDir = join(root, ".git");
 // abrupt kill (process.exit, no signal handler, no rollback) right after the n-th file copy, leaving an open
 // journal so a subsequent run must recover the original state. This is the cross-platform stand-in for a
 // SIGKILL/SIGTERM mid-transaction (Windows cannot deliver POSIX signals to a JS handler reliably).
+// P3-I2-R10 (continuation) adds two rollback-barrier knobs: INSTALL_FAULT=fail-restore-<basename> injects a
+// deterministic failure at the moment that target would be restored (probing the stop-barrier for each non-gate
+// target and for the quality-gate itself), and INSTALL_FAULT=crash-before-gate-restore simulates an abrupt kill
+// after the non-gate restores but before the quality-gate restore (probing repeatable recovery).
 const FAULT = process.env.INSTALL_FAULT ?? "";
 const JOURNAL_PATH = join(gitDir, "datapulse-bundle-install.journal.json");
 
@@ -91,37 +100,85 @@ function readJournal() {
   try { return JSON.parse(readFileSync(JOURNAL_PATH, "utf8")); } catch { return null; }
 }
 
-// Idempotent restore of every file recorded in a journal to its original bytes. quality-gate.mjs is restored
-// LAST (FILES order reversed). Returns { ok: true } if every file is byte-identical to its recorded original, or
-// { ok: false, failures: [...] } otherwise. Never deletes anything on failure.
+// P3-I2-R10 (continuation): rollback COMMIT BARRIER. A failed install must never half-restore itself into a
+// state an ordinary gate run reports green. The old quality-gate is journal-UNAWARE: restoring it while any
+// other target is still swapped (or unverifiable) would let a plain `node tools/quality-gate.mjs` come up green
+// over a mixed tree. Therefore:
+//   phase 0 — before the FIRST restore, EVERY backup must exist and hash-match its recorded original; if any is
+//             missing or corrupt, NOTHING is restored — in particular the journal-aware quality-gate installed
+//             first stays in place, so with the kept journal every ordinary gate run stays red;
+//   phase 1 — every NON-GATE target is restored and hash-verified, stopping at the FIRST failure; the old
+//             quality-gate is NOT restored on any failure;
+//   phase 2 — the old quality-gate is restored LAST, only after every other original hash verified;
+//   phase 3 — the FULL original target set is re-verified; only after a complete match may the caller drop the
+//             journal/backups and print "rollback complete".
+// Returns { ok: true } or { ok: false, failures: [...] }. Never deletes anything on failure.
 function restoreFromJournal(journal, contextLabel) {
   console.error(`\ninstall-bundle: RESTORING original state (${contextLabel}) from ${journal.backupDir}`);
-  const ordered = [...journal.files].sort((a, b) => {
-    // restore quality-gate.mjs last
-    const qg = "tools/quality-gate.mjs";
-    if (a.target === qg) return 1;
-    if (b.target === qg) return -1;
-    return 0;
-  });
-  const failures = [];
-  for (const file of ordered) {
-    const destAbs = join(root, file.target);
+  const GATE_TARGET = "tools/quality-gate.mjs";
+  // phase 0 — validate every backup BEFORE touching anything.
+  const preFailures = [];
+  for (const file of journal.files) {
     try {
-      const backup = readFileSync(file.backup);
-      if (sha256(backup) !== file.originalSha256) {
-        failures.push(`${file.target}: BACKUP is corrupt (sha mismatch); refusing to restore from it`);
-        continue;
+      if (sha256(readFileSync(file.backup)) !== file.originalSha256) {
+        preFailures.push(`${file.target}: backup is corrupt (sha mismatch)`);
       }
-      atomicWrite(destAbs, backup);
-      try { chmodSync(destAbs, file.originalMode); } catch { /* mode restore best effort (win32) */ }
-      const after = sha256(readFileSync(destAbs));
-      if (after !== file.originalSha256) failures.push(`${file.target}: restored bytes do not match the recorded original`);
-      else console.error(`  restored ${file.target}`);
     } catch (error) {
-      failures.push(`${file.target}: ${error.message}`);
+      preFailures.push(`${file.target}: backup missing/unreadable (${error.message})`);
     }
   }
-  return failures.length ? { ok: false, failures } : { ok: true };
+  if (preFailures.length) {
+    console.error("install-bundle: pre-restore backup validation FAILED — restoring NOTHING; the journal-aware quality-gate stays in place, so ordinary gate runs remain red:");
+    for (const failure of preFailures) console.error(`    ${failure}`);
+    return { ok: false, failures: preFailures };
+  }
+  const restoreOne = (file) => {
+    if (FAULT === `fail-restore-${basename(file.target)}`) {
+      throw new Error(`injected restore failure (INSTALL_FAULT=${FAULT})`);
+    }
+    const destAbs = join(root, file.target);
+    atomicWrite(destAbs, readFileSync(file.backup));
+    try { chmodSync(destAbs, file.originalMode); } catch { /* mode restore best effort (win32) */ }
+    if (sha256(readFileSync(destAbs)) !== file.originalSha256) {
+      throw new Error("restored bytes do not match the recorded original");
+    }
+    console.error(`  restored ${file.target}`);
+  };
+  // phase 1 — non-gate targets, stopping at the FIRST failure; the gate is never touched on a failure.
+  for (const file of journal.files.filter((entry) => entry.target !== GATE_TARGET)) {
+    try {
+      restoreOne(file);
+    } catch (error) {
+      console.error(`install-bundle: restore STOPPED at ${file.target} (${error.message}); the old quality-gate is NOT restored, so ordinary gate runs stay red`);
+      return { ok: false, failures: [`${file.target}: ${error.message}`] };
+    }
+  }
+  if (FAULT === "crash-before-gate-restore") {
+    console.error("install-bundle: [TEST] simulating abrupt termination after the non-gate restores, before the quality-gate restore");
+    process.exit(137);
+  }
+  // phase 2 — the old quality-gate, last, only now that every other original hash verified.
+  const gateEntry = journal.files.find((entry) => entry.target === GATE_TARGET);
+  if (gateEntry) {
+    try {
+      restoreOne(gateEntry);
+    } catch (error) {
+      console.error(`install-bundle: quality-gate restore FAILED (${error.message}); the journal is kept and ordinary gate runs stay red`);
+      return { ok: false, failures: [`${gateEntry.target}: ${error.message}`] };
+    }
+  }
+  // phase 3 — the whole original set must verify before the journal may be dropped.
+  const postFailures = [];
+  for (const file of journal.files) {
+    try {
+      if (sha256(readFileSync(join(root, file.target))) !== file.originalSha256) {
+        postFailures.push(`${file.target}: final hash does not match the recorded original`);
+      }
+    } catch (error) {
+      postFailures.push(`${file.target}: unreadable after restore (${error.message})`);
+    }
+  }
+  return postFailures.length ? { ok: false, failures: postFailures } : { ok: true };
 }
 
 function finalizeRolledBack(journal) {
