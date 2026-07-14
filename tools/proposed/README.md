@@ -36,42 +36,62 @@ node tools/proposed/verify-bundle.mjs 1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b
 грязное дерево — exit-код ненулевой; установка ДОЛЖНА быть отменена, а набор —
 пере-ревьюирован, прежде чем копировать файлы ниже.
 
-## Как применить — ОДНА проверяемая операция (атомарная, с откатом)
+## Как применить — ОДНА проверяемая операция (журналируемая транзакция с восстановлением)
 
 Раньше здесь была последовательность `copy`-команд. Она **не атомарна**: прерывание между
-копированиями оставляет активный гейт в полу-установленном состоянии. P3-I2-R9 заменяет её
-одной **fail-closed** операцией. Вручную, вне Claude Code (скрипт пишет замороженные цели —
-терминал не должен управляться хуками):
+копированиями оставляет активный гейт в полу-установленном состоянии. P3-I2-R10 заменяет её
+одной **журналируемой crash-safe транзакцией**. Вручную, вне Claude Code (скрипт пишет
+замороженные цели — терминал не должен управляться хуками):
 
 ```
 node tools\proposed\install-bundle.mjs <reviewed-HEAD-sha>
 ```
 
-`install-bundle.mjs` выполняет всё как единицу и откатывает при любой ошибке:
+`install-bundle.mjs` — durable-транзакция, исход которой **всегда** либо полностью исходное
+состояние, либо явный `RECOVERY_REQUIRED`; никогда не смешанный/полу-установленный гейт:
 
-1. **verify** — запускает `verify-bundle.mjs <sha>` (reviewed-commit == HEAD, чистое дерево,
+1. **recover-first** — при старте, если найден незакрытый журнал предыдущего (аварийно убитого)
+   прогона, сначала восстанавливается исходное состояние из его резервных копий, и только потом
+   возможна новая установка.
+2. **verify** — запускает `verify-bundle.mjs <sha>` (reviewed-commit == HEAD, чистое дерево,
    sha манифеста). При неудаче НИЧЕГО не трогает.
-2. **backup** — копирует все пять активных целей в свежий каталог резервных копий.
-3. **install** — копирует все пять `tools/proposed/*` поверх активных целей.
-4. **post-verify** — запускает свежеустановленный `tools/quality-gate.mjs`; он обязан выйти 0
-   (все гейты зелёные, включая `HOOK_INTEGRITY` / `MANDATORY_STAGES` / `NUMERIC_BOUNDARY`).
-5. **rollback** — если install или post-verify упал (или что-то бросило исключение), КАЖДАЯ
-   цель восстанавливается из резервной копии. Прерванная установка не оставляет полу-гейта.
+3. **journal + backup под `.git`** — до первой записи каждая цель (её исходные байты `sha256` и
+   режим) сохраняется в резервную копию и в журнал `.git/datapulse-bundle-install.journal.json`;
+   оба переживают убийство процесса.
+4. **atomic install** — каждый файл заменяется атомарно (temp в том же каталоге → `fsync` →
+   `rename` поверх цели). `quality-gate.mjs` устанавливается **первым**: пока журнал не закрыт,
+   обычный `node tools/quality-gate.mjs` (и full-gate, и Stop-хук) **красный** (гейт
+   `INSTALL_JOURNAL`) — так прерванная установка fail-closed.
+5. **post-verify по nonce** — запускается свежеустановленный `tools/quality-gate.mjs` с
+   транзакционным `INSTALL_TX_NONCE` (единственный запуск, которому разрешено пройти при открытом
+   журнале); он обязан выйти 0 (все гейты зелёные, включая `HOOK_INTEGRITY` / `MANDATORY_STAGES` /
+   `NUMERIC_BOUNDARY` / `INSTALL_JOURNAL`).
+6. **commit / rollback** — при успехе журнал и резервные копии удаляются. При любой ошибке (сбой
+   копирования, незелёный post-verify, `SIGINT`/`SIGTERM`) выполняется идемпотентный откат: каждая
+   цель восстанавливается из резервной копии (`quality-gate.mjs` — **последним**), и `sha256`
+   каждого восстановленного файла сверяется с исходным. Только если ВСЕ файлы побайтово равны
+   оригиналу — журнал/копии удаляются и дерево объявляется неизменным. Если хоть один restore не
+   удался/не совпал по hash — журнал и копии СОХРАНЯЮТСЯ, печатается `RECOVERY_REQUIRED`, новая
+   установка запрещена, а `rollback complete` НЕ печатается.
 
-После успеха — `node tools/full-gate.mjs` для полного доказательства обязательных стадий,
-затем закоммитить установленные файлы.
+После успеха — `node tools/full-gate.mjs` для полного доказательства обязательных стадий (включая
+receipt-проверку numeric-corpus), затем закоммитить установленные файлы.
 
 | Файл-источник (`tools/proposed/…`) | Заменяет (активный путь) |
 |---|---|
+| `quality-gate.mjs` | `tools/quality-gate.mjs` (ставится первым / откатывается последним) |
 | `settings.json` | `.claude/settings.json` |
 | `pre-tool.mjs` | `.claude/hooks/pre-tool.mjs` |
 | `full-gate.mjs` | `tools/full-gate.mjs` |
-| `quality-gate.mjs` | `tools/quality-gate.mjs` |
 | `e2e-phase1.mjs` | `tools/e2e-phase1.mjs` |
 | `install-bundle.mjs`, `verify-bundle.mjs`, `README.md` | не копируются — вспомогательные, для установки/ревью |
 
-Проверено копированием набора в отдельный disposable worktree: `node tools/quality-gate.mjs`
-даёт все гейты зелёными; единственный красный — `GIT` (в worktree `.git` — файл, не каталог).
+Активные (не в `tools/proposed/`, но защищаемые pre-tool'ом) участники numeric-гейта —
+`tools/numeric-boundary-corpus.mjs` и `tools/numeric-golden-vectors.json` — уже в репозитории и
+не входят в bundle-replacement.
+
+Проверено установкой bundle в отдельный disposable clone: `node tools/full-gate.mjs` — все гейты
+зелёные (включая `numeric-corpus`-receipt); все negative/fault-пробы воспроизводимо красные.
 
 ### Почему нужен именно ЧЕТвёртый файл (`quality-gate.mjs`)
 
@@ -449,6 +469,42 @@ full-gate (стадия 7 `e2e`), и в CI e2e-job — без изменения
 `tools/numeric-golden-vectors.json` — существовать; `pre-tool.mjs` защищает и runner, и
 векторы от правок/удаления (маркеры проверяет `gateHookIntegrity`). Тихое удаление вызова
 corpus или его файлов делает gate красным.
+
+### P3-I2-R10 — что добавлено сверх R8/R9 (constraint Sol: наличие маркера/вызова ≠ доказательство)
+
+**numeric-boundary-corpus.mjs / e2e-phase1.mjs / full-gate.mjs / quality-gate.mjs:**
+1. **Runtime-proof completion receipt.** Только `runNumericBoundaryCorpus` и только после того, как
+   исполненный set РОВНО равен `MANDATORY_IDS`, пишет completion-receipt (protocol, свежий challenge,
+   `sha256` всего vector-oracle, точные executed-ids/count, `HMAC` на секрете вызывающего). `e2e`
+   генерирует случайные path/challenge/secret (или берёт их из env от full-gate) и проверяет receipt
+   ДО печати PASS. `full-gate` передаёт СВОИ значения, независимо проверяет receipt после `e2e` и
+   только тогда пишет отдельную обязательную расписку стадии `numeric-corpus`. `MANDATORY_STAGES`
+   требует и `e2e`, и `numeric-corpus`. Закомментированный / `if(false)` / застабленный
+   (`{checks:25}`) вызов corpus не оставляет валидного receipt → и direct-e2e, и full-gate краснеют.
+2. **Весь vector-oracle заморожен.** `quality-gate` (`NUMERIC_BOUNDARY`) зашивает `sha256` точных
+   байтов всего `numeric-golden-vectors.json`; тот же digest входит в receipt. Согласованная замена
+   любого вектора (raw/canonical/sha/readback, включая unicode-control) меняет байты → гейт красный.
+3. **Живые parser-cases (счёт цифр).** Corpus и wired-mapper тест добавляют HTTP→DB кейсы:
+   `0.`+999 дробных (1000 цифр) — accept + точный read-back (точка не считается); `0.`+1000 дробных
+   (1001) — parser REJECT (дробные считаются); `<999>e+1` (1000 цифр) — accept (знак экспоненты не
+   считается). Добавлены в `MANDATORY_IDS`.
+4. **DB-effect oracle точный.** Для каждого single (в т.ч. reject) — tenant/source-scoped дельта
+   `ingestion_batch` = 0. Bulk mixed проверяет derived-UUID ключи и РОВНО две расписки: append для
+   `<base>|0`, reject для `<base>|reject|1`; ни одной для base и для failed-append `<base>|1`; в audit
+   есть и `source-record.appended`, и `source-record.rejected`, в outbox — и `source-record.received.v1`,
+   и `source-record.rejected.v1`.
+
+**quality-gate.mjs — `HOOK_INTEGRITY` теперь ПОВЕДЕНЧЕСКИЙ:** гейт реально спаунит установленный
+`.claude/hooks/pre-tool.mjs` с настоящим `PreToolUse`-JSON и проверяет решения: relative `Edit`
+corpus → deny; absolute `Write` vectors → deny; Bash-write КАЖДОГО защищённого файла → deny; benign
+control вне набора → allow; `settings`-matcher реально покрывает `Edit|Write|Bash`. Строки-маркеры,
+комментарии и dead-arrays доказательством больше не считаются.
+
+**install-bundle.mjs / quality-gate.mjs (`INSTALL_JOURNAL`):** installer — журналируемая транзакция
+(журнал+копии под `.git`, per-file `fsync`+atomic-replace, `quality-gate` первым/последним, nonce-gated
+post-verify, идемпотентный откат по сигналу, recover-first при leftover-журнале, `RECOVERY_REQUIRED`
+при сбое restore). Новый гейт `INSTALL_JOURNAL` держит обычный прогон красным, пока журнал открыт,
+кроме запуска с транзакционным nonce.
 
 ## Принципиальная граница (не решается внутри репозитория)
 

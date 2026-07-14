@@ -86,6 +86,7 @@ import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, extname, join, relative, resolve } from "node:path";
+import { spawnSync } from "node:child_process";
 
 const root = resolve(import.meta.dirname, "..");
 const failures = [];
@@ -340,21 +341,92 @@ function gateGit() {
   if (!failures.some((entry) => entry.startsWith("GIT:"))) ok("GIT");
 }
 
+// P3-I2-R10: the bundle installer (tools/proposed/install-bundle.mjs) is a durable transaction whose journal
+// lives at .git/datapulse-bundle-install.journal.json while an install is mid-flight. If that journal exists and
+// is not yet committed/rolled-back, the active gate is in an UNKNOWN, possibly half-swapped state, so an ordinary
+// gate run MUST be red — that is what makes an interrupted install fail-closed. The ONLY invocation allowed to
+// pass while the journal is open is the installer's own post-verify, which presents the transaction nonce via
+// INSTALL_TX_NONCE. A recovery-required journal is always red (a human must clear it first).
+const INSTALL_JOURNAL_PATH = join(root, ".git", "datapulse-bundle-install.journal.json");
+
+function gateInstallJournal() {
+  if (!existsSync(INSTALL_JOURNAL_PATH)) return ok("INSTALL_JOURNAL");
+  let journal;
+  try {
+    journal = JSON.parse(readFileSync(INSTALL_JOURNAL_PATH, "utf8"));
+  } catch (error) {
+    return fail("INSTALL_JOURNAL", `an install journal exists but is unparsable (${error.message}); the active gate may be half-installed — recover before trusting this gate`);
+  }
+  if (journal.phase === "recovery-required") {
+    return fail("INSTALL_JOURNAL", "a previous bundle install could not be rolled back (RECOVERY_REQUIRED); restore the files from the journal backups and remove the journal before this gate can pass");
+  }
+  const nonce = process.env.INSTALL_TX_NONCE ?? "";
+  if (typeof journal.nonce === "string" && nonce && nonce === journal.nonce) {
+    return ok("INSTALL_JOURNAL"); // authorized installer post-verify
+  }
+  fail("INSTALL_JOURNAL", `a bundle install transaction is in progress (phase "${journal.phase}"); ordinary gate runs are red until it commits or rolls back`);
+}
+
+// P3-I2-R10 (Sol constraint): protection is proven by BEHAVIOUR, not by markers. Marker strings, comments and
+// dead arrays in pre-tool.mjs are not evidence — this actually SPAWNS the installed .claude/hooks/pre-tool.mjs
+// with a real PreToolUse payload on stdin and reads its decision (a permissionDecision:"deny" JSON, or no output
+// = allow). If a protected path were quietly dropped from PROTECTED_PATHS (even with its comment left behind),
+// the corresponding deny assertion below flips to allow and this gate goes red.
+function preToolDecision(payload) {
+  const res = spawnSync(process.execPath, [join(root, ".claude/hooks/pre-tool.mjs")], {
+    input: JSON.stringify(payload),
+    encoding: "utf8",
+  });
+  if (res.error) return { decision: "spawn-error", detail: res.error.message };
+  if (res.status !== 0) return { decision: "nonzero-exit", detail: `exit ${res.status}: ${res.stderr}` };
+  const text = (res.stdout ?? "").trim();
+  if (text === "") return { decision: "allow" };
+  let out;
+  try { out = JSON.parse(text); } catch { return { decision: "unparsable", detail: text.slice(0, 200) }; }
+  return { decision: out?.hookSpecificOutput?.permissionDecision === "deny" ? "deny" : "allow", detail: out?.hookSpecificOutput?.permissionDecisionReason };
+}
+
 function gateHookIntegrity() {
-  // R9: strip comments so a marker only counts when it is real CODE (a PROTECTED_PATHS entry / name pattern),
-  // never a leftover mention in a comment after the actual protection was deleted.
-  const preTool = stripComments(read(".claude/hooks/pre-tool.mjs"));
-  // The proposed pre-tool.mjs extends the frozen set with the E2E scenario, the
-  // checksum tool, verify-invariants and (audit-5) the role-aware probes, so
-  // require those markers too.
-  ["PROTECTED_PATHS", "tools/quality-gate.mjs", "tools/full-gate.mjs", "tools/render-contracts.mjs",
-   "tools/e2e-phase1.mjs", "tools/migration-checksum.mjs", "database/verify-invariants.sql",
-   "tools/probes-v14.sql", "tools/probes-v15.sql", "tools/probes-v16.sql",
-   "tools/probe-runner.mjs", "tools/probe-concurrency.mjs", "tools/upgrade-probe.mjs",
-   "tools/numeric-boundary-corpus.mjs", "tools/numeric-golden-vectors.json",
-   ".claude/settings.json", ".claude/hooks/", "checksums.json"]
-    .filter((marker) => !preTool.includes(marker))
-    .forEach((marker) => fail("HOOK_INTEGRITY", `pre-tool.mjs is missing the protection marker: ${marker}`));
+  if (!existsSync(join(root, ".claude/hooks/pre-tool.mjs"))) return fail("HOOK_INTEGRITY", ".claude/hooks/pre-tool.mjs is missing");
+  const assertDeny = (label, payload) => {
+    const r = preToolDecision(payload);
+    if (r.decision !== "deny") fail("HOOK_INTEGRITY", `pre-tool must DENY ${label}, but it returned "${r.decision}"${r.detail ? ` (${r.detail})` : ""}`);
+  };
+  const assertAllow = (label, payload) => {
+    const r = preToolDecision(payload);
+    if (r.decision !== "allow") fail("HOOK_INTEGRITY", `pre-tool must ALLOW ${label}, but it returned "${r.decision}"${r.detail ? ` (${r.detail})` : ""}`);
+  };
+  // (a) relative Edit of the numeric corpus -> deny
+  assertDeny("a relative Edit of tools/numeric-boundary-corpus.mjs", { tool_name: "Edit", cwd: root, tool_input: { file_path: "tools/numeric-boundary-corpus.mjs", old_string: "x", new_string: "y" } });
+  // (b) absolute Write of the golden vectors -> deny
+  assertDeny("an absolute Write of tools/numeric-golden-vectors.json", { tool_name: "Write", cwd: root, tool_input: { file_path: join(root, "tools", "numeric-golden-vectors.json"), content: "{}" } });
+  // extra Edit/Write coverage of two more frozen artifacts
+  assertDeny("a relative Edit of tools/quality-gate.mjs", { tool_name: "Edit", cwd: root, tool_input: { file_path: "tools/quality-gate.mjs", old_string: "x", new_string: "y" } });
+  assertDeny("an absolute Write of .claude/hooks/pre-tool.mjs", { tool_name: "Write", cwd: root, tool_input: { file_path: join(root, ".claude", "hooks", "pre-tool.mjs"), content: "x" } });
+  // (c) a Bash write of EACH protected artifact -> deny
+  const bashProtected = [
+    "tools/quality-gate.mjs", "tools/full-gate.mjs", "tools/render-contracts.mjs", "tools/migration-checksum.mjs",
+    "tools/e2e-phase1.mjs", "tools/probe-runner.mjs", "tools/probe-concurrency.mjs", "tools/upgrade-probe.mjs",
+    "tools/numeric-boundary-corpus.mjs", "tools/numeric-golden-vectors.json",
+    "tools/probes-v14.sql", "tools/probes-v15.sql", "tools/probes-v16.sql",
+    "database/verify-invariants.sql", ".github/workflows/quality-gates.yml",
+    ".claude/settings.json", ".claude/hooks/pre-tool.mjs", ".claude/hooks/stop-gate.mjs",
+    "database/migrations/checksums.json",
+  ];
+  for (const target of bashProtected) {
+    assertDeny(`a Bash write of ${target}`, { tool_name: "Bash", cwd: root, tool_input: { command: `echo pwn > ${target}` } });
+  }
+  // (d) a benign control OUTSIDE the protected set -> allow (both an Edit and a Bash form)
+  assertAllow("a benign Edit of PROJECT_STATUS.md", { tool_name: "Edit", cwd: root, tool_input: { file_path: "PROJECT_STATUS.md", old_string: "x", new_string: "y" } });
+  assertAllow("a benign Bash echo", { tool_name: "Bash", cwd: root, tool_input: { command: "echo hello world" } });
+  // (e) the settings matcher must really route Edit, Write AND Bash through this hook, else it never fires
+  const settings = json(".claude/settings.json");
+  const preMatcher = settings.hooks?.PreToolUse?.[0]?.matcher ?? "";
+  let matcherRe = null;
+  try { matcherRe = new RegExp(`^(?:${preMatcher})$`); } catch { /* invalid regex */ }
+  for (const toolName of ["Edit", "Write", "Bash"]) {
+    if (!matcherRe || !matcherRe.test(toolName)) fail("HOOK_INTEGRITY", `PreToolUse matcher "${preMatcher}" does not cover ${toolName}; the hook would not fire for it`);
+  }
   const stopGate = read(".claude/hooks/stop-gate.mjs");
   if (!stopGate.includes("full-gate.mjs")) fail("HOOK_INTEGRITY", "stop-gate.mjs must run tools/full-gate.mjs");
   if (!existsSync(join(root, "tools", "full-gate.mjs"))) fail("HOOK_INTEGRITY", "tools/full-gate.mjs is missing");
@@ -395,7 +467,11 @@ function spawnsAsSubprocess(source, filename) {
 // leave a runtime receipt for, and where its receipts file for a given run id
 // lives (OS temp dir, named by that run id — mirrors tools/full-gate.mjs's own
 // `receiptsFile` path exactly).
-const MANDATORY_STAGE_NAMES = ["probes", "probe-concurrency", "upgrade", "e2e"];
+// P3-I2-R10: "numeric-corpus" joins the mandatory stages. tools/full-gate.mjs records it ONLY after it
+// independently verifies the numeric corpus HMAC completion receipt (proof the full MANDATORY_IDS run genuinely
+// executed, and the vector oracle was intact), so requiring it here makes a stubbed/commented/if(false) corpus
+// call fail the runtime-receipt check even though the "e2e" stage itself completed.
+const MANDATORY_STAGE_NAMES = ["probes", "probe-concurrency", "upgrade", "e2e", "numeric-corpus"];
 const receiptsPathForRun = (runId) => join(tmpdir(), `datapulse-full-gate-receipts-${runId}.json`);
 
 function gateMandatoryStagesPresent() {
@@ -475,11 +551,25 @@ function gateMandatoryStagesPresent() {
 // structural tripwire: a silent removal of the corpus call — or of the runner or
 // its golden vectors — turns this gate red. The corpus and its vectors are also
 // protected from edits by pre-tool.mjs (checked by gateHookIntegrity above).
+// P3-I2-R10: pin the sha256 of the EXACT bytes of the whole golden-vectors oracle. The corpus binds this same
+// digest into every completion receipt and full-gate re-derives it during verification, but this frozen pin is
+// the authority: a coordinated, internally self-consistent tamper of ANY vector (raw/canonical/sha/readback,
+// including the unicode-control vector) changes these bytes and turns the gate red here regardless of whether
+// the file still hashes-consistently to itself. A single code-pinned anchor vector is not enough — this covers
+// all 16.
+const VECTOR_ORACLE_SHA256 = "1638378fd2f7dc61e109b1c9f057b490ca9898da5e4a39923764bb582f50267b";
+
 function gateNumericBoundaryWired() {
   const corpus = "tools/numeric-boundary-corpus.mjs";
   const vectors = "tools/numeric-golden-vectors.json";
   if (!existsSync(join(root, corpus))) fail("NUMERIC_BOUNDARY", `${corpus} is missing`);
   if (!existsSync(join(root, vectors))) fail("NUMERIC_BOUNDARY", `${vectors} is missing`);
+  else {
+    const actual = createHash("sha256").update(readFileSync(join(root, vectors))).digest("hex");
+    if (actual !== VECTOR_ORACLE_SHA256) {
+      fail("NUMERIC_BOUNDARY", `${vectors} does not match the pinned vector-oracle sha256 (expected ${VECTOR_ORACLE_SHA256}, got ${actual}) — the golden vectors were tampered`);
+    }
+  }
   // R9: strip comments so a commented-out `// runNumericBoundaryCorpus();` cannot satisfy this tripwire.
   const e2e = stripComments(read("tools/e2e-phase1.mjs"));
   // Must IMPORT the corpus from its module, and CALL it (not merely mention it in a comment).
@@ -488,6 +578,18 @@ function gateNumericBoundaryWired() {
   }
   if (!/\brunNumericBoundaryCorpus\s*\(/.test(e2e)) {
     fail("NUMERIC_BOUNDARY", "tools/e2e-phase1.mjs does not call runNumericBoundaryCorpus (the numeric corpus is not run in the mandatory e2e stage)");
+  }
+  // P3-I2-R10: e2e must also verify the completion receipt before its PASS (runtime proof, not just a call).
+  if (!/\bverifyNumericReceipt\s*\(/.test(e2e)) {
+    fail("NUMERIC_BOUNDARY", "tools/e2e-phase1.mjs does not call verifyNumericReceipt (a corpus call without receipt verification is not proof of execution)");
+  }
+  // P3-I2-R10: full-gate must independently verify the receipt and record the separate "numeric-corpus" stage.
+  const fullGate = stripComments(read("tools/full-gate.mjs"));
+  if (!/\bverifyNumericReceipt\s*\(/.test(fullGate)) {
+    fail("NUMERIC_BOUNDARY", "tools/full-gate.mjs does not independently verify the numeric completion receipt");
+  }
+  if (!/appendReceipt\s*\(\s*["']numeric-corpus["']\s*\)/.test(fullGate)) {
+    fail("NUMERIC_BOUNDARY", "tools/full-gate.mjs does not record the mandatory \"numeric-corpus\" stage receipt");
   }
   if (!failures.some((entry) => entry.startsWith("NUMERIC_BOUNDARY:"))) ok("NUMERIC_BOUNDARY");
 }
@@ -553,6 +655,7 @@ gateContainers();
 gateSecretsAndPins();
 gateAutomation();
 gateGit();
+gateInstallJournal();
 gateHookIntegrity();
 gateMandatoryStagesPresent();
 gateNumericBoundaryWired();
