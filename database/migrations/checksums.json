@@ -26,6 +26,7 @@
     "database/migrations/V0023__ingestion_checksum_single_authority.sql": "676f840973912c38ca5215b6ded2c648149bd148d93df9dfacfa91ae126e0465",
     "database/migrations/V0024__consumer_delivery.sql": "9641eb9fbeab64461f139f4c7653c97c22ddfeb2c4deae1f34278763da7aec47",
     "database/migrations/V0025__consumer_delivery_correction.sql": "8d6c619ce8d844c87a57f60bf0804c75b38ba5135892084421613af1ec90818c",
-    "database/migrations/V0026__consumer_delivery_correction2.sql": "a56b68e796711fba022a0fb33bfa6adac54d92e71a1b711f0f1e2a4bcf8d59bf"
+    "database/migrations/V0026__consumer_delivery_correction2.sql": "a56b68e796711fba022a0fb33bfa6adac54d92e71a1b711f0f1e2a4bcf8d59bf",
+    "database/migrations/V0027__delivery_rollover_reapproval_lock_order.sql": "03166735e79d12a6c30dc31286bb06ec36ea7de72d24a188a60700fa4f7fccf4"
   }
 }

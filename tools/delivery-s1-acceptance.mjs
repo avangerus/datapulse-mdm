@@ -66,6 +66,11 @@ function run(args, opts = {}) {
 
 const asleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// Every long-lived psql barrier session registers here so the run-level bounded-timeout
+// watchdog can force-kill ALL of them (releasing their advisory/table locks server-side when
+// the backend dies) and never leave lingering instrumentation behind.
+const openSessions = new Set();
+
 async function poll(description, probe, timeoutMs = 90_000) {
   const deadline = Date.now() + timeoutMs;
   let lastError;
@@ -192,7 +197,7 @@ function openPsqlSession(user = "postgres") {
   let err = "";
   child.stdout.on("data", (d) => { out += d.toString(); });
   child.stderr.on("data", (d) => { err += d.toString(); });
-  return {
+  const session = {
     async exec(sql, timeoutMs = 30_000) {
       const marker = `__DONE_${randomUUID().slice(0, 8)}__`;
       const start = out.length;
@@ -214,8 +219,14 @@ function openPsqlSession(user = "postgres") {
       while (!exited && Date.now() < deadline) await asleep(50);
       await Promise.race([done, asleep(0)]);
       if (!exited) { try { child.kill("SIGKILL"); } catch { /* ignore */ } }
+      openSessions.delete(session);
     },
+    // Immediate SIGKILL for the watchdog: killing the psql client rolls back its server backend
+    // and releases every lock it held. Used only on a bounded-timeout abort.
+    hardKill() { try { child.kill("SIGKILL"); } catch { /* ignore */ } openSessions.delete(session); },
   };
+  openSessions.add(session);
+  return session;
 }
 
 const canonical = (value) => {
@@ -486,7 +497,7 @@ function parseNdjson(buffer) {
 
 // ------------------------------------------------------------------ group runner
 
-const TOTAL = 21;
+const TOTAL = 23;
 const results = {};
 async function group(number, name, fn) {
   try {
@@ -501,6 +512,16 @@ async function group(number, name, fn) {
 
 async function main() {
   process.stdout.write(`[delivery-s1 correction] tenant1=${STAGING.tenant1} project=${PROJECT}\n`);
+  // Run-level bounded timeout: the per-probe polls cap at 90s each, but the whole run had no
+  // outer bound. On expiry, force-kill every open barrier session (releasing its server-side
+  // locks) and abort non-zero so a wedged run can never hang two consecutive invocations.
+  const RUN_BUDGET_MS = Number(process.env.DELIVERY_S1_BUDGET_MS ?? 8 * 60 * 1000);
+  const watchdog = setTimeout(() => {
+    process.stderr.write(`\nBOUNDED TIMEOUT: run exceeded ${RUN_BUDGET_MS}ms — killing ${openSessions.size} barrier session(s) and aborting\n`);
+    for (const s of [...openSessions]) s.hardKill();
+    process.exit(2);
+  }, RUN_BUDGET_MS);
+  watchdog.unref();
   const tokens = {};
   tokens.ingest = await passwordToken("ingest-user", dotenv.INGEST_USER_PASSWORD);       // mdm:steward (client scope), executor for withdrawal
   tokens.reviewer = await passwordToken("reviewer-user", dotenv.REVIEWER_USER_PASSWORD); // mdm:steward + data_steward binding (independent approver)
@@ -704,6 +725,8 @@ async function main() {
       return `old snapshot ${s0.snapshotId} byte-identical and excludes M_NEW; the build that was blocked at the lock took its cut after M_NEW committed and includes it (${newIds.size} masters) — atomic cut, deterministic old/old -> new/new`;
     } finally {
       try { await barrier.exec(`ROLLBACK;`, 5000); } catch { /* already committed */ }
+      // Always settle the spawned build (even on an early throw) so no request is left dangling.
+      if (buildPromise) { try { await buildPromise; } catch { /* already surfaced */ } }
       await barrier.close();
     }
   });
@@ -879,7 +902,10 @@ async function main() {
     dbExpectError(`UPDATE mdm_delivery.delivery_snapshot_item SET projected_data='{}'::jsonb WHERE snapshot_id='${sid}';`, { sqlstate: SQLSTATE_55000 });
     dbExpectError(`DELETE FROM mdm_delivery.delivery_snapshot_item WHERE snapshot_id='${sid}';`, { sqlstate: SQLSTATE_55000 });
     dbExpectError(`INSERT INTO mdm_delivery.delivery_snapshot_part(id,tenant_id,snapshot_id,part_number,item_count,byte_count,sha256,content,created_at) VALUES(gen_random_uuid(),'${STAGING.tenant1}','${sid}',9999,0,0,repeat('0',64),'\\x00'::bytea,now());`, { sqlstate: SQLSTATE_55000 });
-    return `READY snapshot: all 7 operations (manifest DELETE + state UPDATE; part UPDATE/DELETE/forged-INSERT; item UPDATE/DELETE) rejected with the EXACT SQLSTATE 55000 each`;
+    // Forged post-READY INSERT into the item table (guard_snapshot_child_insert fires on both
+    // child relations): a READY parent must reject a fabricated item row with the same 55000.
+    dbExpectError(`INSERT INTO mdm_delivery.delivery_snapshot_item(id,tenant_id,snapshot_id,master_entity_id,golden_record_version_id,golden_version,schema_version,published_at,projected_data) VALUES(gen_random_uuid(),'${STAGING.tenant1}','${sid}',gen_random_uuid(),gen_random_uuid(),1,1,now(),'{}'::jsonb);`, { sqlstate: SQLSTATE_55000 });
+    return `READY snapshot: all 8 operations (manifest DELETE + state UPDATE; part UPDATE/DELETE/forged-INSERT; item UPDATE/DELETE/forged-INSERT) rejected with the EXACT SQLSTATE 55000 each`;
   });
 
   // ---------------------------------------------------------------- G9 tenant-2 / cross-consumer isolation
@@ -964,6 +990,8 @@ async function main() {
       return `base build rev ${base.projectionRevision}; build A issued under the older revision built the newer revision ${newRev} (read-under-lock); current == ${newRev}; 0 generation/projection inversions across subB snapshots`;
     } finally {
       try { await barrier.exec(`ROLLBACK;`, 5000); } catch { /* already committed */ }
+      // Always settle the spawned build A (even on an early throw) so no request is left dangling.
+      if (aPromise) { try { await aPromise; } catch { /* already surfaced */ } }
       await barrier.close();
     }
   });
@@ -1138,6 +1166,90 @@ async function main() {
     return `${e}; ledger latest stays PUBLISH (independent-quorum positive path is proven in G4)`;
   });
 
+  // ---------------------------------------------------------------- G22 rollover reapproval (BLOCKER 1)
+  await group(22, "rollover reapproval: after a model rollover the SAME eligible actor records a FRESH approval and an independent executor withdraws; a repeat under the same golden/model/policy is 409", async () => {
+    const mRe = await ensurePublished(tokens, "supplier", await ingestGolden(tokens, "supplier", `roll-${tag}`, { legalName: `Rollover ${tag}`, taxId: uniqueTaxId(), registrationNumber: `REG-RL-${tag}` }), "M_RE");
+    const golden = dbQuery(`SELECT golden_record_version_id FROM mdm_audit.publication_decision WHERE tenant_id='${STAGING.tenant1}' AND master_entity_id='${mRe.entityId}' AND decision='PUBLISH' ORDER BY decision_seq DESC LIMIT 1;`);
+    const modelN = Number(publishedModelVersion("supplier"));
+    // (1) approve @ model N by the independent data_steward (reviewer).
+    const approveN = await api("POST", `/delivery/masters/${mRe.entityId}/withdrawal-approvals`, tokens.reviewer, { approverRole: "data_steward", reason: "roll: approve @ N" });
+    if (approveN.status !== 202) throw new Error(`approve @ model N expected 202, got ${approveN.status}: ${JSON.stringify(approveN.body)}`);
+    // (2) model rollover: publish supplier model N+1 (same definition, higher version).
+    dbQuery(`INSERT INTO mdm_control.model_version(id,tenant_id,model_id,version,definition,checksum,status,created_at,created_by)
+             SELECT gen_random_uuid(),'${STAGING.tenant1}','supplier',${modelN + 1},definition,repeat('a',64),'published',now(),'roll-rollover'
+               FROM mdm_control.model_version WHERE tenant_id='${STAGING.tenant1}' AND model_id='supplier' AND version=${modelN};`);
+    // (3) execute with the stale (model N) approval -> fail closed 403, zero side effects.
+    const stale = await sodNegative("stale post-rollover execute", mRe.entityId, "POST", `/delivery/masters/${mRe.entityId}/withdraw`, tokens.ingest, { reason: "roll: stale execute" }, "withdrawal blocked: policy supplierPublication requires 1 qualifying approval\\(s\\), found 0");
+    // (4) the SAME actor re-approves @ model N+1 -> 202 (V0027: fresh approval bound to the new model_version).
+    const reapprove = await api("POST", `/delivery/masters/${mRe.entityId}/withdrawal-approvals`, tokens.reviewer, { approverRole: "data_steward", reason: "roll: reapprove @ N+1" });
+    if (reapprove.status !== 202) throw new Error(`rollover reapproval @ model N+1 expected 202, got ${reapprove.status}: ${JSON.stringify(reapprove.body)} — V0027 rollover reapproval not in force`);
+    // (5) a repeat under the SAME golden/model/policy is still a 409 conflict with zero side effects.
+    const beforeDup = sodFingerprint(mRe.entityId);
+    const dup = await api("POST", `/delivery/masters/${mRe.entityId}/withdrawal-approvals`, tokens.reviewer, { approverRole: "data_steward", reason: "roll: duplicate @ N+1" });
+    if (dup.status !== 409) throw new Error(`duplicate approval under the same golden/model/policy expected exactly 409, got ${dup.status}: ${JSON.stringify(dup.body)}`);
+    if (sodFingerprint(mRe.entityId) !== beforeDup) throw new Error("duplicate approval (409) leaked side effects");
+    // In the DB: exactly two immutable approvals of ONE golden by the same actor, distinct model_version.
+    const approvals = dbQuery(`SELECT string_agg(model_version::text, ',' ORDER BY model_version) FROM mdm_delivery.withdrawal_approval WHERE tenant_id='${STAGING.tenant1}' AND master_entity_id='${mRe.entityId}' AND effective_golden_record_version_id='${golden}' AND approved_by='${STAGING.reviewerSub}';`);
+    if (approvals !== `${modelN},${modelN + 1}`) throw new Error(`expected exactly two approvals model_version=${modelN},${modelN + 1} for one golden by one actor, got '${approvals}'`);
+    // (6) independent executor withdraws -> 202; ledger WITHDRAW + exactly one authorization.
+    const exec = await api("POST", `/delivery/masters/${mRe.entityId}/withdraw`, tokens.ingest, { reason: "roll: independent execute @ N+1" });
+    if (exec.status !== 202) throw new Error(`independent executor withdraw after the fresh approval expected 202, got ${exec.status}: ${JSON.stringify(exec.body)}`);
+    if (latestLedgerDecision(mRe.entityId) !== "WITHDRAW") throw new Error("ledger latest is not WITHDRAW after the fresh-approval quorum executed");
+    const auth = Number(dbQuery(`SELECT count(*) FROM mdm_delivery.withdrawal_authorization WHERE tenant_id='${STAGING.tenant1}' AND master_entity_id='${mRe.entityId}';`));
+    if (auth !== 1) throw new Error(`expected exactly one authorized WITHDRAW, got ${auth}`);
+    return `approve @ model ${modelN}; stale execute after rollover -> 403 (found 0); SAME actor re-approves @ model ${modelN + 1} -> 202; duplicate @ same golden/model/policy -> 409 (0 side effects); DB holds exactly two approvals model_version={${approvals}} of one golden; independent executor -> WITHDRAW + 1 authorization`;
+  });
+
+  // ---------------------------------------------------------------- G23 ABBA lock order (BLOCKER 2)
+  await group(23, "ABBA lock order: concurrent set-projection + build on one subscription with a reused Idempotency-Key -> one 202 + one exact 409, never a deadlock/500; different keys -> both 202; no partial side effect", async () => {
+    const receiptsFor = (key) => Number(dbQuery(`SELECT count(*) FROM mdm_delivery.command_receipt WHERE tenant_id='${STAGING.tenant1}' AND idempotency_key='${key}';`));
+    const snapCount = () => snapshotCount(subB);
+    const projCount = () => Number(dbQuery(`SELECT count(*) FROM mdm_delivery.delivery_projection WHERE tenant_id='${STAGING.tenant1}' AND subscription_id='${subB}';`));
+    const setProjection = (key) => api("POST", `/delivery/subscriptions/${subB}/projection`, tokens.admin, { fieldAllowlist: ["/legalName"] }, undefined, { "Idempotency-Key": key });
+    const build = (key) => api("POST", `/delivery/subscriptions/${subB}/snapshots`, tokens.consumerB, {}, undefined, { "Idempotency-Key": key });
+    // Anything outside {202,409} — a 40P01 deadlock (mapped to 5xx/422), a 500, or a transport
+    // timeout — is a hard failure: the ABBA order was not resolved.
+    const banned = (s) => s === undefined || s === 0 || s >= 500;
+
+    async function race(label, order) {
+      const key = randomUUID();
+      const beforeSnap = snapCount();
+      const beforeProj = projCount();
+      const calls = order === "proj-first" ? [setProjection(key), build(key)] : [build(key), setProjection(key)];
+      const [a, b] = await Promise.all(calls);
+      const statuses = [a.status, b.status];
+      if (banned(a.status) || banned(b.status)) throw new Error(`${label}: a deadlock/500/timeout surfaced (statuses ${statuses}) — ABBA order not resolved`);
+      if (statuses.filter((s) => s === 202).length !== 1 || statuses.filter((s) => s === 409).length !== 1) {
+        throw new Error(`${label}: expected exactly one 202 and one exact 409, got ${statuses}`);
+      }
+      if (receiptsFor(key) !== 1) throw new Error(`${label}: the reused key wrote ${receiptsFor(key)} receipts (expected exactly 1)`);
+      // Winner is whichever call returned 202; the loser must have left NO new row of its kind.
+      const projWon = (order === "proj-first" ? a : b).status === 202;
+      const afterSnap = snapCount();
+      const afterProj = projCount();
+      if (projWon) {
+        if (afterProj !== beforeProj + 1) throw new Error(`${label}: set-projection won but projection rows moved ${beforeProj}->${afterProj} (expected +1)`);
+        if (afterSnap !== beforeSnap) throw new Error(`${label}: build lost yet a snapshot appeared (${beforeSnap}->${afterSnap})`);
+      } else {
+        if (afterSnap !== beforeSnap + 1) throw new Error(`${label}: build won but snapshot rows moved ${beforeSnap}->${afterSnap} (expected +1)`);
+        if (afterProj !== beforeProj) throw new Error(`${label}: set-projection lost yet a projection revision appeared (${beforeProj}->${afterProj})`);
+      }
+      return `${label} ${statuses} winner=${projWon ? "set-projection" : "build"}`;
+    }
+    const r1 = await race("same-key proj-first", "proj-first");
+    const r2 = await race("same-key build-first", "build-first");
+
+    // Different keys: the two commands are independent -> both 202, still no deadlock (one order).
+    const kP = randomUUID();
+    const kB = randomUUID();
+    const [dp, db] = await Promise.all([setProjection(kP), build(kB)]);
+    if (banned(dp.status) || banned(db.status)) throw new Error(`different-keys: a deadlock/500 surfaced (set-projection=${dp.status}, build=${db.status})`);
+    if (dp.status !== 202 || db.status !== 202) throw new Error(`different-keys: expected both 202, got set-projection=${dp.status} build=${db.status}`);
+    const cur = await api("GET", `/delivery/subscriptions/${subB}/snapshots/current`, tokens.consumerB, undefined, 200);
+    if (!cur.body || cur.body.state !== "READY") throw new Error("different-keys: current is not a single READY serialized snapshot");
+    return `${r1}; ${r2} (1 receipt each, no partial projection/snapshot); different-keys -> both 202 (no deadlock), current is a single READY snapshot`;
+  });
+
   // ---------------------------------------------------------------- summary
   process.stdout.write("\n=== DELIVERY S1 CORRECTION — ACCEPTANCE SUMMARY ===\n");
   let passed = 0;
@@ -1147,6 +1259,7 @@ async function main() {
     process.stdout.write(`[G${n}/${TOTAL}] ${r.status}  ${r.name}\n`);
   }
   process.stdout.write(`\n${passed}/${TOTAL} evidence groups passed\n`);
+  clearTimeout(watchdog);
   if (passed !== TOTAL) process.exit(1);
 }
 
