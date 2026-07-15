@@ -75,8 +75,12 @@ public final class JdbcDeliveryReadPort implements DeliveryReadPort {
     @Override
     public Optional<SnapshotView> currentSnapshot(TenantId tenantId, UUID consumerId, UUID subscriptionId) {
         return db.inTransaction(tenantId, connection -> {
+            // Monotonic current: a snapshot built on a newer projection revision always wins,
+            // and generation breaks ties within a revision. The V0026 subscription serial lock
+            // guarantees generation order never inverts projection order, so this can never
+            // prefer an older projection revision that happened to get a later generation.
             var sql = snapshotSql("sn.subscription_id = ? AND s.consumer_id = ? AND sn.state = 'READY'")
-                    + " ORDER BY sn.generation DESC LIMIT 1";
+                    + " ORDER BY sn.projection_revision DESC, sn.generation DESC LIMIT 1";
             try (var statement = connection.prepareStatement(sql)) {
                 statement.setObject(1, subscriptionId);
                 statement.setObject(2, consumerId);
@@ -111,7 +115,7 @@ public final class JdbcDeliveryReadPort implements DeliveryReadPort {
                       JOIN mdm_delivery.delivery_subscription s ON s.id = sn.subscription_id
                       JOIN mdm_delivery.delivery_projection pj
                            ON pj.tenant_id = sn.tenant_id AND pj.id = sn.projection_id
-                          AND pj.field_allowlist IS NOT NULL
+                          AND pj.validated_model_version IS NOT NULL
                      WHERE p.snapshot_id = ? AND s.consumer_id = ? AND sn.state = 'READY'
                      ORDER BY p.part_number
                     """;
@@ -139,7 +143,7 @@ public final class JdbcDeliveryReadPort implements DeliveryReadPort {
                       JOIN mdm_delivery.delivery_subscription s ON s.id = sn.subscription_id
                       JOIN mdm_delivery.delivery_projection pj
                            ON pj.tenant_id = sn.tenant_id AND pj.id = sn.projection_id
-                          AND pj.field_allowlist IS NOT NULL
+                          AND pj.validated_model_version IS NOT NULL
                      WHERE p.snapshot_id = ? AND p.part_number = ? AND s.consumer_id = ? AND sn.state = 'READY'
                     """;
             try (var statement = connection.prepareStatement(sql)) {
@@ -175,9 +179,11 @@ public final class JdbcDeliveryReadPort implements DeliveryReadPort {
     }
 
     private static String snapshotSql(String where) {
-        // Defence in depth over the RESTRICTIVE safe_projection RLS policies (V0025): a snapshot is
-        // only visible through a projection whose field_allowlist is non-NULL. Legacy null-projection
-        // snapshots stay invisible to consumers even if RLS were misconfigured.
+        // Defence in depth over the RESTRICTIVE safe_projection RLS policies (V0026): a snapshot is
+        // only visible when its projection carries immutable validation evidence
+        // (validated_model_version IS NOT NULL — set only by the validation path), not merely a
+        // non-NULL allowlist. Legacy/quarantined projections stay invisible to consumers even if
+        // RLS were misconfigured.
         return """
                 SELECT sn.id, sn.subscription_id, sn.state, sn.generation, sn.cut_at, sn.item_count,
                        sn.part_count, sn.byte_count, sn.stream_sha256, sn.projection_revision,
@@ -186,7 +192,7 @@ public final class JdbcDeliveryReadPort implements DeliveryReadPort {
                   JOIN mdm_delivery.delivery_subscription s ON s.id = sn.subscription_id
                   JOIN mdm_delivery.delivery_projection pj
                        ON pj.tenant_id = sn.tenant_id AND pj.id = sn.projection_id
-                      AND pj.field_allowlist IS NOT NULL
+                      AND pj.validated_model_version IS NOT NULL
                 """ + "WHERE " + where;
     }
 

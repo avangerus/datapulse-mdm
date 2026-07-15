@@ -1165,6 +1165,76 @@ fail-open по пустому `requiredRoles` устранён (теперь fai
 Bundle НЕ установлен; обязательная проводка вынесена; в NAS не пушится. Статус — READY FOR REVIEW,
 не самопринято: приёмка UX/безопасности/инвариантов — отдельным независимым проходом.
 
+### P3-I3-S1 — V0026 correction (READY FOR REVIEW, не самопринято)
+
+Независимое решение по `48e4a07` (проход V0025): **REJECT**. Настоящий проход — новая миграция
+`V0026` поверх `48e4a07` (V0001..V0025 не редактируются байт-в-байт). Закрытые дефекты:
+
+1. **Монотонность projection/build.** `set_projection` и `build` берут ОДИН subscription-scoped
+   serial-lock; build читает последнюю projection и присваивает `generation` под этим локом и
+   вкладывает pinned projection в idempotency-hash в том же порядке. Снапшот на старой revision
+   не может получить более высокий `generation`, чем на новой; старый Idempotency-Key после смены
+   projection даёт точный 23505/409 conflict, а не новый снапшот. current выбирается
+   `ORDER BY projection_revision DESC, generation DESC`.
+2. **Карантин легаси V0024 WITHDRAW.** build берёт ИСТИННО последнее решение по мастеру (без
+   authorization-фильтра) и отдаёт только если оно PUBLISH. Мастер с последним «сырым» легаси
+   WITHDRAW отсутствует в поставке и НЕ откатывается к прежнему PUBLISH. Инвентарь
+   `mdm_api.list_delivery_quarantine`; разрешение — новый авторизованный WITHDRAW или новая
+   публикация; ledger не переписывается, authorization не синтезируется.
+3. **SoD-паритет отзыва с публикацией.** Политика отзыва = политика единственного канонического
+   PUBLISH-перехода (target-state `published`); отсутствие/дубль publish-перехода или
+   отличающаяся withdraw-политика → fail closed до side effects. approve/execute зеркалят SoD
+   жизненного цикла: карантин голдена, отсутствие origin/author-set — fail closed; инициатор,
+   любой автор набора, immutable/active override-автор, само-одобрение исполнителя исключены;
+   role bindings перепроверяются на execute; квалифицирующее одобрение привязано к точному
+   голдену И версии модели → model rollover обесценивает старые одобрения.
+4. **Доказательство безопасности projection — не NULL-ность.** Иммутабельная колонка
+   `delivery_projection.validated_model_version`, записываемая ТОЛЬКО валидацией и привязанная к
+   версии опубликованной модели. Только снапшоты с доказательством видимы runtime/потребителю.
+   Populated upgrade: NULL → безопасный deny-all `[]`; полностью валидный набор → каноническая
+   revision c доказательством; unknown/underscore/uppercase/nested/duplicate/non-string/mixed →
+   целиком карантин (без partial salvage); старые строки не переписываются.
+5. **Публичный контракт.** FieldPointer = `/` + канонический id модели: `^/[a-z][a-zA-Z0-9-]{1,62}$`,
+   maxLength 64 (дефис и внутренний camelCase — можно; underscore/uppercase-first/nested — нет,
+   одинаково в DB/HTTP/OpenAPI). Consumer manifest описывает только READY и требует 15 полей.
+   `/legalName`, `/fullName`, `/taxId` остаются валидными.
+
+**Доказательства (воспроизводимо, локально через Docker):**
+- `node tools/quality-gate.mjs` → 14/14; `node tools/full-gate.mjs` → ALL QUALITY GATES PASSED (417s).
+- Чистая установка V0001..V0026 на свежем postgres — OK.
+- Популированный upgrade V0024→V0025→V0026 — `tools/delivery-v0026-upgrade.mjs` 15/15 (матрица
+  безопасности из 10 кейсов, иммутабельный легаси-снапшот, инвентарь легаси-withdraw).
+- `tools/delivery-s1-acceptance.mjs` (21 живая evidence-группа) против staging — 21/21 ДВА раза
+  подряд на одном уже использованном стенде без reset. Ключевые новые группы:
+  - G13 монотонность-гонка (read-under-lock, 0 инверсий generation/projection);
+  - G14 карантин легаси-WITHDRAW (absent, не откат; инвентарь; возврат только новой публикацией);
+  - G15 SoD-негативы: missing origin, missing author-set (раздельно), карантин голдена,
+    model rollover — каждый с нулевым fingerprint-дельта (ledger/approval/authorization/audit/
+    outbox/receipt);
+  - G16 РАВНЫЙ scope: реальный tenant-2 `client_credentials` клиент `datapulse-consumer-t2`
+    (realm template, serviceAccount с tenant-2 биндингом, тот же `mdm:consume`) — незарегистрирован
+    403; зарегистрирован в СВОЁМ tenant — свой список пуст, tenant-1 snapshot/current/build/part
+    все 404;
+  - G17 weaker/different withdraw policy, G18 missing publish transition, G19 duplicate publish
+    transition (purpose-built модели), G20 immutable override author + active manual-override
+    holder как approver, G21 approver=executor — каждый отдельной пробой FAIL с нулевым
+    fingerprint-дельта; независимый корректный кворум-позитив остаётся в G4.
+
+**Оговорки (для независимого ревью, не открытые дефекты):**
+- Гейт DATABASE ложно ассоциировал non-tenant singleton `delivery_config` (V0025, создан
+  последним) с `p_tenant_id uuid` сигнатурами функций V0026; разрешено permissive (`USING true`)
+  RLS на глобальном singleton — обоснование НЕ-ослабления задокументировано в секции 0 самой
+  миграции V0026 (нет tenant-данных; app_runtime имеет только SELECT; запись остаётся owner-only).
+- Purpose-built модели SoD-негативов вставляются напрямую в `mdm_control.model_version`
+  (DB-owner форж): model API схемо-валидирует и не пропустил бы намеренно некорректные
+  lifecycle-формы, которые негативы обязаны проверить.
+- Известное ограничение S1 (Codd, независимое ревью): `mdm_api.list_delivery_quarantine`
+  не имеет HTTP-поверхности — карантинный инвентарь DB-авторитетен и проверяется живой
+  пробой G14; HTTP-выдача инвентаря — решение владельца / следующий slice, не дефект S1.
+
+Статус — **READY FOR REVIEW, не самопринято**: `commit` делает координатор после независимых
+вердиктов; приёмка UX/безопасности/инвариантов — отдельным независимым проходом.
+
 ## Правило завершения итерации
 
 Итерация получает `DONE` только когда выполнен её exit gate и сохранены
