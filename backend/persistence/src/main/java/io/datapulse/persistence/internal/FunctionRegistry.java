@@ -223,7 +223,15 @@ public final class FunctionRegistry {
                     new SqlParam("p_contract_revision", Kind.INTEGER))),
             Map.entry("build-delivery-snapshot", binding("mdm_api.build_delivery_snapshot",
                     new SqlParam("p_consumer_id", Kind.UUID),
-                    new SqlParam("p_subscription_id", Kind.UUID)))
+                    new SqlParam("p_subscription_id", Kind.UUID))),
+            // Consumer Delivery acknowledgement (V0028, P3-I3-S2): append-only install-outcome
+            // ledger entry. consumerId/subscriptionId are resolved and authority-checked inside the
+            // function itself (from p_snapshot_id + the asserted actor), not client-supplied.
+            Map.entry("record-delivery-ack", binding("mdm_api.record_delivery_ack",
+                    new SqlParam("p_snapshot_id", Kind.UUID),
+                    new SqlParam("p_outcome", Kind.TEXT),
+                    new SqlParam("p_error_code", Kind.TEXT),
+                    new SqlParam("p_error_message", Kind.TEXT)))
     );
 
     private FunctionRegistry() {

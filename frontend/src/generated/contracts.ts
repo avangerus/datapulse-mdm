@@ -1,5 +1,6 @@
 // GENERATED. Changes are overwritten by contracts.
 export const operations = {
+  "acknowledgeDeliverySnapshot": { method: "POST", path: "/delivery/snapshots/{snapshotId}/ack" },
   "activateMapping": { method: "POST", path: "/mappings/versions/{mappingVersionId}/activate" },
   "appendSourceRecord": { method: "POST", path: "/source-records" },
   "appendSourceRecordsBulk": { method: "POST", path: "/source-records/bulk" },
@@ -18,6 +19,7 @@ export const operations = {
   "getActiveMapping": { method: "GET", path: "/mappings/active" },
   "getChangeRequest": { method: "GET", path: "/change-requests/{changeRequestId}" },
   "getDeliverySnapshot": { method: "GET", path: "/delivery/snapshots/{snapshotId}" },
+  "getDeliverySubscriptionStatus": { method: "GET", path: "/delivery/subscriptions/{subscriptionId}/status" },
   "getEntityLineage": { method: "GET", path: "/entities/{entityType}/{entityId}/lineage" },
   "getEntityVersion": { method: "GET", path: "/entities/{entityType}/{entityId}/versions/{version}" },
   "getGoldenRecord": { method: "GET", path: "/entities/{entityType}/{entityId}" },
@@ -28,6 +30,7 @@ export const operations = {
   "getSourceSystem": { method: "GET", path: "/source-systems/{sourceSystemId}" },
   "listChangeRequests": { method: "GET", path: "/change-requests" },
   "listDeliveryConsumers": { method: "GET", path: "/delivery/consumers" },
+  "listDeliveryQuarantine": { method: "GET", path: "/delivery/quarantine" },
   "listEntities": { method: "GET", path: "/entities/{entityType}" },
   "listEntitySources": { method: "GET", path: "/entities/{entityType}/{entityId}/sources" },
   "listEntityVersions": { method: "GET", path: "/entities/{entityType}/{entityId}/versions" },

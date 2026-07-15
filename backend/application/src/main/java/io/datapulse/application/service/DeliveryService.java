@@ -89,6 +89,16 @@ public class DeliveryService {
                 subscriptionId, "delivery-snapshot.built.v1", idempotencyKey, 0, "build consumer snapshot", payload));
     }
 
+    public UUID acknowledgeSnapshot(CommandContext context, UUID idempotencyKey, UUID snapshotId, String outcome, String errorCode, String errorMessage) {
+        var payload = new HashMap<String, Object>();
+        payload.put("snapshotId", snapshotId);
+        payload.put("outcome", outcome);
+        putIfPresent(payload, "errorCode", errorCode);
+        putIfPresent(payload, "errorMessage", errorMessage);
+        return gateway.execute(new CommandGateway.Command(context, "record-delivery-ack", "delivery-ack",
+                snapshotId, "delivery-ack.recorded.v1", idempotencyKey, 0, "consumer acknowledgement", payload));
+    }
+
     private static void putIfPresent(Map<String, Object> payload, String key, Object value) {
         if (value != null) {
             payload.put(key, value);

@@ -1,0 +1,511 @@
+// P3-I3-S2 — REFERENCE CONSUMER for Consumer Delivery V1.
+//
+// A one-shot executable that a real external business system would run: it authenticates with
+// its OWN OAuth service identity (client_credentials), fetches an immutable snapshot manifest,
+// downloads the exact NDJSON part bytes over real HTTP, validates them BYTE-LEVEL before ever
+// parsing JSON, then STRUCTURALLY, and only after every check passes atomically replaces its own
+// local PostgreSQL replica (staging -> validate -> atomic replace) in a SEPARATE database that
+// DataPulse never writes to and whose credentials DataPulse never sees. It acknowledges the
+// installed snapshot back to DataPulse ONLY after its own local commit succeeds. On ANY failure —
+// corrupt bytes, a local SQL error, or a crash — the OLD local copy stays fully intact and NO
+// acknowledgement is sent (except the one deliberate "report a FAILED install" path below).
+//
+// This is NOT a daemon/scheduler (out of scope for V1): each invocation does exactly one pull.
+// It is NOT wired into the product build; nothing else in the repo imports it.
+//
+// The consumer's own database is addressed via `docker exec <container> psql` (this reference
+// implementation's chosen transport in this environment — see tools/delivery-abba-oracle.mjs for
+// the same throwaway-container idiom), never via a network driver dependency, and DataPulse's own
+// HTTP surface is reached over real fetch()/Keycloak, mirroring tools/delivery-s1-acceptance.mjs.
+//
+// Usage:
+//   node tools/delivery-reference-consumer.mjs --subscription <uuid> [--snapshot <uuid> | --build] [--no-ack]
+//
+// Required env:
+//   DELIVERY_CLIENT_ID, DELIVERY_CLIENT_SECRET        — client_credentials consumer identity
+//   DELIVERY_CONSUMER_DB_CONTAINER                    — docker container name of the consumer's OWN postgres
+// Optional env (sane local-staging defaults):
+//   DELIVERY_API_BASE      (default http://localhost:8080/api/v1)
+//   DELIVERY_TOKEN_URL     (default http://localhost:8081/realms/datapulse/protocol/openid-connect/token)
+//   DELIVERY_CONSUMER_DB_NAME (default "consumer_replica")
+//   DELIVERY_CONSUMER_DB_USER (default "postgres")
+//   DELIVERY_FAULT — injects ONE simulated fault AFTER a genuine download from the real server, to
+//     prove the fail-closed verification/install logic below actually rejects it:
+//       tamper-byte | truncate-part | reorder-parts | drop-part | duplicate-part |
+//       wrong-item-count | hash-mismatch      (byte/structural artifact faults — reject before any
+//                                              local write; NO acknowledgement is ever sent)
+//       sql-fail-mid-install                  (a genuine local SQL error partway through the atomic
+//                                              replace; the transaction rolls back and, unless
+//                                              --no-ack, a FAILED acknowledgement is sent)
+//       kill-before-commit                    (the process is SIGKILLed after writing into the open
+//                                              local transaction but strictly before COMMIT, so
+//                                              Postgres itself rolls back on disconnect)
+//
+// stdout carries EXACTLY one line: a JSON result object, so a caller can parse it reliably even
+// when stderr carries human-readable progress. Exit code is 0 for "ran to completion" (regardless
+// of whether the outcome was INSTALLED / REJECTED / INSTALL_FAILED — that distinction is carried
+// in the JSON result, not the exit code) and non-zero ONLY for a genuine unexpected internal error.
+import { randomUUID, createHash } from "node:crypto";
+import { spawnSync, spawn } from "node:child_process";
+
+const API_BASE = process.env.DELIVERY_API_BASE || "http://localhost:8080/api/v1";
+const TOKEN_URL = process.env.DELIVERY_TOKEN_URL || "http://localhost:8081/realms/datapulse/protocol/openid-connect/token";
+const DB_CONTAINER = process.env.DELIVERY_CONSUMER_DB_CONTAINER;
+const DB_NAME = process.env.DELIVERY_CONSUMER_DB_NAME || "consumer_replica";
+const DB_USER = process.env.DELIVERY_CONSUMER_DB_USER || "postgres";
+const CLIENT_ID = process.env.DELIVERY_CLIENT_ID;
+const CLIENT_SECRET = process.env.DELIVERY_CLIENT_SECRET;
+const FAULT = process.env.DELIVERY_FAULT || "";
+
+const KNOWN_FAULTS = new Set([
+  "", "tamper-byte", "truncate-part", "reorder-parts", "drop-part", "duplicate-part",
+  "wrong-item-count", "hash-mismatch", "sql-fail-mid-install", "kill-before-commit",
+]);
+
+function log(message) {
+  process.stderr.write(`[reference-consumer] ${message}\n`);
+}
+
+function usageError(message) {
+  process.stderr.write(`${message}\nUsage: node tools/delivery-reference-consumer.mjs --subscription <uuid> [--snapshot <uuid> | --build] [--no-ack]\n`);
+  process.exit(1);
+}
+
+function parseArgs(argv) {
+  const args = { subscription: null, snapshot: null, build: false, noAck: false };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--subscription") args.subscription = argv[++i];
+    else if (a === "--snapshot") args.snapshot = argv[++i];
+    else if (a === "--build") args.build = true;
+    else if (a === "--no-ack") args.noAck = true;
+    else usageError(`unknown argument: ${a}`);
+  }
+  if (!args.subscription) usageError("--subscription is required");
+  if (args.snapshot && args.build) usageError("--snapshot and --build are mutually exclusive");
+  return args;
+}
+
+const asleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const sha256Hex = (buffer) => createHash("sha256").update(buffer).digest("hex");
+
+function sqlLiteral(value) {
+  if (value === null || value === undefined) return "NULL";
+  if (typeof value === "number") return String(value);
+  return `'${String(value).replace(/'/g, "''")}'`;
+}
+
+// ------------------------------------------------------------------ DataPulse HTTP (real)
+
+async function getToken() {
+  if (!CLIENT_ID || !CLIENT_SECRET) usageError("DELIVERY_CLIENT_ID and DELIVERY_CLIENT_SECRET are required env vars");
+  const body = new URLSearchParams();
+  body.set("grant_type", "client_credentials");
+  body.set("client_id", CLIENT_ID);
+  body.set("client_secret", CLIENT_SECRET);
+  const response = await fetch(TOKEN_URL, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body });
+  const text = await response.text();
+  if (response.status !== 200) throw new Error(`client_credentials token request -> ${response.status}: ${text}`);
+  const json = JSON.parse(text);
+  if (!json.access_token) throw new Error(`no access_token in token response: ${text}`);
+  return json.access_token;
+}
+
+function safeJson(text) {
+  try { return JSON.parse(text); } catch { return text; }
+}
+
+async function api(method, path, token, body, extraHeaders = {}) {
+  const headers = { "X-Correlation-Id": randomUUID(), ...extraHeaders };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  if (method !== "GET") {
+    if (!headers["Idempotency-Key"]) headers["Idempotency-Key"] = randomUUID();
+    headers["Content-Type"] = "application/json";
+  }
+  const response = await fetch(`${API_BASE}${path}`, { method, headers, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+  const text = await response.text();
+  return { status: response.status, body: text === "" ? null : safeJson(text) };
+}
+
+async function downloadPart(snapshotId, partNumber, token) {
+  const response = await fetch(`${API_BASE}/delivery/snapshots/${snapshotId}/parts/${partNumber}`, {
+    headers: { Authorization: `Bearer ${token}`, "X-Correlation-Id": randomUUID() },
+  });
+  const bytes = Buffer.from(await response.arrayBuffer());
+  if (response.status !== 200) throw new Error(`GET part ${partNumber} -> ${response.status}: ${bytes.toString("utf8")}`);
+  return { partNumber, bytes, sha256Header: response.headers.get("x-content-sha256") };
+}
+
+async function pollManifestReady(snapshotId, token, timeoutMs = 60_000) {
+  const deadline = Date.now() + timeoutMs;
+  let lastStatus;
+  while (Date.now() < deadline) {
+    const res = await api("GET", `/delivery/snapshots/${snapshotId}`, token);
+    lastStatus = res.status;
+    if (res.status === 200 && res.body?.state === "READY") return res.body;
+    await asleep(400);
+  }
+  throw new Error(`timed out waiting for snapshot ${snapshotId} to become READY (last status ${lastStatus})`);
+}
+
+async function resolveManifest(args, token) {
+  if (args.snapshot) {
+    const res = await api("GET", `/delivery/snapshots/${args.snapshot}`, token);
+    if (res.status !== 200) throw new Error(`GET manifest ${args.snapshot} -> ${res.status}: ${JSON.stringify(res.body)}`);
+    if (res.body.state !== "READY") throw new Error(`snapshot ${args.snapshot} is not READY (state=${res.body.state})`);
+    return res.body;
+  }
+  if (args.build) {
+    const build = await api("POST", `/delivery/subscriptions/${args.subscription}/snapshots`, token, {});
+    if (build.status !== 202) throw new Error(`POST build -> ${build.status}: ${JSON.stringify(build.body)}`);
+    return pollManifestReady(build.body.commandId, token);
+  }
+  const res = await api("GET", `/delivery/subscriptions/${args.subscription}/snapshots/current`, token);
+  if (res.status !== 200) throw new Error(`GET current -> ${res.status}: ${JSON.stringify(res.body)}`);
+  return res.body;
+}
+
+async function acknowledge(snapshotId, token, outcome, errorCode, errorMessage) {
+  const body = { outcome };
+  if (errorCode !== undefined) body.errorCode = errorCode;
+  if (errorMessage !== undefined) body.errorMessage = errorMessage;
+  return api("POST", `/delivery/snapshots/${snapshotId}/ack`, token, body);
+}
+
+// ------------------------------------------------------------------ fault injection (client-side)
+
+// Every fault is applied to REAL bytes/manifest fields already fetched from the real server —
+// this proves the CONSUMER's own verification catches corruption, not that the server ever serves
+// bad data (it never does; DataPulse's stored parts/manifests are immutable and correct).
+function applyFault(fault, manifest, partsData) {
+  switch (fault) {
+    case "":
+      return { manifest, partsData };
+    case "tamper-byte": {
+      const mutated = partsData.map((p) => ({ ...p }));
+      mutated[0].bytes = Buffer.from(mutated[0].bytes);
+      mutated[0].bytes[0] ^= 0x01;
+      return { manifest, partsData: mutated };
+    }
+    case "truncate-part": {
+      const mutated = partsData.map((p) => ({ ...p }));
+      mutated[0].bytes = mutated[0].bytes.subarray(0, Math.max(0, mutated[0].bytes.length - 1));
+      return { manifest, partsData: mutated };
+    }
+    case "reorder-parts": {
+      requireMultiPart(partsData, fault);
+      return { manifest, partsData: [...partsData].reverse() };
+    }
+    case "drop-part": {
+      requireMultiPart(partsData, fault);
+      return { manifest, partsData: partsData.slice(0, -1) };
+    }
+    case "duplicate-part": {
+      requireMultiPart(partsData, fault);
+      return { manifest, partsData: [...partsData, partsData[0]] };
+    }
+    case "wrong-item-count":
+      return { manifest: { ...manifest, itemCount: manifest.itemCount + 1 }, partsData };
+    case "hash-mismatch": {
+      const last = manifest.streamSha256.slice(-1);
+      const flipped = manifest.streamSha256.slice(0, -1) + (last === "0" ? "1" : "0");
+      return { manifest: { ...manifest, streamSha256: flipped }, partsData };
+    }
+    case "sql-fail-mid-install":
+    case "kill-before-commit":
+      // Applied later, during the local install step; the downloaded artifact itself is genuine
+      // and must pass byte-level/structural verification unchanged.
+      return { manifest, partsData };
+    default:
+      throw new Error(`unknown DELIVERY_FAULT: ${fault}`);
+  }
+}
+
+function requireMultiPart(partsData, fault) {
+  if (partsData.length < 2) {
+    throw new Error(`${fault} fault requires a genuinely multi-part snapshot (>= 2 real parts); got ${partsData.length}. This is a test precondition failure, not a verification result.`);
+  }
+}
+
+// ------------------------------------------------------------------ verification pipeline
+
+// BYTE-LEVEL: per-part identity, order, count, per-part byte size, per-part SHA-256, and the
+// ordered-stream SHA-256 — every one of these is checked BEFORE any JSON parsing happens.
+function verifyByteLevel(manifest, partsData) {
+  if (partsData.length !== manifest.partCount) {
+    throw new Error(`part count mismatch: downloaded ${partsData.length}, manifest declares ${manifest.partCount}`);
+  }
+  const declared = [...manifest.parts].sort((a, b) => a.partNumber - b.partNumber);
+  const gotSequence = partsData.map((p) => p.partNumber);
+  const wantSequence = declared.map((p) => p.partNumber);
+  if (JSON.stringify(gotSequence) !== JSON.stringify(wantSequence)) {
+    throw new Error(`part identity/order mismatch: got [${gotSequence}], manifest declares [${wantSequence}]`);
+  }
+  for (let i = 0; i < partsData.length; i++) {
+    const want = declared[i];
+    const got = partsData[i];
+    if (got.bytes.length !== want.byteCount) {
+      throw new Error(`part ${want.partNumber} byte-size mismatch: downloaded ${got.bytes.length} bytes, manifest declares ${want.byteCount}`);
+    }
+    const gotSha = sha256Hex(got.bytes);
+    if (gotSha !== want.sha256) {
+      throw new Error(`part ${want.partNumber} SHA-256 mismatch: downloaded bytes hash to ${gotSha}, manifest declares ${want.sha256}`);
+    }
+  }
+  const stream = Buffer.concat(partsData.map((p) => p.bytes));
+  const streamSha = sha256Hex(stream);
+  if (streamSha !== manifest.streamSha256) {
+    throw new Error(`ordered-stream SHA-256 mismatch: reassembled bytes hash to ${streamSha}, manifest declares ${manifest.streamSha256}`);
+  }
+  return stream;
+}
+
+// STRUCTURAL: only reached once every byte-level check above has passed. UTF-8, one JSON object
+// per line, trailing LF, required DeliverySnapshotItem fields, revision consistency, entityId
+// uniqueness, and the parsed item count against the manifest's declared itemCount.
+function verifyStructural(manifest, stream) {
+  const text = stream.toString("utf8");
+  if (!Buffer.from(text, "utf8").equals(stream)) throw new Error("stream is not valid UTF-8");
+  if (stream.length === 0) {
+    if (manifest.itemCount !== 0) throw new Error(`empty stream but manifest declares itemCount=${manifest.itemCount}`);
+    return [];
+  }
+  if (!text.endsWith("\n")) throw new Error("NDJSON stream does not end with a trailing LF");
+  const lines = text.slice(0, -1).split("\n");
+  if (lines.some((line) => line.length === 0)) throw new Error("NDJSON stream contains a blank line");
+  const required = ["entityId", "goldenVersion", "schemaVersion", "publishedAt", "projectionRevision", "contractRevision", "data"];
+  const items = lines.map((line, index) => {
+    let obj;
+    try { obj = JSON.parse(line); } catch (error) { throw new Error(`line ${index + 1} is not valid JSON: ${error.message}`); }
+    for (const field of required) {
+      if (!(field in obj)) throw new Error(`line ${index + 1} is missing required field '${field}'`);
+    }
+    if (typeof obj.data !== "object" || obj.data === null || Array.isArray(obj.data)) {
+      throw new Error(`line ${index + 1} field 'data' is not a JSON object`);
+    }
+    if (obj.projectionRevision !== manifest.projectionRevision || obj.contractRevision !== manifest.contractRevision) {
+      throw new Error(`line ${index + 1} projection/contract revision ${obj.projectionRevision}/${obj.contractRevision} disagrees with the manifest ${manifest.projectionRevision}/${manifest.contractRevision}`);
+    }
+    return obj;
+  });
+  const ids = new Set(items.map((item) => item.entityId));
+  if (ids.size !== items.length) throw new Error("duplicate entityId within the snapshot");
+  if (items.length !== manifest.itemCount) {
+    throw new Error(`parsed item count ${items.length} disagrees with manifest itemCount ${manifest.itemCount}`);
+  }
+  return items;
+}
+
+// ------------------------------------------------------------------ consumer's own local DB
+
+function oneShotPsql(sql, { allowFail = false } = {}) {
+  if (!DB_CONTAINER) usageError("DELIVERY_CONSUMER_DB_CONTAINER is a required env var");
+  const result = spawnSync("docker", ["exec", "-i", DB_CONTAINER, "psql", "-v", "ON_ERROR_STOP=1", "-tA", "-U", DB_USER, "-d", DB_NAME], { input: sql, encoding: "utf8" });
+  const out = ((result.stdout ?? "") + (result.stderr ?? "")).trim();
+  if (!allowFail && result.status !== 0) throw new Error(`consumer-db psql failed: ${out}`);
+  return { status: result.status, out };
+}
+
+// A long-lived psql session for the ONE fault (kill-before-commit) that needs to hold an open
+// transaction across a deliberate mid-flight process kill. Mirrors tools/delivery-s1-acceptance.mjs's
+// openPsqlSession marker-based completion protocol.
+function openDbSession() {
+  if (!DB_CONTAINER) usageError("DELIVERY_CONSUMER_DB_CONTAINER is a required env var");
+  const child = spawn("docker", ["exec", "-i", DB_CONTAINER, "psql", "-tAX", "-q", "-v", "ON_ERROR_STOP=1", "-U", DB_USER, "-d", DB_NAME]);
+  let out = "";
+  child.stdout.on("data", (d) => { out += d.toString(); });
+  child.stderr.on("data", () => { /* ignored: hard-kill path never reads stderr back */ });
+  return {
+    async exec(sql, timeoutMs = 15_000) {
+      const marker = `__DONE_${randomUUID().slice(0, 8)}__`;
+      const start = out.length;
+      child.stdin.write(`${sql}\n\\echo ${marker}\n`);
+      const t0 = Date.now();
+      while (!out.includes(marker, start)) {
+        if (Date.now() - t0 > timeoutMs) throw new Error(`consumer-db session timed out running: ${sql}`);
+        await asleep(50);
+      }
+      return out.slice(start, out.indexOf(marker, start)).trim();
+    },
+    hardKill() { try { child.kill("SIGKILL"); } catch { /* ignore */ } },
+  };
+}
+
+function ensureReplicaSchema() {
+  oneShotPsql(`
+    CREATE TABLE IF NOT EXISTS delivery_replica (
+      entity_id uuid PRIMARY KEY,
+      golden_version bigint NOT NULL,
+      schema_version bigint NOT NULL,
+      published_at timestamptz NOT NULL,
+      projection_revision integer NOT NULL,
+      contract_revision integer NOT NULL,
+      data jsonb NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS delivery_replica_staging (
+      entity_id uuid PRIMARY KEY,
+      golden_version bigint NOT NULL,
+      schema_version bigint NOT NULL,
+      published_at timestamptz NOT NULL,
+      projection_revision integer NOT NULL,
+      contract_revision integer NOT NULL,
+      data jsonb NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS delivery_replica_meta (
+      singleton boolean PRIMARY KEY DEFAULT true,
+      subscription_id uuid,
+      snapshot_id uuid,
+      generation bigint,
+      entity_type text,
+      installed_at timestamptz
+    );
+    INSERT INTO delivery_replica_meta(singleton) VALUES (true) ON CONFLICT (singleton) DO NOTHING;
+  `);
+}
+
+function replicaRowValues(item) {
+  return `(${sqlLiteral(item.entityId)}::uuid, ${item.goldenVersion}, ${item.schemaVersion}, ${sqlLiteral(item.publishedAt)}::timestamptz, ${item.projectionRevision}, ${item.contractRevision}, ${sqlLiteral(JSON.stringify(item.data))}::jsonb)`;
+}
+
+// staging -> validate (already done by verify*) -> atomic replace. The whole replace is ONE
+// transaction: readers of delivery_replica never see a partial state, and a master absent from
+// the new full item set is simply never re-inserted (the DELETE+INSERT-from-staging IS the
+// "disappeared from the new full snapshot" semantics — no separate tombstone/patch logic needed).
+function stagingAndReplaceStatements(manifest, items) {
+  const insertStaging = items.length === 0
+    ? "-- empty snapshot: nothing to stage"
+    : `INSERT INTO delivery_replica_staging(entity_id, golden_version, schema_version, published_at, projection_revision, contract_revision, data) VALUES\n${items.map(replicaRowValues).join(",\n")};`;
+  return [
+    "TRUNCATE delivery_replica_staging;",
+    insertStaging,
+    "DELETE FROM delivery_replica;",
+    "INSERT INTO delivery_replica SELECT * FROM delivery_replica_staging;",
+    `UPDATE delivery_replica_meta SET subscription_id=${sqlLiteral(manifest.subscriptionId)}::uuid, snapshot_id=${sqlLiteral(manifest.snapshotId)}::uuid, generation=${manifest.generation}, entity_type=${sqlLiteral(manifest.entityType)}, installed_at=now() WHERE singleton;`,
+    "TRUNCATE delivery_replica_staging;",
+  ];
+}
+
+async function installAtomically(manifest, items, fault) {
+  ensureReplicaSchema();
+  const statements = stagingAndReplaceStatements(manifest, items);
+
+  if (fault === "kill-before-commit") {
+    const session = openDbSession();
+    try {
+      await session.exec("BEGIN;");
+      // Everything up to and including the replace is applied and CONFIRMED (via the marker
+      // protocol) inside the open transaction — then the process is killed BEFORE any COMMIT is
+      // ever sent. Postgres rolls back the whole transaction when the backend's connection drops.
+      for (const statement of statements) {
+        await session.exec(statement);
+      }
+      session.hardKill();
+      return { committed: false, crashed: true, reason: "simulated crash: process killed after staging the replace but strictly before COMMIT" };
+    } catch (error) {
+      session.hardKill();
+      throw error;
+    }
+  }
+
+  if (fault === "sql-fail-mid-install") {
+    // A genuine local SQL error injected AFTER the new data has been fully written into
+    // delivery_replica inside the open transaction (so this proves atomicity even when the bad
+    // statement lands late), but BEFORE COMMIT — the whole transaction aborts and rolls back.
+    const idx = statements.indexOf("DELETE FROM delivery_replica;");
+    const withFault = [...statements];
+    withFault.splice(idx + 2, 0, "INSERT INTO delivery_replica(entity_id, golden_version, schema_version, published_at, projection_revision, contract_revision, data) VALUES (NULL, 0, 0, now(), 0, 0, '{}'::jsonb);");
+    const script = ["BEGIN;", ...withFault, "COMMIT;"].join("\n");
+    const result = oneShotPsql(script, { allowFail: true });
+    if (result.status === 0) throw new Error("sql-fail-mid-install: the deliberately invalid statement did not fail (test harness bug)");
+    return { committed: false, failed: true, reason: `local SQL error mid-install: ${result.out.split("\n").find((l) => /ERROR/i.test(l)) ?? result.out}` };
+  }
+
+  const script = ["BEGIN;", ...statements, "COMMIT;"].join("\n");
+  oneShotPsql(script);
+  return { committed: true };
+}
+
+// ------------------------------------------------------------------ main
+
+async function main() {
+  const args = parseArgs(process.argv.slice(2));
+  if (!KNOWN_FAULTS.has(FAULT)) usageError(`unknown DELIVERY_FAULT: ${FAULT}`);
+
+  log(`subscription=${args.subscription} snapshot=${args.snapshot ?? "(current)"} build=${args.build} fault=${FAULT || "(none)"}`);
+  const token = await getToken();
+
+  const rawManifest = await resolveManifest(args, token);
+  log(`manifest snapshot=${rawManifest.snapshotId} generation=${rawManifest.generation} parts=${rawManifest.partCount} items=${rawManifest.itemCount}`);
+
+  const downloaded = [];
+  for (const part of [...rawManifest.parts].sort((a, b) => a.partNumber - b.partNumber)) {
+    downloaded.push(await downloadPart(rawManifest.snapshotId, part.partNumber, token));
+  }
+  log(`downloaded ${downloaded.length} real part(s) from the server`);
+
+  const { manifest, partsData } = applyFault(FAULT, rawManifest, downloaded);
+
+  let stream;
+  try {
+    stream = verifyByteLevel(manifest, partsData);
+  } catch (error) {
+    log(`REJECTED at byte-level verification (fail-closed, before any JSON parse): ${error.message}`);
+    emit({ ok: true, outcome: "REJECTED", stage: "byte-level", reason: error.message, snapshotId: rawManifest.snapshotId, subscriptionId: args.subscription, acked: false });
+    return;
+  }
+
+  let items;
+  try {
+    items = verifyStructural(manifest, stream);
+  } catch (error) {
+    log(`REJECTED at structural verification (fail-closed, after byte-level passed): ${error.message}`);
+    emit({ ok: true, outcome: "REJECTED", stage: "structural", reason: error.message, snapshotId: rawManifest.snapshotId, subscriptionId: args.subscription, acked: false });
+    return;
+  }
+  log(`byte-level + structural verification passed: ${items.length} item(s)`);
+
+  const install = await installAtomically(rawManifest, items, FAULT);
+
+  if (!install.committed) {
+    log(`local install did NOT commit: ${install.reason}`);
+    let ackResult = { attempted: false };
+    if (install.failed && !args.noAck) {
+      const res = await acknowledge(rawManifest.snapshotId, token, "FAILED", "LOCAL_INSTALL_SQL_ERROR", install.reason.slice(0, 1900));
+      ackResult = { attempted: true, status: res.status, outcome: "FAILED" };
+      log(`sent FAILED acknowledgement -> HTTP ${res.status}`);
+    } else {
+      log("NO acknowledgement sent (crash-simulation or --no-ack)");
+    }
+    emit({
+      ok: true, outcome: install.crashed ? "REJECTED" : "INSTALL_FAILED", stage: "local-install", reason: install.reason,
+      snapshotId: rawManifest.snapshotId, subscriptionId: args.subscription, ack: ackResult,
+    });
+    return;
+  }
+
+  log(`local atomic replace committed: ${items.length} row(s) now in delivery_replica`);
+  let ackResult = { attempted: false };
+  if (!args.noAck) {
+    const res = await acknowledge(rawManifest.snapshotId, token, "INSTALLED");
+    ackResult = { attempted: true, status: res.status, outcome: "INSTALLED" };
+    log(`sent INSTALLED acknowledgement -> HTTP ${res.status}`);
+  } else {
+    log("NO acknowledgement sent (--no-ack)");
+  }
+
+  emit({
+    ok: true, outcome: "INSTALLED",
+    snapshotId: rawManifest.snapshotId, subscriptionId: rawManifest.subscriptionId, generation: rawManifest.generation,
+    itemCount: items.length, entityIds: items.map((item) => item.entityId), ack: ackResult,
+  });
+}
+
+function emit(result) {
+  process.stdout.write(`${JSON.stringify(result)}\n`);
+}
+
+main().catch((error) => {
+  log(`FATAL: ${error.stack ?? error.message}`);
+  emit({ ok: false, outcome: "ERROR", reason: error.message });
+  process.exit(1);
+});
