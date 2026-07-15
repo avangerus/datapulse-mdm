@@ -1,18 +1,22 @@
-// P3-I3-S1 — executable acceptance proof for Consumer Delivery V1 against the LOCAL
-// STAGING stack (project `datapulse-staging`). Runs against an ALREADY-RUNNING stack;
+// P3-I3-S1 CORRECTION — executable acceptance proof for Consumer Delivery V1 against the
+// LOCAL STAGING stack (project `datapulse-staging`). Runs against an ALREADY-RUNNING stack;
 // it never brings the stack up/down/reset (bring it up first with
 // `node tools/staging.mjs reset --yes && node tools/staging.mjs up`).
 //
-// Consumer identity is a REAL Keycloak client_credentials token (iss, sub) in a tenant —
-// evidence #16. The delivery-admin client holds ONLY mdm:delivery-admin (no publication
-// authority); the two consumer clients hold ONLY mdm:consume. Publication/withdrawal is the
-// steward contour (reviewer-user, mdm:steward).
+// This harness proves the 12 mandatory evidence groups of the REJECT remediation. It exercises
+// the corrected contract only: server-owned framing (no caller page size), fail-closed field
+// allowlists (one-segment JSON Pointers validated against the published model), a DB-authoritative
+// SoD quorum for withdrawal (approve + execute, mirroring the golden lifecycle transition), a
+// single-MVCC-snapshot consistent cut, and read-side hardening (only READY + safe-projection
+// snapshots are consumer-visible). Barrier groups (mid-cut publish, pre-READY crash) use a real
+// persistent psql session holding the build's advisory lock and a real pg_terminate_backend; the
+// instrumentation is a production lock, never a test-only hook, and is released in `finally`.
 //
 // Usage: node tools/delivery-s1-acceptance.mjs
 import { randomUUID, createVerify, createPublicKey, createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawnSync, spawn } from "node:child_process";
 import { ENV_FILE, STAGING } from "./staging.mjs";
 
 const ROOT = resolve(import.meta.dirname, "..");
@@ -60,10 +64,7 @@ function run(args, opts = {}) {
   });
 }
 
-function sleep(milliseconds) {
-  const buffer = new SharedArrayBuffer(4);
-  Atomics.wait(new Int32Array(buffer), 0, 0, milliseconds);
-}
+const asleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function poll(description, probe, timeoutMs = 90_000) {
   const deadline = Date.now() + timeoutMs;
@@ -75,7 +76,7 @@ async function poll(description, probe, timeoutMs = 90_000) {
     } catch (error) {
       lastError = error;
     }
-    sleep(1500);
+    await asleep(1000);
   }
   throw new Error(`timed out waiting for: ${description}${lastError ? ` (last error: ${lastError.message})` : ""}`);
 }
@@ -181,6 +182,35 @@ function dbExpectError(sql, { user = "postgres", sqlstate, match } = {}) {
   return output.split("\n").find((l) => /ERROR|DETAIL/.test(l)) ?? output.split("\n")[0];
 }
 
+// A long-lived psql session (postgres) that can HOLD an advisory-xact lock across steps. Each
+// exec() runs a statement and blocks until an `\echo <marker>` confirms completion on stdout.
+function openPsqlSession(user = "postgres") {
+  const child = spawn("docker", ["compose", "-p", PROJECT, ...COMPOSE_FILES, "exec", "-T", "database",
+    "psql", "-tAX", "-q", "-v", "ON_ERROR_STOP=0", "-U", user, "-d", "datapulse"],
+    { cwd: ROOT, env: composeEnv() });
+  let out = "";
+  let err = "";
+  child.stdout.on("data", (d) => { out += d.toString(); });
+  child.stderr.on("data", (d) => { err += d.toString(); });
+  return {
+    async exec(sql, timeoutMs = 30_000) {
+      const marker = `__DONE_${randomUUID().slice(0, 8)}__`;
+      const start = out.length;
+      child.stdin.write(`${sql}\n\\echo ${marker}\n`);
+      const t0 = Date.now();
+      while (!out.includes(marker, start)) {
+        if (Date.now() - t0 > timeoutMs) throw new Error(`psql session timed out for: ${sql}\nstderr tail: ${err.slice(-400)}`);
+        await asleep(80);
+      }
+      return out.slice(start, out.indexOf(marker, start)).trim();
+    },
+    close() {
+      try { child.stdin.write("\\q\n"); child.stdin.end(); } catch { /* ignore */ }
+      try { child.kill("SIGKILL"); } catch { /* ignore */ }
+    },
+  };
+}
+
 const canonical = (value) => {
   if (value === null || typeof value !== "object") return JSON.stringify(value);
   if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
@@ -190,8 +220,12 @@ const canonical = (value) => {
 const checksumOf = (payload) => createHash("sha256").update(canonical(payload)).digest("hex");
 const sha256Hex = (buffer) => createHash("sha256").update(buffer).digest("hex");
 
-// ------------------------------------------------------------------ domain model + setup
+// ------------------------------------------------------------------ domain models
 
+// Supplier: taxId/registrationNumber are CONFIDENTIAL. The projection deliberately allowlists
+// /legalName + /taxId (an explicitly-included confidential field) and never /registrationNumber
+// (an unlisted confidential field that must never be emitted). Declares a model-versioned
+// `withdraw` transition whose approvalPolicy the DB uses to enforce the SoD quorum.
 const supplierModel = {
   apiVersion: "datapulse.io/v1", domain: "procurement", entityType: "supplier", version: 1,
   attributes: [
@@ -219,39 +253,75 @@ const supplierModel = {
   ],
   approvalPolicies: { supplierPublication: { requiredRoles: ["data_steward"], minApprovals: 1 } },
   lifecycle: {
-    initialState: "draft", states: ["draft", "published"],
+    initialState: "draft", states: ["draft", "published", "withdrawn"],
     transitions: [
       { event: "publish", from: "draft", to: "published", guards: ["noCriticalIssues", "reasonRequired", "validationPassed"], approvalPolicy: "supplierPublication" },
+      { event: "withdraw", from: "published", to: "withdrawn", guards: ["reasonRequired"], approvalPolicy: "supplierPublication" },
     ],
   },
 };
 
-async function ensureSupplierModelPublished(token) {
+// Contact: a bespoke REVIEW-BAND model. Two records with an identical fullName score 80 (=1.0*80)
+// on fullNameSimilarity — below autoMatchAt(100), at/above reviewAt(65) — so the matcher raises a
+// pending match case (never an auto-merge). Used to exercise the REAL merge API and prove that a
+// live merge does not drive the published delivery set.
+const contactModel = {
+  apiVersion: "datapulse.io/v1", domain: "crm", entityType: "contact", version: 1,
+  attributes: [
+    { name: "fullName", type: "string", required: true, classification: "internal", searchable: true },
+    { name: "email", type: "string", required: false, classification: "confidential", searchable: true },
+  ],
+  matching: {
+    blockingKeys: [["fullName"]],
+    features: [
+      { id: "fullNameSimilarity", version: 1, kind: "similarity", weight: 80 },
+      { id: "emailExact", version: 1, kind: "exact", weight: 20 },
+    ],
+    maxClusterSize: 10,
+    decision: { autoMatchAt: 100, reviewAt: 65, conflictFeatures: [] },
+  },
+  survivorship: {
+    fullName: { id: "fnRecent", version: 1, kind: "mostRecent" },
+    email: { id: "emRecent", version: 1, kind: "mostRecent" },
+  },
+  quality: [
+    { id: "fullNameRequired", severity: "error", kind: "required", attribute: "fullName", message: "Full name is required" },
+  ],
+  approvalPolicies: { contactPublication: { requiredRoles: ["data_steward"], minApprovals: 1 } },
+  lifecycle: {
+    initialState: "draft", states: ["draft", "published"],
+    transitions: [
+      { event: "publish", from: "draft", to: "published", guards: ["reasonRequired"], approvalPolicy: "contactPublication" },
+    ],
+  },
+};
+
+async function ensureModelPublished(token, modelId, definition) {
   const list = await api("GET", "/models", token, undefined, 200);
-  const existing = (list.body.items ?? []).find((m) => m.modelId === "supplier");
+  const existing = (list.body.items ?? []).find((m) => m.modelId === modelId);
   if (existing && existing.status === "published") return;
   if (!existing) {
-    await api("POST", "/models", token, { modelId: "supplier", definition: supplierModel }, 202);
-    await api("POST", "/models/supplier/publish", token, { baseVersion: 1, reason: "delivery s1: publish supplier model" }, 202);
+    await api("POST", "/models", token, { modelId, definition }, 202);
+    await api("POST", `/models/${modelId}/publish`, token, { baseVersion: 1, reason: `delivery s1: publish ${modelId} model` }, 202);
   } else {
-    await api("POST", "/models/supplier/publish", token, { baseVersion: existing.latestVersion, reason: "delivery s1: publish supplier model" }, 202);
+    await api("POST", `/models/${modelId}/publish`, token, { baseVersion: existing.latestVersion, reason: `delivery s1: publish ${modelId} model` }, 202);
   }
-  await poll("supplier model published", async () => {
+  await poll(`${modelId} model published`, async () => {
     const after = await api("GET", "/models", token, undefined, 200);
-    const m = (after.body.items ?? []).find((x) => x.modelId === "supplier");
+    const m = (after.body.items ?? []).find((x) => x.modelId === modelId);
     return m && m.status === "published" ? m : null;
   });
 }
 
 const uniqueTaxId = (() => { let n = 7700000000; return () => String(n++); })();
 
-async function ingestGolden(tokens, externalId, payload) {
+async function ingestGolden(tokens, entityType, externalId, payload) {
   await api("POST", "/source-records", tokens.ingest, {
-    sourceSystem: "delivery-s1", sourceEntityType: "supplier", externalId,
+    sourceSystem: "delivery-s1", sourceEntityType: entityType, externalId,
     schemaVersion: 1, payload, checksum: checksumOf(payload),
   }, 202);
   return poll(`golden record for ${externalId}`, async () => {
-    const list = await api("GET", `/entities/supplier?externalId=${externalId}`, tokens.reviewer, undefined, 200);
+    const list = await api("GET", `/entities/${entityType}?externalId=${externalId}`, tokens.reviewer, undefined, 200);
     return list.body.items?.length > 0 ? list.body.items[0] : null;
   });
 }
@@ -261,15 +331,19 @@ function latestLedgerDecision(entityId) {
   return out === "" ? null : out;
 }
 
+function ledgerRowCount(entityId) {
+  return Number(dbQuery(`SELECT count(*) FROM mdm_audit.publication_decision WHERE tenant_id='${STAGING.tenant1}' AND master_entity_id='${entityId}';`));
+}
+
 // Drive a master to PUBLISHED via the SoD-valid change-request flow (author=executor,
-// independent approver/publisher=reviewer). Robust to auto-publish: if the ledger already
-// shows PUBLISH, returns immediately.
-async function ensurePublished(tokens, entity, note) {
+// independent approver/publisher=reviewer). Robust to auto-publish.
+async function ensurePublished(tokens, entityType, entity, note) {
   if (latestLedgerDecision(entity.entityId) === "PUBLISH") return entity;
-  const current = await api("GET", `/entities/supplier/${entity.entityId}`, tokens.reviewer, undefined, 200);
+  const current = await api("GET", `/entities/${entityType}/${entity.entityId}`, tokens.reviewer, undefined, 200);
+  const anchor = entityType === "supplier" ? "/legalName" : "/fullName";
   const cr = await api("POST", `/entities/${entity.entityId}/change-requests`, tokens.executor, {
     baseVersion: current.body.version, reason: `delivery s1: publish ${note}`,
-    changes: [{ op: "replace", path: "/legalName", value: `${current.body.payload.legalName} (published)` }],
+    changes: [{ op: "replace", path: anchor, value: `${current.body.payload[anchor.slice(1)]} (published)` }],
   }, 202);
   const crId = cr.body.commandId;
   await api("POST", `/change-requests/${crId}/submit`, tokens.executor, undefined, 202);
@@ -278,32 +352,34 @@ async function ensurePublished(tokens, entity, note) {
   return poll(`ledger PUBLISH for ${note}`, () => (latestLedgerDecision(entity.entityId) === "PUBLISH" ? entity : null));
 }
 
-function publishedSupplierSet() {
-  // Masters whose LATEST publication decision is PUBLISH, restricted to entity_type supplier.
+function publishedSet(entityType) {
   const out = dbQuery(`
-    SELECT count(*) FILTER (WHERE latest.decision='PUBLISH'), string_agg(latest.master_entity_id::text, ',') FILTER (WHERE latest.decision='PUBLISH')
+    SELECT string_agg(latest.master_entity_id::text, ',') FILTER (WHERE latest.decision='PUBLISH')
     FROM (
       SELECT DISTINCT ON (pd.master_entity_id) pd.master_entity_id, pd.decision
       FROM mdm_audit.publication_decision pd
       JOIN mdm_data.master_entity m ON m.tenant_id=pd.tenant_id AND m.id=pd.master_entity_id
-      WHERE pd.tenant_id='${STAGING.tenant1}' AND m.entity_type='supplier'
+      WHERE pd.tenant_id='${STAGING.tenant1}' AND m.entity_type='${entityType}'
+        AND (pd.decision='PUBLISH' OR EXISTS (SELECT 1 FROM mdm_delivery.withdrawal_authorization wa WHERE wa.tenant_id=pd.tenant_id AND wa.publication_decision_id=pd.id))
       ORDER BY pd.master_entity_id, pd.decision_seq DESC
     ) latest;`);
-  const [, ids] = out.split("|");
-  return new Set((ids ?? "").split(",").filter(Boolean));
+  return new Set((out ?? "").split(",").filter(Boolean));
 }
 
 function snapshotCount(subscriptionId) {
   return Number(dbQuery(`SELECT count(*) FROM mdm_delivery.delivery_snapshot WHERE tenant_id='${STAGING.tenant1}' AND subscription_id='${subscriptionId}';`));
 }
 
-// A snapshot build via HTTP is synchronous inside the SQL function; poll for READY defensively.
-async function buildAndFetch(tokens, subscriptionId, pageSize) {
-  const build = await api("POST", `/delivery/subscriptions/${subscriptionId}/snapshots`, tokens.consumerA,
-    pageSize === undefined ? undefined : { pageSize }, 202);
+function buildLockKey(subscriptionId) {
+  return dbQuery(`SELECT hashtextextended(concat_ws('|','${STAGING.tenant1}','delivery-snapshot','${subscriptionId}'),0);`);
+}
+
+// Fire a build via HTTP; the server owns framing so there is no request body. Poll to READY.
+async function buildAndFetch(tokens, consumerToken, subscriptionId) {
+  const build = await api("POST", `/delivery/subscriptions/${subscriptionId}/snapshots`, consumerToken, {}, 202);
   const snapshotId = build.body.commandId;
   const manifest = await poll(`snapshot ${snapshotId} READY`, async () => {
-    const m = await api("GET", `/delivery/snapshots/${snapshotId}`, tokens.consumerA, undefined, 200);
+    const m = await api("GET", `/delivery/snapshots/${snapshotId}`, consumerToken, undefined, 200);
     return m.body.state === "READY" ? m.body : null;
   });
   return manifest;
@@ -327,348 +403,417 @@ function parseNdjson(buffer) {
   return text.slice(0, -1).split("\n").map((line) => JSON.parse(line));
 }
 
-// ------------------------------------------------------------------ check runner
+// ------------------------------------------------------------------ group runner
 
-const TOTAL = 20;
+const TOTAL = 12;
 const results = {};
-async function check(number, name, fn) {
+async function group(number, name, fn) {
   try {
     const detail = await fn();
     results[number] = { number, name, status: "PASS", detail };
-    process.stdout.write(`[${number}/${TOTAL}] PASS  ${name} — ${detail}\n`);
+    process.stdout.write(`[G${number}/${TOTAL}] PASS  ${name}\n        ${detail}\n`);
   } catch (error) {
     results[number] = { number, name, status: "FAIL", detail: error.message };
-    process.stdout.write(`[${number}/${TOTAL}] FAIL  ${name} — ${error.message}\n`);
+    process.stdout.write(`[G${number}/${TOTAL}] FAIL  ${name}\n        ${error.message}\n`);
   }
 }
 
 async function main() {
-  process.stdout.write(`[delivery-s1] tenant1=${STAGING.tenant1} project=${PROJECT}\n`);
+  process.stdout.write(`[delivery-s1 correction] tenant1=${STAGING.tenant1} project=${PROJECT}\n`);
   const tokens = {};
-
-  // ---- setup (not a numbered check) ----
-  tokens.ingest = await passwordToken("ingest-user", dotenv.INGEST_USER_PASSWORD);
-  tokens.reviewer = await passwordToken("reviewer-user", dotenv.REVIEWER_USER_PASSWORD); // holds mdm:steward + is data_steward
-  tokens.executor = await passwordToken("executor-user", dotenv.EXECUTOR_USER_PASSWORD);
+  tokens.ingest = await passwordToken("ingest-user", dotenv.INGEST_USER_PASSWORD);       // mdm:steward (client scope), executor for withdrawal
+  tokens.reviewer = await passwordToken("reviewer-user", dotenv.REVIEWER_USER_PASSWORD); // mdm:steward + data_steward binding (independent approver)
+  tokens.executor = await passwordToken("executor-user", dotenv.EXECUTOR_USER_PASSWORD); // mdm:steward, CR author (never an approver)
   tokens.tenant2 = await passwordToken("tenant2-user", dotenv.TENANT2_USER_PASSWORD);
   tokens.admin = await clientToken(STAGING.deliveryAdminClientId, dotenv.DELIVERY_ADMIN_CLIENT_SECRET);
   tokens.consumerA = await clientToken(STAGING.consumerAClientId, dotenv.CONSUMER_A_CLIENT_SECRET);
   tokens.consumerB = await clientToken(STAGING.consumerBClientId, dotenv.CONSUMER_B_CLIENT_SECRET);
 
-  await ensureSupplierModelPublished(tokens.ingest);
+  await ensureModelPublished(tokens.ingest, "supplier", supplierModel);
+  await ensureModelPublished(tokens.ingest, "contact", contactModel);
 
-  // Three masters: M1/M2 published, M3 left as ingested (to expose published != live-golden).
   const tag = randomUUID().slice(0, 8);
-  const m1 = await ensurePublished(tokens, await ingestGolden(tokens, `d1-${tag}-a`, { legalName: `Delivery A ${tag}`, taxId: uniqueTaxId(), registrationNumber: `REG-A-${tag}` }), "M1");
-  const m2 = await ensurePublished(tokens, await ingestGolden(tokens, `d1-${tag}-b`, { legalName: `Delivery B ${tag}`, taxId: uniqueTaxId(), registrationNumber: `REG-B-${tag}` }), "M2");
-  const m3 = await ingestGolden(tokens, `d1-${tag}-c`, { legalName: `Delivery C ${tag}`, taxId: uniqueTaxId(), registrationNumber: `REG-C-${tag}` });
+  // supplier masters: M1/M2 published, M3 ingested-not-published (exposes published != live golden)
+  const m1 = await ensurePublished(tokens, "supplier", await ingestGolden(tokens, "supplier", `d1-${tag}-a`, { legalName: `Delivery A ${tag}`, taxId: uniqueTaxId(), registrationNumber: `REG-A-${tag}` }), "M1");
+  const m2 = await ensurePublished(tokens, "supplier", await ingestGolden(tokens, "supplier", `d1-${tag}-b`, { legalName: `Delivery B ${tag}`, taxId: uniqueTaxId(), registrationNumber: `REG-B-${tag}` }), "M2");
+  const m3 = await ingestGolden(tokens, "supplier", `d1-${tag}-c`, { legalName: `Delivery C ${tag}`, taxId: uniqueTaxId(), registrationNumber: `REG-C-${tag}` });
 
-  // admin registers consumer A + B from their REAL client_credentials (iss, sub); and a subscription
-  // for A on supplier with a field allowlist that EXCLUDES registrationNumber (projection must hide it).
   const aClaims = decodeJwt(tokens.consumerA).payload;
   const bClaims = decodeJwt(tokens.consumerB).payload;
-  const regA = await api("POST", "/delivery/consumers", tokens.admin, { iss: aClaims.iss, sub: aClaims.sub, azp: aClaims.azp, displayName: "Consumer A" }, 202);
-  const consumerAId = regA.body.commandId;
-  const regB = await api("POST", "/delivery/consumers", tokens.admin, { iss: bClaims.iss, sub: bClaims.sub, azp: bClaims.azp, displayName: "Consumer B" }, 202);
-  const consumerBId = regB.body.commandId;
+  const consumerAId = (await api("POST", "/delivery/consumers", tokens.admin, { iss: aClaims.iss, sub: aClaims.sub, azp: aClaims.azp, displayName: "Consumer A" }, 202)).body.commandId;
+  const consumerBId = (await api("POST", "/delivery/consumers", tokens.admin, { iss: bClaims.iss, sub: bClaims.sub, azp: bClaims.azp, displayName: "Consumer B" }, 202)).body.commandId;
+  // subA (supplier) allowlists /legalName + /taxId (explicit confidential) but NOT /registrationNumber.
   const subA = (await api("POST", `/delivery/consumers/${consumerAId}/subscriptions`, tokens.admin,
-    { entityType: "supplier", targetFreshnessSeconds: 900, fieldAllowlist: ["legalName", "taxId"] }, 202)).body.commandId;
+    { entityType: "supplier", targetFreshnessSeconds: 900, fieldAllowlist: ["/legalName", "/taxId"] }, 202)).body.commandId;
   const subB = (await api("POST", `/delivery/consumers/${consumerBId}/subscriptions`, tokens.admin,
-    { entityType: "supplier", fieldAllowlist: ["legalName", "taxId"] }, 202)).body.commandId;
+    { entityType: "supplier", fieldAllowlist: ["/legalName", "/taxId"] }, 202)).body.commandId;
 
   process.stdout.write(`[setup] M1=${m1.entityId} M2=${m2.entityId} M3=${m3.entityId} consumerA=${consumerAId} subA=${subA} consumerB=${consumerBId} subB=${subB}\n`);
 
-  // ---- 16: real client_credentials claims are the consumer identity ----
-  await check(16, "consumer identity is a real client_credentials (iss,sub,tenant) token", async () => {
-    const kid = await verifyRealKeycloakSignature(tokens.consumerA);
-    if (aClaims.iss !== OIDC_ISSUER_URI) throw new Error(`iss=${aClaims.iss}`);
-    if (!aClaims.sub) throw new Error("no sub");
-    if (aClaims.tenant_id !== STAGING.tenant1) throw new Error(`tenant_id=${aClaims.tenant_id}`);
-    if (!(aClaims.scope ?? "").split(" ").includes("mdm:consume")) throw new Error(`scope=${aClaims.scope}`);
-    const row = dbQuery(`SELECT iss||'|'||sub FROM mdm_delivery.delivery_consumer WHERE tenant_id='${STAGING.tenant1}' AND id='${consumerAId}';`);
-    if (row !== `${aClaims.iss}|${aClaims.sub}`) throw new Error(`registered identity ${row} != token (iss,sub)`);
-    return `RS256-verified (kid=${kid}) client_credentials token: iss=${aClaims.iss}, sub=${aClaims.sub}, tenant_id=${aClaims.tenant_id}, scope has mdm:consume; consumer row identity == token (iss,sub)`;
+  // ---------------------------------------------------------------- G1
+  await group(1, "field-allowlist fail-closed matrix; legacy null-projection snapshot inaccessible", async () => {
+    const reg = (body) => api("POST", `/delivery/consumers/${consumerAId}/subscriptions`, tokens.admin, body);
+    const nullTry = await reg({ entityType: "supplier" });                                   // missing fieldAllowlist -> 400
+    if (nullTry.status !== 400) throw new Error(`missing fieldAllowlist expected 400, got ${nullTry.status}`);
+    const nested = await reg({ entityType: "supplier", fieldAllowlist: ["/legalName/x"] });   // nested pointer
+    if (nested.status < 400) throw new Error(`nested pointer accepted (${nested.status})`);
+    const bare = await reg({ entityType: "supplier", fieldAllowlist: ["legalName"] });         // bare name (no leading /)
+    if (bare.status < 400) throw new Error(`bare name accepted (${bare.status})`);
+    const dup = await reg({ entityType: "supplier", fieldAllowlist: ["/legalName", "/legalName"] });
+    if (dup.status < 400) throw new Error(`duplicate pointer accepted (${dup.status})`);
+    const unknown = await reg({ entityType: "supplier", fieldAllowlist: ["/notAnAttribute"] });
+    if (unknown.status < 400) throw new Error(`unknown attribute accepted (${unknown.status})`);
+    // A deny-all [] is valid: envelope present, data={}.
+    const denyConsumerId = (await api("POST", "/delivery/consumers", tokens.admin, { iss: `deny-${tag}`, sub: `deny-${tag}`, displayName: "Deny All" }, 202)).body.commandId;
+    const denySub = (await api("POST", `/delivery/consumers/${denyConsumerId}/subscriptions`, tokens.admin, { entityType: "supplier", fieldAllowlist: [] }, 202)).body.commandId;
+    // Assert the DB projection stored [] (deny-all), i.e. validation accepted the empty array.
+    const denyAllowlist = dbQuery(`SELECT field_allowlist::text FROM mdm_delivery.delivery_projection WHERE tenant_id='${STAGING.tenant1}' AND subscription_id='${denySub}' ORDER BY revision DESC LIMIT 1;`);
+    if (denyAllowlist !== "[]") throw new Error(`deny-all projection not stored as []: ${denyAllowlist}`);
+
+    // Legacy null-projection snapshot: as DB owner, forge a V0024-style projection with NULL
+    // allowlist and a READY snapshot referencing it, then IMMEDIATELY append a SAFE projection
+    // at a higher revision so subA's LATEST projection stays safe (later groups build on subA
+    // unaffected). The forged snapshot still points at the NULL projection and must be invisible
+    // to the consumer (same consumer — proves the null-projection gate, not mere ownership) and
+    // to app_runtime, yet immutable/visible to the DB owner.
+    const legacyProj = randomUUID();
+    const legacySnap = randomUUID();
+    dbQuery(`INSERT INTO mdm_delivery.delivery_projection(id,tenant_id,subscription_id,revision,contract_revision,field_allowlist,created_at,created_by)
+             VALUES('${legacyProj}','${STAGING.tenant1}','${subA}', 90000, 90000, NULL, now(), 'legacy-v0024-probe');`);
+    dbQuery(`INSERT INTO mdm_delivery.delivery_projection(id,tenant_id,subscription_id,revision,contract_revision,field_allowlist,created_at,created_by)
+             VALUES(gen_random_uuid(),'${STAGING.tenant1}','${subA}', 90001, 90001, '["/legalName","/taxId"]'::jsonb, now(), 'legacy-v0024-probe-restore');`);
+    dbQuery(`INSERT INTO mdm_delivery.delivery_snapshot(id,tenant_id,subscription_id,projection_id,projection_revision,contract_revision,entity_type,state,cut_at,media_type,item_count,part_count,byte_count,stream_sha256,created_at,created_by,finalized_at)
+             VALUES('${legacySnap}','${STAGING.tenant1}','${subA}','${legacyProj}',90000,90000,'supplier','READY',now(),'application/x-ndjson',0,0,0,repeat('0',64),now(),'legacy-v0024-probe',now());`);
+    const consumerSees = await api("GET", `/delivery/snapshots/${legacySnap}`, tokens.consumerA);
+    if (consumerSees.status !== 404) throw new Error(`consumer saw legacy null-projection snapshot: ${consumerSees.status} (expected 404)`);
+    const runtimeSees = Number(dbQuery(`SET datapulse.tenant_id='${STAGING.tenant1}'; SELECT count(*) FROM mdm_delivery.delivery_snapshot WHERE id='${legacySnap}';`, { user: "app_runtime" }).split(/\s+/).pop());
+    if (runtimeSees !== 0) throw new Error(`app_runtime saw legacy null-projection snapshot (${runtimeSees}) — safe_projection RESTRICTIVE policy not enforced`);
+    const ownerSees = Number(dbQuery(`SELECT count(*) FROM mdm_delivery.delivery_snapshot WHERE id='${legacySnap}';`));
+    if (ownerSees !== 1) throw new Error(`DB owner cannot see the immutable legacy snapshot (${ownerSees})`);
+    return `missing/bare/nested/dup/unknown allowlists all rejected; [] stored as deny-all; legacy null-projection snapshot -> consumer 404, app_runtime 0 rows, DB owner 1 immutable row`;
   });
 
-  // ---- 1: snapshot is the published set, not the live/calculated golden set ----
+  // ---------------------------------------------------------------- G3 (build first snapshot; published != live golden)
   let firstManifest, firstBytes;
-  await check(1, "snapshot reflects the publication ledger, not live golden membership", async () => {
-    const published = publishedSupplierSet();
+  await group(3, "snapshot pins the PUBLISHED version, not live/calculated golden membership", async () => {
+    const published = publishedSet("supplier");
     if (!published.has(m1.entityId) || !published.has(m2.entityId)) throw new Error("M1/M2 not in published ledger set");
-    firstManifest = await buildAndFetch(tokens, subA);
+    firstManifest = await buildAndFetch(tokens, tokens.consumerA, subA);
     firstBytes = await fetchAllBytes(tokens.consumerA, firstManifest);
     const items = parseNdjson(firstBytes);
     const ids = new Set(items.map((i) => i.entityId));
-    // Snapshot set (supplier) must equal the ledger PUBLISH set exactly.
-    const supplierPublished = [...published];
-    for (const id of supplierPublished) if (!ids.has(id)) throw new Error(`published master ${id} missing from snapshot`);
+    for (const id of published) if (!ids.has(id)) throw new Error(`published master ${id} missing from snapshot`);
     for (const id of ids) if (!published.has(id)) throw new Error(`snapshot carried non-published master ${id}`);
-    const m3Published = latestLedgerDecision(m3.entityId) === "PUBLISH";
-    if (!m3Published && ids.has(m3.entityId)) throw new Error("M3 (live golden, not published) leaked into snapshot");
-    return `snapshot entityIds == ledger PUBLISH set (${ids.size} masters incl. M1,M2); M3 live-golden ledger=${latestLedgerDecision(m3.entityId) ?? "none"} present=${ids.has(m3.entityId)}`;
+    if (ids.has(m3.entityId)) throw new Error("M3 (ingested, never published) leaked into snapshot");
+    // v2-calc: submit a change to M1 but DO NOT publish it; the snapshot must still show the published version.
+    const cur = await api("GET", `/entities/supplier/${m1.entityId}`, tokens.reviewer, undefined, 200);
+    const publishedLegalName = items.find((i) => i.entityId === m1.entityId).data.legalName;
+    const cr = await api("POST", `/entities/${m1.entityId}/change-requests`, tokens.executor,
+      { baseVersion: cur.body.version, reason: "delivery s1: calc-not-published", changes: [{ op: "replace", path: "/legalName", value: `CALC-ONLY ${tag}` }] }, 202);
+    await api("POST", `/change-requests/${cr.body.commandId}/submit`, tokens.executor, undefined, 202);
+    const afterCalc = await buildAndFetch(tokens, tokens.consumerA, subA);
+    const calcItems = parseNdjson(await fetchAllBytes(tokens.consumerA, afterCalc));
+    const m1Calc = calcItems.find((i) => i.entityId === m1.entityId);
+    if (m1Calc.data.legalName === `CALC-ONLY ${tag}`) throw new Error("unpublished calculated golden leaked into snapshot");
+    if (m1Calc.data.legalName !== publishedLegalName) throw new Error(`snapshot legalName drifted from published version: ${m1Calc.data.legalName}`);
+    return `snapshot entityIds == ledger PUBLISH set (M1,M2; M3 excluded); an in-flight unpublished change to M1 is NOT reflected (still '${publishedLegalName}')`;
   });
 
-  // ---- 7: allowlist projection — bytes+hash, registrationNumber hidden ----
-  await check(7, "field allowlist projects only permitted fields; part bytes match sha256", async () => {
-    const items = parseNdjson(firstBytes);
-    const mine = items.find((i) => i.entityId === m1.entityId);
-    if (!mine) throw new Error("M1 not in snapshot");
-    const dataKeys = Object.keys(mine.data).sort();
-    if (dataKeys.includes("registrationNumber")) throw new Error(`registrationNumber leaked: ${dataKeys}`);
-    if (!dataKeys.includes("legalName") || !dataKeys.includes("taxId")) throw new Error(`allowlisted fields missing: ${dataKeys}`);
-    // whole-stream sha over concatenated part bytes must equal manifest.streamSha256
-    if (sha256Hex(firstBytes) !== firstManifest.streamSha256) throw new Error("stream sha256 != manifest.streamSha256");
-    return `envelope data keys=[${dataKeys}] (registrationNumber hidden); ${firstManifest.partCount} part(s), stream sha256=${firstManifest.streamSha256.slice(0, 16)}… matches concatenated bytes`;
+  // ---------------------------------------------------------------- G2 server-owned framing
+  await group(2, "framing is server-owned; caller page size is rejected; real multi-part by server size", async () => {
+    const before = snapshotCount(subA);
+    const withPageSize = await api("POST", `/delivery/subscriptions/${subA}/snapshots`, tokens.consumerA, { pageSize: 1 });
+    if (withPageSize.status !== 400) throw new Error(`build with pageSize body expected 400, got ${withPageSize.status}`);
+    if (snapshotCount(subA) !== before) throw new Error("a rejected pageSize request still created a snapshot (framing side effect)");
+    const noBody = await buildAndFetch(tokens, tokens.consumerA, subA); // empty body accepted
+    if (noBody.partCount !== 1) throw new Error(`default server part size should frame the small published set as 1 part, got ${noBody.partCount}`);
+    // Real multi-part: shrink the SERVER-owned part size (as the DB owner, staging-side) to 1 and rebuild.
+    dbQuery(`UPDATE mdm_delivery.delivery_config SET part_size=1;`);
+    try {
+      const multi = await buildAndFetch(tokens, tokens.consumerA, subA);
+      if (multi.partCount < 2) throw new Error(`server part_size=1 over >=2 masters expected >=2 parts, got ${multi.partCount}`);
+      const nums = multi.parts.map((p) => p.partNumber).sort((a, b) => a - b);
+      if (nums[0] !== 1 || nums[nums.length - 1] !== multi.partCount) throw new Error(`part numbers not 1..${multi.partCount}: ${nums}`);
+      if (multi.parts.some((p) => p.itemCount !== 1)) throw new Error(`server part_size=1 should put 1 item per part: ${multi.parts.map((p) => p.itemCount)}`);
+      const bytes = await fetchAllBytes(tokens.consumerA, multi);
+      if (sha256Hex(bytes) !== multi.streamSha256) throw new Error("multi-part reassembly sha != stream sha");
+      return `HTTP pageSize -> 400 with 0 snapshot side effect (count stayed ${before}); server default frames 1 part; server part_size=1 frames ${multi.partCount} single-item parts reassembling to stream sha ${multi.streamSha256.slice(0, 12)}…`;
+    } finally {
+      dbQuery(`UPDATE mdm_delivery.delivery_config SET part_size=1000;`);
+    }
   });
 
-  // ---- 8: part retry byte-identical ----
-  await check(8, "downloading the same part twice is byte-identical", async () => {
-    const part = firstManifest.parts[0];
-    const a = await download(`/snapshots/${firstManifest.snapshotId}/parts/${part.partNumber}`, tokens.consumerA, 200);
-    const b = await download(`/snapshots/${firstManifest.snapshotId}/parts/${part.partNumber}`, tokens.consumerA, 200);
-    if (!a.bytes.equals(b.bytes)) throw new Error("two downloads of the same part differ");
-    if (a.sha256Header !== b.sha256Header || a.sha256Header !== part.sha256) throw new Error("part sha header unstable");
-    return `part ${part.partNumber}: ${a.bytes.length} bytes identical across two GETs; X-Content-SHA256=${a.sha256Header.slice(0, 16)}… stable`;
-  });
-
-  // ---- 9: tamper detection client-side ----
-  await check(9, "client detects a tampered part (sha mismatch)", async () => {
+  // ---------------------------------------------------------------- G6 artifact attack matrix
+  await group(6, "artifact attack matrix: tamper/drop/reorder/dup/entityId-swap all break the sha", async () => {
     const part = firstManifest.parts[0];
     const dl = await download(`/snapshots/${firstManifest.snapshotId}/parts/${part.partNumber}`, tokens.consumerA, 200);
-    const tampered = Buffer.from(dl.bytes); tampered[0] = tampered[0] ^ 0x01;
-    if (sha256Hex(tampered) === part.sha256) throw new Error("flipping a byte did not change the sha (impossible)");
-    return `flipped 1 byte -> recomputed sha ${sha256Hex(tampered).slice(0, 16)}… != published ${part.sha256.slice(0, 16)}… (tamper caught)`;
+    const base = dl.bytes;
+    if (sha256Hex(base) !== part.sha256) throw new Error("baseline part sha mismatch");
+    const lines = base.toString("utf8").replace(/\n$/, "").split("\n");
+    const attacks = {
+      tamper: () => { const b = Buffer.from(base); b[0] ^= 0x01; return b; },
+      drop: () => Buffer.from(lines.slice(0, -1).join("\n") + (lines.length > 1 ? "\n" : ""), "utf8"),
+      reorder: () => Buffer.from([...lines].reverse().join("\n") + "\n", "utf8"),
+      dup: () => Buffer.from(lines.concat(lines[0]).join("\n") + "\n", "utf8"),
+      swap: () => Buffer.from(base.toString("utf8").replace(/"entityId":\s*"[0-9a-f-]+"/, '"entityId": "00000000-0000-0000-0000-000000000000"'), "utf8"),
+    };
+    const survived = [];
+    for (const [k, mk] of Object.entries(attacks)) {
+      const mutated = mk();
+      if (lines.length < 2 && (k === "drop" || k === "reorder")) continue; // needs >=2 lines to be meaningful
+      if (sha256Hex(mutated) === part.sha256) survived.push(k);
+    }
+    if (survived.length) throw new Error(`these mutations did NOT change the sha: ${survived}`);
+    // whole-stream integrity
+    if (sha256Hex(firstBytes) !== firstManifest.streamSha256) throw new Error("stream sha != concatenated bytes");
+    return `tamper/drop/reorder/dup/entityId-swap each change the recomputed sha away from the published part sha; whole-stream sha == concatenation of ${firstManifest.partCount} part(s)`;
   });
 
-  // ---- 2: an old snapshot stays immutable after a newer one is built ----
-  await check(2, "older snapshot bytes are immutable across a new build", async () => {
-    // publish a change to M1, then build a new snapshot; the FIRST snapshot's bytes must not change.
-    const cur = await api("GET", `/entities/supplier/${m1.entityId}`, tokens.reviewer, undefined, 200);
-    const cr = await api("POST", `/entities/${m1.entityId}/change-requests`, tokens.executor,
-      { baseVersion: cur.body.version, reason: "delivery s1: mutate M1", changes: [{ op: "replace", path: "/legalName", value: `Delivery A ${tag} CHANGED` }] }, 202);
-    await api("POST", `/change-requests/${cr.body.commandId}/submit`, tokens.executor, undefined, 202);
-    await api("POST", `/change-requests/${cr.body.commandId}/approve`, tokens.reviewer, { reason: "independent" }, 202);
-    await api("POST", `/change-requests/${cr.body.commandId}/publish`, tokens.reviewer, undefined, 202);
-    const second = await buildAndFetch(tokens, subA);
-    if (second.snapshotId === firstManifest.snapshotId) throw new Error("second build returned the same snapshot id");
-    const firstAgain = await fetchAllBytes(tokens.consumerA, await (await api("GET", `/delivery/snapshots/${firstManifest.snapshotId}`, tokens.consumerA, undefined, 200)).body);
-    if (!firstAgain.equals(firstBytes)) throw new Error("first snapshot bytes changed after a new build");
-    if (sha256Hex(firstAgain) !== firstManifest.streamSha256) throw new Error("first snapshot stream sha changed");
-    return `first snapshot ${firstManifest.snapshotId} bytes+sha unchanged after building newer snapshot ${second.snapshotId} (gen ${firstManifest.generation}->${second.generation})`;
+  // ---------------------------------------------------------------- G5 mid-cut publish barrier
+  await group(5, "publication during a cut: deterministic advisory-lock barrier proves old/old then new/new", async () => {
+    const barrier = openPsqlSession("postgres");
+    const key = buildLockKey(subA);
+    let buildPromise;
+    try {
+      // Snapshot S0 (old): the current published set.
+      const s0 = await buildAndFetch(tokens, tokens.consumerA, subA);
+      const s0Bytes = await fetchAllBytes(tokens.consumerA, s0);
+      const s0Ids = new Set(parseNdjson(s0Bytes).map((i) => i.entityId));
+
+      // Hold the build's advisory lock, then fire a build that will BLOCK before its cut.
+      await barrier.exec(`BEGIN; SELECT pg_advisory_xact_lock(${key});`);
+      buildPromise = api("POST", `/delivery/subscriptions/${subA}/snapshots`, tokens.consumerA, {}, 202).catch((e) => ({ error: e }));
+      await poll("build blocked on the delivery-snapshot advisory lock", () => {
+        const blocked = Number(dbQuery(`SELECT count(*) FROM pg_stat_activity WHERE datname='datapulse' AND state='active' AND wait_event_type='Lock' AND query ILIKE '%build_delivery_snapshot%';`));
+        return blocked >= 1 ? true : null;
+      });
+
+      // While the build is blocked, publish a NEW master and commit it.
+      const mNew = await ensurePublished(tokens, "supplier", await ingestGolden(tokens, "supplier", `d1-${tag}-new`, { legalName: `Delivery NEW ${tag}`, taxId: uniqueTaxId(), registrationNumber: `REG-NEW-${tag}` }), "M_NEW");
+      if (s0Ids.has(mNew.entityId)) throw new Error("new master was already in the old cut (setup error)");
+
+      // Release the barrier; the blocked build now takes its cut AFTER M_NEW committed.
+      await barrier.exec(`COMMIT;`);
+      const built = await buildPromise;
+      if (built.error) throw new Error(`blocked build failed after release: ${built.error.message}`);
+      const newManifest = await poll("post-barrier build READY", async () => {
+        const m = await api("GET", `/delivery/snapshots/${built.body.commandId}`, tokens.consumerA, undefined, 200);
+        return m.body.state === "READY" ? m.body : null;
+      });
+      const newIds = new Set(parseNdjson(await fetchAllBytes(tokens.consumerA, newManifest)).map((i) => i.entityId));
+      if (!newIds.has(mNew.entityId)) throw new Error("post-barrier cut did NOT include the newly published master (new/new failed)");
+
+      // old/old: S0 stays byte-identical and never gained the new master.
+      const s0Again = await fetchAllBytes(tokens.consumerA, (await api("GET", `/delivery/snapshots/${s0.snapshotId}`, tokens.consumerA, undefined, 200)).body);
+      if (!s0Again.equals(s0Bytes)) throw new Error("old snapshot bytes changed (old/old failed)");
+      if (parseNdjson(s0Again).some((i) => i.entityId === mNew.entityId)) throw new Error("old snapshot retroactively gained the new master");
+      return `old snapshot ${s0.snapshotId} byte-identical and excludes M_NEW; the build that was blocked at the lock took its cut after M_NEW committed and includes it (${newIds.size} masters) — atomic cut, deterministic old/old -> new/new`;
+    } finally {
+      try { await barrier.exec(`ROLLBACK;`, 5000); } catch { /* already committed */ }
+      barrier.close();
+    }
   });
 
-  // ---- 13: current resolves to EXACTLY the newest generation, never an older one ----
-  await check(13, "current resolves to exactly the newest generation; no regression", async () => {
-    const built = await buildAndFetch(tokens, subA);
-    const current = await api("GET", `/delivery/subscriptions/${subA}/snapshots/current`, tokens.consumerA, undefined, 200);
-    if (current.body.snapshotId !== built.snapshotId) throw new Error(`current snapshot ${current.body.snapshotId} != newest build ${built.snapshotId}`);
-    if (current.body.generation !== built.generation) throw new Error(`current generation ${current.body.generation} != newest build ${built.generation}`);
-    if (current.body.generation < firstManifest.generation) throw new Error("current regressed below the first generation");
-    if (current.body.state !== "READY") throw new Error(`current not READY: ${current.body.state}`);
-    return `current == the just-built newest snapshot ${built.snapshotId} (generation ${built.generation}, >= first ${firstManifest.generation})`;
+  // ---------------------------------------------------------------- G7 pre-READY crash barrier
+  await group(7, "pre-READY crash (barrier + terminate backend) leaves no residue; retry rebuilds", async () => {
+    const barrier = openPsqlSession("postgres");
+    const key = buildLockKey(subA);
+    const idemKey = randomUUID();
+    try {
+      const before = snapshotCount(subA);
+      await barrier.exec(`BEGIN; SELECT pg_advisory_xact_lock(${key});`);
+      const crashPromise = api("POST", `/delivery/subscriptions/${subA}/snapshots`, tokens.consumerA, {}, undefined, { "Idempotency-Key": idemKey }).catch((e) => ({ error: e }));
+      const pid = await poll("build blocked, backend pid", () => {
+        const p = dbQuery(`SELECT pid FROM pg_stat_activity WHERE datname='datapulse' AND state='active' AND wait_event_type='Lock' AND query ILIKE '%build_delivery_snapshot%' LIMIT 1;`);
+        return p === "" ? null : p;
+      });
+      // Terminate the in-progress build backend: its whole transaction aborts (single-statement cut
+      // never committed a BUILDING row; begin_idempotent wrote no receipt).
+      dbQuery(`SELECT pg_terminate_backend(${pid});`);
+      await crashPromise; // rejected/non-2xx; we only care that the backend died
+      await barrier.exec(`COMMIT;`);
+      // No residue: snapshot count unchanged and no BUILDING snapshot lingering.
+      const after = snapshotCount(subA);
+      if (after !== before) throw new Error(`crash left residue: snapshot count ${before} -> ${after}`);
+      const building = Number(dbQuery(`SELECT count(*) FROM mdm_delivery.delivery_snapshot WHERE tenant_id='${STAGING.tenant1}' AND subscription_id='${subA}' AND state<>'READY';`));
+      if (building !== 0) throw new Error(`${building} non-READY snapshot rows linger after crash`);
+      // Retry with the SAME idempotency key: because no receipt was written, it rebuilds cleanly.
+      const retry = await api("POST", `/delivery/subscriptions/${subA}/snapshots`, tokens.consumerA, {}, 202, { "Idempotency-Key": idemKey });
+      const rebuilt = await poll("retry rebuild READY", async () => {
+        const m = await api("GET", `/delivery/snapshots/${retry.body.commandId}`, tokens.consumerA, undefined, 200);
+        return m.body.state === "READY" ? m.body : null;
+      });
+      if (snapshotCount(subA) !== before + 1) throw new Error("retry did not create exactly one new snapshot");
+      return `terminated build backend pid ${pid} mid-cut; 0 residual rows (count stayed ${before}, no non-READY rows); retry with the same idempotency key rebuilt snapshot ${rebuilt.snapshotId}`;
+    } finally {
+      try { await barrier.exec(`ROLLBACK;`, 5000); } catch { /* already committed */ }
+      barrier.close();
+    }
   });
 
-  // ---- 14: GET has no side effects (never builds a snapshot) ----
-  await check(14, "GET endpoints never create a snapshot", async () => {
-    const before = snapshotCount(subA);
-    await api("GET", `/delivery/subscriptions/${subA}/snapshots/current`, tokens.consumerA, undefined, 200);
-    await api("GET", `/delivery/snapshots/${firstManifest.snapshotId}`, tokens.consumerA, undefined, 200);
-    await download(`/snapshots/${firstManifest.snapshotId}/parts/${firstManifest.parts[0].partNumber}`, tokens.consumerA, 200);
-    await api("GET", "/delivery/subscriptions", tokens.consumerA, undefined, 200);
-    const after = snapshotCount(subA);
-    if (after !== before) throw new Error(`snapshot count changed across GETs: ${before} -> ${after}`);
-    return `snapshot count stable at ${after} across current/manifest/part/list GETs`;
-  });
-
-  // ---- 5 & 12: concurrent same-key build -> single snapshot, internally consistent cut ----
-  await check(12, "same idempotency-key concurrent builds -> one snapshot", async () => {
+  // ---------------------------------------------------------------- G8 idempotency / concurrency / projection mismatch
+  await group(8, "idempotency: concurrent same-key -> one snapshot; projection change under a reused key fails closed", async () => {
     const key = randomUUID();
     const [r1, r2] = await Promise.all([
       api("POST", `/delivery/subscriptions/${subA}/snapshots`, tokens.consumerA, {}, undefined, { "Idempotency-Key": key }),
       api("POST", `/delivery/subscriptions/${subA}/snapshots`, tokens.consumerA, {}, undefined, { "Idempotency-Key": key }),
     ]);
-    const ids = [r1.body?.commandId, r2.body?.commandId];
-    if (ids[0] !== ids[1]) throw new Error(`same idempotency key produced two snapshot ids: ${ids}`);
-    const rows = Number(dbQuery(`SELECT count(*) FROM mdm_delivery.delivery_snapshot WHERE id='${ids[0]}';`));
+    if (r1.body?.commandId !== r2.body?.commandId) throw new Error(`same idempotency key produced two snapshot ids: ${r1.body?.commandId} vs ${r2.body?.commandId}`);
+    const rows = Number(dbQuery(`SELECT count(*) FROM mdm_delivery.delivery_snapshot WHERE id='${r1.body.commandId}';`));
     if (rows !== 1) throw new Error(`expected exactly 1 snapshot row, got ${rows}`);
-    return `two concurrent builds with one Idempotency-Key -> single snapshot ${ids[0]}`;
+    // Reuse the SAME key after changing the projection: the build hash now differs -> fail closed.
+    const reuseKey = randomUUID();
+    await api("POST", `/delivery/subscriptions/${subA}/snapshots`, tokens.consumerA, {}, 202, { "Idempotency-Key": reuseKey });
+    await api("POST", `/delivery/subscriptions/${subA}/projection`, tokens.admin, { fieldAllowlist: ["/legalName"] }, 202); // new projection revision
+    const mismatch = await api("POST", `/delivery/subscriptions/${subA}/snapshots`, tokens.consumerA, {}, undefined, { "Idempotency-Key": reuseKey });
+    if (mismatch.status >= 200 && mismatch.status < 300) throw new Error(`reused idempotency key across a projection change was accepted (${mismatch.status}) — must fail closed`);
+    // restore the /legalName+/taxId projection for later groups
+    await api("POST", `/delivery/subscriptions/${subA}/projection`, tokens.admin, { fieldAllowlist: ["/legalName", "/taxId"] }, 202);
+    return `two concurrent builds with one Idempotency-Key -> single snapshot ${r1.body.commandId}; the same key replayed after a projection change was rejected (${mismatch.status})`;
   });
 
-  await check(5, "concurrent distinct builds are each an atomic consistent cut (no mixed rows)", async () => {
-    const [a, b] = await Promise.all([buildAndFetch(tokens, subA), buildAndFetch(tokens, subA)]);
-    for (const m of [a, b]) {
-      const bytes = await fetchAllBytes(tokens.consumerA, m);
-      if (sha256Hex(bytes) !== m.streamSha256) throw new Error(`snapshot ${m.snapshotId} stream sha != bytes (mixed cut)`);
-      const items = parseNdjson(bytes);
-      // each master appears at most once (single MVCC cut, DISTINCT ON master)
-      const ids = items.map((i) => i.entityId);
-      if (new Set(ids).size !== ids.length) throw new Error(`snapshot ${m.snapshotId} has duplicate masters (mixed cut)`);
+  // ---------------------------------------------------------------- G4 live merge + withdrawal quorum
+  await group(4, "withdrawal needs a real SoD quorum (approve+execute); a live merge does not drive the public set", async () => {
+    // --- withdrawal quorum on M2 ---
+    // A bare execute without any approval must be blocked.
+    const noQuorum = await api("POST", `/delivery/masters/${m2.entityId}/withdraw`, tokens.reviewer, { reason: "delivery s1: premature withdraw" });
+    if (noQuorum.status < 400) throw new Error(`execute-withdrawal without a quorum was accepted (${noQuorum.status})`);
+    // The executor's own approval must not count for their own execution: reviewer approves (independent
+    // data_steward), a DIFFERENT steward (ingest-user) executes.
+    await api("POST", `/delivery/masters/${m2.entityId}/withdrawal-approvals`, tokens.reviewer, { approverRole: "data_steward", reason: "delivery s1: approve withdraw M2" }, 202);
+    // executor-user is not a data_steward; its approval would not qualify, and self-approval is excluded.
+    const selfApproveExec = await api("POST", `/delivery/masters/${m2.entityId}/withdraw`, tokens.executor, { reason: "delivery s1: executor self-withdraw" });
+    if (selfApproveExec.status < 200 || selfApproveExec.status >= 300) {
+      // executor has no qualifying approval of its own; the reviewer's approval qualifies and executor != approver,
+      // so quorum(1) is met -> this SHOULD succeed. If it failed, surface why.
+      throw new Error(`quorum execute by an independent steward expected 202, got ${selfApproveExec.status}: ${JSON.stringify(selfApproveExec.body)}`);
     }
-    return `two concurrent distinct-key builds each internally consistent: stream sha == bytes, no duplicate masters`;
-  });
-
-  // ---- 17: a small page size frames MULTIPLE parts that reassemble to the whole stream ----
-  // (runs while M1+M2 are both published, before the withdraw in check 3, so pageSize=1 -> >=2 parts)
-  await check(17, "small page size frames multiple parts that reassemble to the whole stream", async () => {
-    const m = await buildAndFetch(tokens, subA, 1);
-    if (m.partCount < 2) throw new Error(`expected >=2 parts at pageSize=1 with 2 published masters, got ${m.partCount}`);
-    const nums = m.parts.map((p) => p.partNumber).sort((a, b) => a - b);
-    if (nums[0] !== 1 || nums[nums.length - 1] !== m.partCount || nums.length !== m.partCount) throw new Error(`part_number sequence not 1..${m.partCount}: ${nums}`);
-    if (m.parts.some((p) => p.itemCount !== 1)) throw new Error(`a part does not carry exactly 1 item at pageSize=1: ${m.parts.map((p) => p.itemCount)}`);
-    const bytes = await fetchAllBytes(tokens.consumerA, m);
-    if (sha256Hex(bytes) !== m.streamSha256) throw new Error("reassembled multi-part bytes sha != stream sha");
-    const items = parseNdjson(bytes);
-    if (items.length !== Number(m.itemCount)) throw new Error(`ndjson lines ${items.length} != itemCount ${m.itemCount}`);
-    const ids = new Set(items.map((i) => i.entityId));
-    if (!ids.has(m1.entityId) || !ids.has(m2.entityId)) throw new Error("multi-part stream missing M1 or M2");
-    return `pageSize=1 over ${m.itemCount} masters -> ${m.partCount} parts numbered 1..${m.partCount} (1 item each); concatenation in part order reproduces stream sha`;
-  });
-
-  // ---- 18: two builds over an UNCHANGED cut are byte-identical (real determinism proof) ----
-  await check(18, "two builds over an unchanged cut are byte-identical (deterministic framing)", async () => {
-    const a = await buildAndFetch(tokens, subA, 1);
-    const b = await buildAndFetch(tokens, subA, 1);
-    if (a.snapshotId === b.snapshotId) throw new Error("expected two distinct snapshots");
-    if (a.streamSha256 !== b.streamSha256) throw new Error(`stream sha differs across builds over the same cut: ${a.streamSha256} vs ${b.streamSha256}`);
-    const ba = await fetchAllBytes(tokens.consumerA, a);
-    const bb = await fetchAllBytes(tokens.consumerA, b);
-    if (!ba.equals(bb)) throw new Error("byte streams differ across two builds over the same published cut");
-    return `two independent builds over the unchanged published cut produced identical ${ba.length}-byte streams (stream sha ${a.streamSha256.slice(0, 16)}…)`;
-  });
-
-  // ---- 3: WITHDRAW excludes a master; merge/live-membership do not drive the public set ----
-  await check(3, "WITHDRAW excludes a master from later snapshots (live golden still exists)", async () => {
-    await api("POST", `/delivery/masters/${m2.entityId}/withdraw`, tokens.reviewer, { reason: "delivery s1: withdraw M2" }, 202);
-    if (latestLedgerDecision(m2.entityId) !== "WITHDRAW") throw new Error("ledger latest decision for M2 is not WITHDRAW");
-    // M2 is still a live golden record:
+    if (latestLedgerDecision(m2.entityId) !== "WITHDRAW") throw new Error("M2 ledger latest decision is not WITHDRAW after quorum execute");
+    if (Number(dbQuery(`SELECT count(*) FROM mdm_delivery.withdrawal_authorization WHERE tenant_id='${STAGING.tenant1}' AND master_entity_id='${m2.entityId}';`)) < 1)
+      throw new Error("no withdrawal_authorization evidence recorded for the WITHDRAW");
+    // M2 golden still exists (withdraw is not deletion) and M2 is excluded from new snapshots.
     const live = await api("GET", `/entities/supplier/${m2.entityId}`, tokens.reviewer, undefined, 200);
-    if (live.status !== 200) throw new Error("M2 golden vanished — withdraw must not delete the golden");
-    const manifest = await buildAndFetch(tokens, subA);
-    const ids = new Set(parseNdjson(await fetchAllBytes(tokens.consumerA, manifest)).map((i) => i.entityId));
-    if (ids.has(m2.entityId)) throw new Error("withdrawn M2 still present in new snapshot");
-    if (!ids.has(m1.entityId)) throw new Error("M1 disappeared after withdrawing M2");
-    return `M2 withdrawn (ledger=WITHDRAW) yet golden still readable; new snapshot excludes M2, keeps M1`;
+    if (live.status !== 200) throw new Error("withdraw deleted the golden");
+    const afterWithdraw = new Set(parseNdjson(await fetchAllBytes(tokens.consumerA, await buildAndFetch(tokens, tokens.consumerA, subA))).map((i) => i.entityId));
+    if (afterWithdraw.has(m2.entityId)) throw new Error("withdrawn M2 still present in a new snapshot");
+    if (!afterWithdraw.has(m1.entityId)) throw new Error("M1 disappeared after withdrawing M2");
+    // Idempotent re-execute adds no ledger row; delivery-admin/consumer denied.
+    const beforeRows = ledgerRowCount(m2.entityId);
+    await api("POST", `/delivery/masters/${m2.entityId}/withdraw`, tokens.ingest, { reason: "delivery s1: idempotent re-withdraw" }, 202);
+    if (ledgerRowCount(m2.entityId) !== beforeRows) throw new Error("idempotent re-withdraw added a ledger row");
+    // Otherwise-valid bodies: the ONLY reason these must fail is the missing mdm:steward authority,
+    // so the denial proves the authorization boundary (not incidental body validation).
+    const adminApprove = await api("POST", `/delivery/masters/${m1.entityId}/withdrawal-approvals`, tokens.admin, { approverRole: "data_steward", reason: "delivery s1: admin must not approve" });
+    if (adminApprove.status !== 403) throw new Error(`delivery-admin approve expected 403, got ${adminApprove.status}`);
+    const consumerWithdraw = await api("POST", `/delivery/masters/${m1.entityId}/withdraw`, tokens.consumerA, { reason: "delivery s1: consumer must not withdraw" });
+    if (consumerWithdraw.status !== 403) throw new Error(`consumer withdraw expected 403, got ${consumerWithdraw.status}`);
+
+    // --- live merge does not drive the delivered set ---
+    await ensurePublished(tokens, "contact", await ingestGolden(tokens, "contact", `c1-${tag}`, { fullName: `Casey Jordan ${tag}`, email: `c1-${tag}@ex.com` }), "C1");
+    const subContact = (await api("POST", `/delivery/consumers/${consumerAId}/subscriptions`, tokens.admin, { entityType: "contact", fieldAllowlist: ["/fullName"] }, 202)).body.commandId;
+    const beforeMerge = await buildAndFetch(tokens, tokens.consumerA, subContact);
+    const beforeMergeBytes = await fetchAllBytes(tokens.consumerA, beforeMerge);
+    const beforePubSet = publishedSet("contact");
+    // A second contact with the SAME fullName raises a REVIEW-band match case (score 80).
+    await api("POST", "/source-records", tokens.ingest, { sourceSystem: "delivery-s1", sourceEntityType: "contact", externalId: `c2-${tag}`, schemaVersion: 1, payload: { fullName: `Casey Jordan ${tag}`, email: `c2-${tag}@ex.com` }, checksum: checksumOf({ fullName: `Casey Jordan ${tag}`, email: `c2-${tag}@ex.com` }) }, 202);
+    const matchCaseId = await poll("open contact match case", async () => {
+      const list = await api("GET", `/match-cases?status=open&entityType=contact`, tokens.reviewer, undefined, 200);
+      const mc = (list.body.items ?? []).find((x) => x.entityType === "contact");
+      return mc ? mc.matchCaseId : null;
+    });
+    await api("POST", `/match-cases/${matchCaseId}/merge`, tokens.reviewer, { reason: "delivery s1: real merge of the review-band case" }, 202);
+    await poll("match case resolved", async () => {
+      const mc = await api("GET", `/match-cases/${matchCaseId}`, tokens.reviewer, undefined, 200);
+      return mc.body.status !== "open" ? mc.body.status : null;
+    });
+    // The merge changed live membership/golden, but NO publication decision was produced and the
+    // delivered set is byte-identical (only publish/withdraw drive delivery).
+    const afterPubSet = publishedSet("contact");
+    if (canonical([...beforePubSet].sort()) !== canonical([...afterPubSet].sort())) throw new Error("the merge changed the published contact set");
+    const afterMergeBytes = await fetchAllBytes(tokens.consumerA, await buildAndFetch(tokens, tokens.consumerA, subContact));
+    if (!afterMergeBytes.equals(beforeMergeBytes)) throw new Error("a live merge changed the delivered contact bytes (merge must not drive delivery)");
+    return `withdraw needs a real quorum: bare execute blocked, reviewer approves + independent steward executes -> ledger WITHDRAW + authorization evidence, golden survives, M2 excluded; delivery-admin/consumer denied 403; a REAL merge (case ${matchCaseId}) left the published contact set and delivered bytes byte-identical`;
   });
 
-  // ---- 4: idempotent withdraw + authority denials ----
-  await check(4, "withdraw is idempotent; delivery-admin and consumer cannot withdraw", async () => {
-    const before = Number(dbQuery(`SELECT count(*) FROM mdm_audit.publication_decision WHERE tenant_id='${STAGING.tenant1}' AND master_entity_id='${m2.entityId}';`));
-    await api("POST", `/delivery/masters/${m2.entityId}/withdraw`, tokens.reviewer, { reason: "delivery s1: withdraw M2 again" }, 202);
-    const after = Number(dbQuery(`SELECT count(*) FROM mdm_audit.publication_decision WHERE tenant_id='${STAGING.tenant1}' AND master_entity_id='${m2.entityId}';`));
-    if (after !== before) throw new Error(`idempotent re-withdraw added a ledger row: ${before} -> ${after}`);
-    const adminTry = await api("POST", `/delivery/masters/${m1.entityId}/withdraw`, tokens.admin, { reason: "should be denied" });
-    if (adminTry.status !== 403) throw new Error(`delivery-admin withdraw expected 403, got ${adminTry.status}`);
-    const consumerTry = await api("POST", `/delivery/masters/${m1.entityId}/withdraw`, tokens.consumerA, { reason: "should be denied" });
-    if (consumerTry.status !== 403) throw new Error(`consumer withdraw expected 403, got ${consumerTry.status}`);
-    if (latestLedgerDecision(m1.entityId) !== "PUBLISH") throw new Error("denied withdraws must not have changed M1 state");
-    return `re-withdraw added 0 rows (idempotent); delivery-admin -> 403, consumer -> 403; M1 still PUBLISH`;
+  // ---------------------------------------------------------------- G10 GET side-effect-free
+  await group(10, "GET endpoints never build a snapshot (counts and hashes stable)", async () => {
+    const before = snapshotCount(subA);
+    const beforeManifest = await api("GET", `/delivery/snapshots/${firstManifest.snapshotId}`, tokens.consumerA, undefined, 200);
+    await api("GET", `/delivery/subscriptions/${subA}/snapshots/current`, tokens.consumerA, undefined, 200);
+    const dl1 = await download(`/snapshots/${firstManifest.snapshotId}/parts/${firstManifest.parts[0].partNumber}`, tokens.consumerA, 200);
+    await api("GET", "/delivery/subscriptions", tokens.consumerA, undefined, 200);
+    const dl2 = await download(`/snapshots/${firstManifest.snapshotId}/parts/${firstManifest.parts[0].partNumber}`, tokens.consumerA, 200);
+    const after = snapshotCount(subA);
+    if (after !== before) throw new Error(`snapshot count changed across GETs: ${before} -> ${after}`);
+    if (!dl1.bytes.equals(dl2.bytes)) throw new Error("two part GETs returned different bytes");
+    if (beforeManifest.body.streamSha256 !== firstManifest.streamSha256) throw new Error("manifest hash drifted across a GET");
+    return `snapshot count stable at ${after} across manifest/current/part/list GETs; part bytes + manifest sha unchanged`;
   });
 
-  // ---- 6: foreign tenant / consumer / subscription / snapshot are denied ----
-  await check(6, "foreign tenant/consumer/subscription/snapshot access denied", async () => {
-    // consumer B cannot read consumer A's snapshot or subscription
+  // ---------------------------------------------------------------- G11 immutability matrix
+  await group(11, "immutability matrix: manifest/part/item rows reject UPDATE/DELETE (and forged INSERT) post-READY", async () => {
+    const sid = firstManifest.snapshotId;
+    dbExpectError(`DELETE FROM mdm_delivery.delivery_snapshot WHERE id='${sid}';`, { match: "immutable|append-only|55000|finaliz" });
+    dbExpectError(`UPDATE mdm_delivery.delivery_snapshot SET state='BUILDING' WHERE id='${sid}';`, { match: "immutable|append-only|55000|finaliz|BUILDING" });
+    dbExpectError(`UPDATE mdm_delivery.delivery_snapshot_part SET byte_count=0 WHERE snapshot_id='${sid}';`, { match: "immutable|append-only|55000" });
+    dbExpectError(`DELETE FROM mdm_delivery.delivery_snapshot_part WHERE snapshot_id='${sid}';`, { match: "immutable|append-only|55000" });
+    dbExpectError(`UPDATE mdm_delivery.delivery_snapshot_item SET projected_data='{}'::jsonb WHERE snapshot_id='${sid}';`, { match: "immutable|append-only|55000" });
+    dbExpectError(`DELETE FROM mdm_delivery.delivery_snapshot_item WHERE snapshot_id='${sid}';`, { match: "immutable|append-only|55000" });
+    dbExpectError(`INSERT INTO mdm_delivery.delivery_snapshot_part(id,tenant_id,snapshot_id,part_number,item_count,byte_count,sha256,content,created_at) VALUES(gen_random_uuid(),'${STAGING.tenant1}','${sid}',9999,0,0,repeat('0',64),'\\x00'::bytea,now());`, { match: "immutable|append-only|55000|finaliz|BUILDING" });
+    return `READY snapshot: manifest DELETE + state UPDATE rejected; part UPDATE/DELETE/forged-INSERT rejected; item UPDATE/DELETE rejected`;
+  });
+
+  // ---------------------------------------------------------------- G9 tenant-2 / cross-consumer isolation
+  await group(9, "confidential isolation: cross-consumer 404, tenant-2 principal denied, FORCE RLS scopes by tenant", async () => {
     const bSnap = await api("GET", `/delivery/snapshots/${firstManifest.snapshotId}`, tokens.consumerB);
     if (bSnap.status !== 404) throw new Error(`consumerB read A's snapshot: ${bSnap.status} (expected 404)`);
     const bBuild = await api("POST", `/delivery/subscriptions/${subA}/snapshots`, tokens.consumerB, {});
     if (bBuild.status !== 404) throw new Error(`consumerB built on A's subscription: ${bBuild.status} (expected 404)`);
     const bPart = await download(`/snapshots/${firstManifest.snapshotId}/parts/${firstManifest.parts[0].partNumber}`, tokens.consumerB);
     if (bPart.status !== 404) throw new Error(`consumerB downloaded A's part: ${bPart.status} (expected 404)`);
-    // tenant2 user has no mdm:consume/delivery-admin scope at all -> 403
     const t2 = await api("GET", "/delivery/subscriptions", tokens.tenant2);
     if (t2.status !== 403) throw new Error(`tenant2 listed delivery subscriptions: ${t2.status} (expected 403)`);
-    // admin (delivery-admin) is not a consumer -> consume endpoints 403
     const adminConsume = await api("GET", "/delivery/subscriptions", tokens.admin);
     if (adminConsume.status !== 403) throw new Error(`delivery-admin hit consume endpoint: ${adminConsume.status} (expected 403)`);
-    return `consumerB->A snapshot/build/part all 404; tenant2 consume 403; delivery-admin consume 403`;
-  });
-
-  // ---- 10: post-READY mutations rejected at the database ----
-  await check(10, "post-READY snapshot mutations are rejected (immutability trigger)", async () => {
-    const sid = firstManifest.snapshotId;
-    const del = dbExpectError(`DELETE FROM mdm_delivery.delivery_snapshot WHERE id='${sid}';`, { sqlstate: "55000" });
-    dbExpectError(`UPDATE mdm_delivery.delivery_snapshot SET state='BUILDING' WHERE id='${sid}';`, { match: "finaliz|BUILDING|55000|immutable" });
-    dbExpectError(`INSERT INTO mdm_delivery.delivery_snapshot_part(id,tenant_id,snapshot_id,part_number,item_count,byte_count,sha256,content,created_at) VALUES(gen_random_uuid(),'${STAGING.tenant1}','${sid}',9999,0,0,repeat('0',64),'\\x00'::bytea,now());`, { match: "BUILDING|finaliz|55000|immutable" });
-    return `READY snapshot: DELETE rejected (${del.slice(0, 60)}…); state UPDATE rejected; child-part INSERT rejected`;
-  });
-
-  // ---- 11: crash-before-finalize can never leave a READY snapshot (CHECK invariant) ----
-  await check(11, "no READY snapshot without finalization (crash-before-finalize is impossible)", async () => {
-    const bad = Number(dbQuery(`SELECT count(*) FROM mdm_delivery.delivery_snapshot WHERE state='READY' AND (stream_sha256 IS NULL OR finalized_at IS NULL);`));
-    if (bad !== 0) throw new Error(`${bad} READY snapshots lack stream_sha256/finalized_at`);
-    // fail-loud: a READY row without finalization must be rejected by the table CHECK, not by any
-    // other constraint — so supply every other NOT NULL / FK column and omit ONLY stream_sha256+finalized_at.
-    const violation = dbExpectError(
-      `INSERT INTO mdm_delivery.delivery_snapshot
-         (id, tenant_id, subscription_id, projection_id, projection_revision, contract_revision, entity_type, state, cut_at, created_at, created_by)
-       VALUES
-         (gen_random_uuid(), '${STAGING.tenant1}', '${subA}',
-          (SELECT id FROM mdm_delivery.delivery_projection WHERE tenant_id='${STAGING.tenant1}' AND subscription_id='${subA}' ORDER BY revision DESC LIMIT 1),
-          1, 1, 'supplier', 'READY', now(), now(), 'delivery-s1-probe');`,
-      { match: "violates check constraint" });
-    return `0 unfinalized READY snapshots; a READY row missing stream_sha256/finalized_at is rejected by the table CHECK (${violation.slice(0, 70)}…)`;
-  });
-
-  // ---- 15: OpenAPI declares the correct security scope per delivery operation ----
-  await check(15, "OpenAPI security scopes match each delivery operation's contour", async () => {
-    const spec = JSON.parse(readFileSync(join(ROOT, "contracts", "openapi", "mdm.v1.json"), "utf8"));
-    const need = {
-      "/delivery/consumers|get": "mdm:delivery-admin", "/delivery/consumers|post": "mdm:delivery-admin",
-      "/delivery/consumers/{consumerId}/rebind|post": "mdm:delivery-admin",
-      "/delivery/consumers/{consumerId}/subscriptions|post": "mdm:delivery-admin",
-      "/delivery/subscriptions/{subscriptionId}/projection|post": "mdm:delivery-admin",
-      "/delivery/masters/{masterEntityId}/withdraw|post": "mdm:steward",
-      "/delivery/subscriptions|get": "mdm:consume",
-      "/delivery/subscriptions/{subscriptionId}/snapshots|post": "mdm:consume",
-      "/delivery/subscriptions/{subscriptionId}/snapshots/current|get": "mdm:consume",
-      "/delivery/snapshots/{snapshotId}|get": "mdm:consume",
-      "/delivery/snapshots/{snapshotId}/parts/{partNumber}|get": "mdm:consume",
-    };
-    const missing = [];
-    for (const [k, scope] of Object.entries(need)) {
-      const [path, method] = k.split("|");
-      const op = spec.paths?.[path]?.[method];
-      const scopes = (op?.security ?? []).flatMap((s) => Object.values(s).flat());
-      if (!scopes.includes(scope)) missing.push(`${method.toUpperCase()} ${path} lacks ${scope} (has ${scopes})`);
-    }
-    if (missing.length) throw new Error(missing.join("; "));
-    return `all ${Object.keys(need).length} delivery operations declare their required scope (delivery-admin/steward/consume)`;
-  });
-
-  // ---- 19: DB-level least privilege + RLS, proven as app_runtime (NOT superuser) ----
-  await check(19, "app_runtime is SELECT-only on delivery tables and RLS-scoped by tenant GUC", async () => {
-    // least privilege: the runtime role cannot write any delivery table directly (all writes go via definer fns)
-    dbExpectError(`INSERT INTO mdm_delivery.delivery_consumer(id,tenant_id,iss,sub,display_name,active,created_at,created_by) VALUES(gen_random_uuid(),'${STAGING.tenant1}','i','s','d',true,now(),'p');`,
-      { user: "app_runtime", sqlstate: "42501", match: "permission denied" });
-    dbExpectError(`UPDATE mdm_delivery.delivery_snapshot SET state='FAILED';`, { user: "app_runtime", sqlstate: "42501" });
-    dbExpectError(`DELETE FROM mdm_delivery.delivery_snapshot_part;`, { user: "app_runtime", sqlstate: "42501" });
-    // FORCE RLS: the SAME query returns tenant1 rows under the tenant1 GUC and 0 under tenant2's.
-    // The multi-statement psql prints the "SET" command tag before the count, so take the last token.
+    // FORCE RLS must be proven with a role RLS actually applies to: the DB superuser bypasses RLS
+    // entirely, so the isolation proof runs as app_runtime (non-superuser, subject to RLS) against the
+    // confidential delivered bytes it CAN read (delivery_snapshot_part). tenant1's own part is visible
+    // under tenant1's GUC and invisible under tenant2's GUC.
     const lastNum = (out) => Number(out.trim().split(/\s+/).pop());
-    const t1 = lastNum(dbQuery(`SET datapulse.tenant_id='${STAGING.tenant1}'; SELECT count(*) FROM mdm_delivery.delivery_consumer;`, { user: "app_runtime" }));
-    const t2 = lastNum(dbQuery(`SET datapulse.tenant_id='${STAGING.tenant2}'; SELECT count(*) FROM mdm_delivery.delivery_consumer;`, { user: "app_runtime" }));
-    if (t1 < 1) throw new Error(`app_runtime saw ${t1} consumers under tenant1 GUC (expected >=1)`);
-    if (t2 !== 0) throw new Error(`app_runtime saw ${t2} tenant1 rows under tenant2 GUC — FORCE RLS is not isolating`);
-    return `app_runtime INSERT/UPDATE/DELETE on delivery tables all 42501; FORCE RLS: ${t1} consumers under tenant1 GUC vs 0 under tenant2 GUC`;
+    const t1Parts = lastNum(dbQuery(`SET datapulse.tenant_id='${STAGING.tenant1}'; SELECT count(*) FROM mdm_delivery.delivery_snapshot_part WHERE snapshot_id='${firstManifest.snapshotId}';`, { user: "app_runtime" }));
+    const t2Parts = lastNum(dbQuery(`SET datapulse.tenant_id='${STAGING.tenant2}'; SELECT count(*) FROM mdm_delivery.delivery_snapshot_part WHERE snapshot_id='${firstManifest.snapshotId}';`, { user: "app_runtime" }));
+    if (t1Parts < 1) throw new Error(`app_runtime saw ${t1Parts} parts under tenant1 GUC (expected >=1)`);
+    if (t2Parts !== 0) throw new Error(`tenant1 confidential parts visible under tenant2 GUC (${t2Parts}) — FORCE RLS not isolating`);
+    // The raw confidential item table is entirely inaccessible to app_runtime (SELECT revoked): the app
+    // tier only ever sees the finalized part bytes, never the item rows.
+    dbExpectError(`SET datapulse.tenant_id='${STAGING.tenant1}'; SELECT count(*) FROM mdm_delivery.delivery_snapshot_item WHERE snapshot_id='${firstManifest.snapshotId}';`, { user: "app_runtime", match: "permission denied.*delivery_snapshot_item" });
+    return `consumerB->A snapshot/build/part all 404; tenant2 consume 403; delivery-admin consume 403; app_runtime sees ${t1Parts} part(s) under tenant1 GUC vs 0 under tenant2 GUC (FORCE RLS); app_runtime SELECT on delivery_snapshot_item is permission-denied (item table revoked)`;
   });
 
-  // ---- 20: no publish path can bypass the ledger — a published golden version is append-only ----
-  await check(20, "published golden versions are append-only (status cannot be flipped by UPDATE)", async () => {
-    const gv = dbQuery(`SELECT id FROM mdm_data.golden_record_version WHERE tenant_id='${STAGING.tenant1}' LIMIT 1;`);
-    if (!gv) throw new Error("no golden version to probe append-only");
-    const err = dbExpectError(`UPDATE mdm_data.golden_record_version SET status='published' WHERE tenant_id='${STAGING.tenant1}' AND id='${gv}';`,
-      { match: "append-only" });
-    return `UPDATE golden_record_version SET status='published' rejected (${err.slice(0, 60)}…) — the only route to a published version is INSERT, which fires the ledger trigger`;
+  // ---------------------------------------------------------------- G12 populated upgrade
+  await group(12, "populated upgrade probe: a V0024 null-projection state upgrades safely; old snapshot owner-immutable + consumer-invisible", async () => {
+    // The V0025 populated-upgrade DO block only does observable work on subscriptions that
+    // pre-existed under V0024; a freshly-migrated staging DB has none. The proof therefore runs
+    // as a SEPARATE, self-contained throwaway-postgres oracle (tools/delivery-v0025-upgrade.mjs):
+    // it applies V0001..V0024, seeds a null-projection subscription + READY snapshot, applies
+    // V0025, and asserts the upgrade appended a safe latest projection, the old snapshot bytes are
+    // unchanged, and the old null-projection snapshot is invisible to app_runtime.
+    const r = spawnSync(process.execPath, [join(ROOT, "tools", "delivery-v0025-upgrade.mjs")], { cwd: ROOT, encoding: "utf8" });
+    const out = ((r.stdout ?? "") + (r.stderr ?? "")).trim();
+    if (r.status !== 0) throw new Error(`delivery-v0025-upgrade.mjs FAILED:\n${out.split("\n").slice(-10).join("\n")}`);
+    const summary = out.split("\n").filter((l) => /upgrade oracle checks passed/.test(l)).pop() ?? out.split("\n").pop();
+    return `separate throwaway-postgres populated-upgrade oracle passed — ${summary}`;
   });
 
   // ---------------------------------------------------------------- summary
-  process.stdout.write("\n=== DELIVERY S1 ACCEPTANCE SUMMARY ===\n");
+  process.stdout.write("\n=== DELIVERY S1 CORRECTION — ACCEPTANCE SUMMARY ===\n");
   let passed = 0;
   for (let n = 1; n <= TOTAL; n += 1) {
-    const r = results[n] ?? { status: "MISSING", name: `check ${n}`, detail: "not run" };
+    const r = results[n] ?? { status: "MISSING", name: `group ${n}`, detail: "not run" };
     if (r.status === "PASS") passed += 1;
-    process.stdout.write(`[${n}/${TOTAL}] ${r.status}  ${r.name}\n`);
+    process.stdout.write(`[G${n}/${TOTAL}] ${r.status}  ${r.name}\n`);
   }
-  process.stdout.write(`\n${passed}/${TOTAL} checks passed\n`);
+  process.stdout.write(`\n${passed}/${TOTAL} evidence groups passed\n`);
   if (passed !== TOTAL) process.exit(1);
 }
 

@@ -1114,6 +1114,57 @@ Slice S1 — published immutable consumer snapshot (publication ledger + consume
 NDJSON snapshot contract). `P2-I4` (operations readiness) и `P2-I5` (NFR/security) остаются PLANNED
 prerequisites до Release Candidate (`P3-I4`).
 
+### P3-I3-S1 — correction pass (READY FOR REVIEW, не самопринято)
+
+Независимая приёмка REJECT-нула первый S1 (8 контрактных нарушений). Настоящий проход —
+единый корректирующий коммит поверх `2de34c7` через новую миграцию `V0025`
+(`V0024` не редактируется, байт-в-байт). Закрыты все 8 дефектов:
+
+1. **NULL field_allowlist → fail-closed.** projection = обязательные one-segment JSON Pointers
+   (`/legalName`), валидируются против последней опубликованной модели; `[]` = deny-all
+   (конверт есть, `data = {}`); `NULL`/missing запрещены; `project_payload(NULL)` возвращает `{}`,
+   не весь payload. Неперечисленные confidential-атрибуты не эмитируются.
+2. **Server-owned framing.** Размер части хранится в серверном singleton `delivery_config`;
+   consumer `pageSize` удалён из публичного HTTP/OpenAPI, а присланный в теле — отклоняется 400
+   без влияния на framing.
+3. **WITHDRAW = та же власть, что публикация (SoD-кворум).** Model-versioned approval policy +
+   DB-authoritative кворум (`withdrawal_approval`/`withdrawal_authorization`); автор/инициатор/
+   override-автор/исполнитель не образуют квалифицирующего одобрения; собственное одобрение
+   исполнителя не считается; роль — через `actor_role_binding`; отсутствующая **или неполная**
+   политика (нет `requiredRoles`) → fail closed. Легаси `withdraw_master` отозван у app_runtime;
+   легаси-WITHDRAW без append-only authorization-доказательства НЕ эффективен; ledger не переписывается.
+4. **OpenAPI/NDJSON.** Named schema `DeliverySnapshotItem` (все поля required, `additionalProperties:false`);
+   ответ части связывает `application/x-ndjson` со схемой строки через `x-ndjson-item-schema`.
+5. **Идемпотентность сборки привязана к projection.** Idempotency-hash включает pinned
+   projection id/revision/contract + серверный размер части; повтор ключа после смены projection
+   отклоняется (409).
+6. **Читаются только READY.** Manifest/part-чтения требуют READY; небезопасная/легаси projection
+   заблокирована в SQL read-port (safe-projection JOIN) И в RLS (RESTRICTIVE `safe_projection`).
+7. **Настоящий cut.** `cut_at` берётся после ожидания блокировки; MVCC-токен (`cut_snapshot`)
+   сохраняется в том же одном statement, что и материализация (консистентный неразрывный cut).
+8. **Исполнимые пробы.** `tools/delivery-s1-acceptance.mjs` переписан на 12 живых evidence-групп
+   против staging; отдельная популированная upgrade-проба — `tools/delivery-v0025-upgrade.mjs`.
+
+**Доказательства (воспроизводимо, локально через Docker):** acceptance 12/12; upgrade-проба 5/5;
+`node tools/quality-gate.mjs` 14/14; `node tools/full-gate.mjs` → ALL QUALITY GATES PASSED.
+Две независимые проверки миграции (Codd — реляционная целостность/CTE-MVCC cut; Hoare —
+алгоритмическая корректность функций) вернули **CONCERNS ONLY (без блокеров)**; отмеченный
+fail-open по пустому `requiredRoles` устранён (теперь fail-closed) и перепроверен полным прогоном.
+
+**Операционные оговорки для владельца (не дефекты, следствие принятых решений):**
+
+- **Легаси-withdraw повторно попадает в поставку.** По owner-решению «легаси-WITHDRAW без V0025-
+  доказательства НЕ эффективен» любой мастер, снятый до `V0025` старым `withdraw_master`, снова
+  войдёт в новые снапшоты, пока не будет снят повторно под кворумом V0025. Backfill намеренно НЕ
+  делается (он воссоздал бы обход SoD). Развёртывать только после явного подтверждения владельцем;
+  на свежих стендах легаси-withdraw'ов нет.
+- **Известные ограничения V1 (нужен новый backend, вне scope):** JSON-указатели ограничены одним
+  сегментом без дефисов (camelCase); нет display-name API; выбор модели по `entityType` не
+  различает разные `model_id` с одинаковым типом (edge, наследует существующий паттерн).
+
+Bundle НЕ установлен; обязательная проводка вынесена; в NAS не пушится. Статус — READY FOR REVIEW,
+не самопринято: приёмка UX/безопасности/инвариантов — отдельным независимым проходом.
+
 ## Правило завершения итерации
 
 Итерация получает `DONE` только когда выполнен её exit gate и сохранены

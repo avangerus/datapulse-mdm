@@ -90,7 +90,7 @@ public final class JdbcDeliveryReadPort implements DeliveryReadPort {
     @Override
     public Optional<SnapshotView> snapshot(TenantId tenantId, UUID consumerId, UUID snapshotId) {
         return db.inTransaction(tenantId, connection -> {
-            var sql = snapshotSql("sn.id = ? AND s.consumer_id = ?");
+            var sql = snapshotSql("sn.id = ? AND s.consumer_id = ? AND sn.state = 'READY'");
             try (var statement = connection.prepareStatement(sql)) {
                 statement.setObject(1, snapshotId);
                 statement.setObject(2, consumerId);
@@ -109,7 +109,10 @@ public final class JdbcDeliveryReadPort implements DeliveryReadPort {
                       FROM mdm_delivery.delivery_snapshot_part p
                       JOIN mdm_delivery.delivery_snapshot sn ON sn.id = p.snapshot_id
                       JOIN mdm_delivery.delivery_subscription s ON s.id = sn.subscription_id
-                     WHERE p.snapshot_id = ? AND s.consumer_id = ?
+                      JOIN mdm_delivery.delivery_projection pj
+                           ON pj.tenant_id = sn.tenant_id AND pj.id = sn.projection_id
+                          AND pj.field_allowlist IS NOT NULL
+                     WHERE p.snapshot_id = ? AND s.consumer_id = ? AND sn.state = 'READY'
                      ORDER BY p.part_number
                     """;
             try (var statement = connection.prepareStatement(sql)) {
@@ -134,7 +137,10 @@ public final class JdbcDeliveryReadPort implements DeliveryReadPort {
                       FROM mdm_delivery.delivery_snapshot_part p
                       JOIN mdm_delivery.delivery_snapshot sn ON sn.id = p.snapshot_id
                       JOIN mdm_delivery.delivery_subscription s ON s.id = sn.subscription_id
-                     WHERE p.snapshot_id = ? AND p.part_number = ? AND s.consumer_id = ?
+                      JOIN mdm_delivery.delivery_projection pj
+                           ON pj.tenant_id = sn.tenant_id AND pj.id = sn.projection_id
+                          AND pj.field_allowlist IS NOT NULL
+                     WHERE p.snapshot_id = ? AND p.part_number = ? AND s.consumer_id = ? AND sn.state = 'READY'
                     """;
             try (var statement = connection.prepareStatement(sql)) {
                 statement.setObject(1, snapshotId);
@@ -169,12 +175,18 @@ public final class JdbcDeliveryReadPort implements DeliveryReadPort {
     }
 
     private static String snapshotSql(String where) {
+        // Defence in depth over the RESTRICTIVE safe_projection RLS policies (V0025): a snapshot is
+        // only visible through a projection whose field_allowlist is non-NULL. Legacy null-projection
+        // snapshots stay invisible to consumers even if RLS were misconfigured.
         return """
                 SELECT sn.id, sn.subscription_id, sn.state, sn.generation, sn.cut_at, sn.item_count,
                        sn.part_count, sn.byte_count, sn.stream_sha256, sn.projection_revision,
                        sn.contract_revision, sn.entity_type, sn.media_type, sn.finalized_at
                   FROM mdm_delivery.delivery_snapshot sn
                   JOIN mdm_delivery.delivery_subscription s ON s.id = sn.subscription_id
+                  JOIN mdm_delivery.delivery_projection pj
+                       ON pj.tenant_id = sn.tenant_id AND pj.id = sn.projection_id
+                      AND pj.field_allowlist IS NOT NULL
                 """ + "WHERE " + where;
     }
 
