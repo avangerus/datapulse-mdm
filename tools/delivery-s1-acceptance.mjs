@@ -1201,53 +1201,132 @@ async function main() {
   });
 
   // ---------------------------------------------------------------- G23 ABBA lock order (BLOCKER 2)
-  await group(23, "ABBA lock order: concurrent set-projection + build on one subscription with a reused Idempotency-Key -> one 202 + one exact 409, never a deadlock/500; different keys -> both 202; no partial side effect", async () => {
-    const receiptsFor = (key) => Number(dbQuery(`SELECT count(*) FROM mdm_delivery.command_receipt WHERE tenant_id='${STAGING.tenant1}' AND idempotency_key='${key}';`));
-    const snapCount = () => snapshotCount(subB);
+  // Deterministic distinguishing probe (replaces the old probabilistic Promise.all race, which a
+  // fully-serialized V0026 also survived with [202,409], so a green race proved nothing). A
+  // long-lived psql barrier HOLDS subB's subscription serial lock — the exact lock BOTH
+  // build_delivery_snapshot and (V0027) set_projection take FIRST — then a build (new key) is forced
+  // FIRST into the lock queue and a set-projection (SAME key) SECOND, each confirmed genuinely
+  // blocked BY THE BARRIER via pg_blocking_pids BEFORE the barrier releases. On V0027 this yields
+  // exactly one 202 (build, first in queue) and one exact 409 (the reused-key loser at
+  // begin_idempotent), with no 40P01/422/500/timeout and no partial side effect. The SAME
+  // choreography on V0026 deadlocks (40P01) — proven RED/GREEN out-of-band by
+  // tools/delivery-abba-oracle.mjs on a throwaway V0026-vs-V0027 postgres (identical choreography,
+  // only the migration set differs). The PASS of this group depends ONLY on this deterministic
+  // barrier plus the deterministic different-key positive control; a raw same-key race is kept
+  // afterwards purely as a NON-GATING stress observation.
+  await group(23, "ABBA lock order (deterministic barrier): build FIRST then set-projection SECOND on one subscription with a reused Idempotency-Key -> exactly one 202 + one exact 409 (idempotency conflict, not a deadlock), never 40P01/422/500/timeout, exactly one receipt and zero partial side effect of the loser", async () => {
+    const setProjection = (key, corr) => api("POST", `/delivery/subscriptions/${subB}/projection`, tokens.admin, { fieldAllowlist: ["/legalName"] }, undefined, { "Idempotency-Key": key, "X-Correlation-Id": corr });
+    const build = (key, corr) => api("POST", `/delivery/subscriptions/${subB}/snapshots`, tokens.consumerB, {}, undefined, { "Idempotency-Key": key, "X-Correlation-Id": corr });
     const projCount = () => Number(dbQuery(`SELECT count(*) FROM mdm_delivery.delivery_projection WHERE tenant_id='${STAGING.tenant1}' AND subscription_id='${subB}';`));
-    const setProjection = (key) => api("POST", `/delivery/subscriptions/${subB}/projection`, tokens.admin, { fieldAllowlist: ["/legalName"] }, undefined, { "Idempotency-Key": key });
-    const build = (key) => api("POST", `/delivery/subscriptions/${subB}/snapshots`, tokens.consumerB, {}, undefined, { "Idempotency-Key": key });
-    // Anything outside {202,409} — a 40P01 deadlock (mapped to 5xx/422), a 500, or a transport
-    // timeout — is a hard failure: the ABBA order was not resolved.
-    const banned = (s) => s === undefined || s === 0 || s >= 500;
+    // 40P01 (deadlock) maps to 422, a broken command to 5xx, a lost/timed-out request to a transport
+    // error: anything outside {202,409} is a hard failure — the single global lock order was NOT in force.
+    const banned = (s) => s === undefined || s === 0 || s === 408 || s === 422 || s >= 500;
+    // The waiters on the barrier, classified by the SQL each backend is running and returned as a
+    // deterministic sorted tag string ('B' = build waiting, 'BP' = build + set-projection waiting).
+    const waitersBlockedBy = (pid) => dbQuery(`SELECT coalesce(string_agg(t,'' ORDER BY t),'') FROM (
+        SELECT CASE WHEN query ILIKE '%build_delivery_snapshot%' THEN 'B'
+                    WHEN query ILIKE '%set_projection%' THEN 'P' ELSE 'X' END AS t
+          FROM pg_stat_activity WHERE ${pid} = ANY(pg_blocking_pids(pid))) s;`);
 
-    async function race(label, order) {
-      const key = randomUUID();
-      const beforeSnap = snapCount();
+    const barrier = openPsqlSession("postgres");
+    const subLock = buildLockKey(subB);
+    const key = randomUUID();                 // ONE reused idempotency key drives both commands
+    const buildCorr = randomUUID();           // distinct correlation ids scope the per-command fingerprint
+    const projCorr = randomUUID();
+    let buildPromise, projPromise, detail;
+    try {
       const beforeProj = projCount();
-      const calls = order === "proj-first" ? [setProjection(key), build(key)] : [build(key), setProjection(key)];
-      const [a, b] = await Promise.all(calls);
-      const statuses = [a.status, b.status];
-      if (banned(a.status) || banned(b.status)) throw new Error(`${label}: a deadlock/500/timeout surfaced (statuses ${statuses}) — ABBA order not resolved`);
-      if (statuses.filter((s) => s === 202).length !== 1 || statuses.filter((s) => s === 409).length !== 1) {
-        throw new Error(`${label}: expected exactly one 202 and one exact 409, got ${statuses}`);
-      }
-      if (receiptsFor(key) !== 1) throw new Error(`${label}: the reused key wrote ${receiptsFor(key)} receipts (expected exactly 1)`);
-      // Winner is whichever call returned 202; the loser must have left NO new row of its kind.
-      const projWon = (order === "proj-first" ? a : b).status === 202;
-      const afterSnap = snapCount();
-      const afterProj = projCount();
-      if (projWon) {
-        if (afterProj !== beforeProj + 1) throw new Error(`${label}: set-projection won but projection rows moved ${beforeProj}->${afterProj} (expected +1)`);
-        if (afterSnap !== beforeSnap) throw new Error(`${label}: build lost yet a snapshot appeared (${beforeSnap}->${afterSnap})`);
-      } else {
-        if (afterSnap !== beforeSnap + 1) throw new Error(`${label}: build won but snapshot rows moved ${beforeSnap}->${afterSnap} (expected +1)`);
-        if (afterProj !== beforeProj) throw new Error(`${label}: set-projection lost yet a projection revision appeared (${beforeProj}->${afterProj})`);
-      }
-      return `${label} ${statuses} winner=${projWon ? "set-projection" : "build"}`;
-    }
-    const r1 = await race("same-key proj-first", "proj-first");
-    const r2 = await race("same-key build-first", "build-first");
+      // STEP 1 — hold subB's subscription serial lock in a long-lived, identifiable session.
+      await barrier.exec(`SET application_name='g23-barrier'; BEGIN; SELECT pg_advisory_xact_lock(${subLock});`);
+      const barrierPid = dbQuery(`SELECT pid FROM pg_stat_activity WHERE application_name='g23-barrier' AND datname='datapulse' ORDER BY backend_start DESC LIMIT 1;`);
+      if (!/^\d+$/.test(barrierPid)) throw new Error(`barrier backend pid not found (${barrierPid})`);
 
-    // Different keys: the two commands are independent -> both 202, still no deadlock (one order).
-    const kP = randomUUID();
-    const kB = randomUUID();
-    const [dp, db] = await Promise.all([setProjection(kP), build(kB)]);
-    if (banned(dp.status) || banned(db.status)) throw new Error(`different-keys: a deadlock/500 surfaced (set-projection=${dp.status}, build=${db.status})`);
-    if (dp.status !== 202 || db.status !== 202) throw new Error(`different-keys: expected both 202, got set-projection=${dp.status} build=${db.status}`);
+      // STEP 2 — fire the build (new key); it takes the serial lock FIRST and blocks. Confirm it is
+      // blocked BY THE BARRIER and is the SOLE waiter (first in the lock queue) before proceeding.
+      buildPromise = build(key, buildCorr).catch((error) => ({ error }));
+      await poll("build blocked by the barrier and sole waiter (first in queue)",
+        () => (waitersBlockedBy(barrierPid) === "B" ? true : null), 30_000);
+
+      // STEP 3 — fire the set-projection with the SAME key; confirm it is ALSO blocked by the same
+      // barrier (second in the queue). On V0027 it is waiting for the same serial lock as build.
+      projPromise = setProjection(key, projCorr).catch((error) => ({ error }));
+      await poll("set-projection ALSO blocked by the same barrier (second in queue)",
+        () => (waitersBlockedBy(barrierPid) === "BP" ? true : null), 30_000);
+
+      // STEP 4 — only after BOTH wait-states are confirmed, release the barrier.
+      await barrier.exec(`COMMIT;`);
+
+      // STEP 5 — build (first in queue) wins 202; set-projection (reused key) loses with an EXACT 409
+      // whose problem detail carries begin_idempotent's idempotency-conflict cause (never a deadlock).
+      const buildRes = await buildPromise;
+      const projRes = await projPromise;
+      if (buildRes.error) throw new Error(`build request failed non-contract (transport): ${buildRes.error.message}`);
+      if (projRes.error) throw new Error(`set-projection request failed non-contract (transport): ${projRes.error.message}`);
+      if (banned(buildRes.status) || banned(projRes.status)) throw new Error(`a 40P01/422/500/timeout surfaced (build=${buildRes.status} set-projection=${projRes.status}) — the single lock order was not in force`);
+      if (buildRes.status !== 202) throw new Error(`build (first in queue) expected 202, got ${buildRes.status}: ${JSON.stringify(buildRes.body).slice(0, 200)}`);
+      if (projRes.status !== 409) throw new Error(`set-projection (second, reused key) expected exactly 409, got ${projRes.status}: ${JSON.stringify(projRes.body).slice(0, 200)}`);
+      const projDetail = JSON.stringify(projRes.body ?? "");
+      if (!/idempotency key reused with different request/i.test(projDetail)) {
+        throw new Error(`the 409 does not carry begin_idempotent's idempotency-conflict cause — a deadlock (40P01) or unrelated conflict must not masquerade as the loser: ${projDetail.slice(0, 200)}`);
+      }
+      const snapshotId = buildRes.body.commandId;
+      // The winner materialised synchronously under the serial lock; confirm READY (established pattern).
+      const manifest = await poll(`winning build ${snapshotId} READY`, async () => {
+        const m = await api("GET", `/delivery/snapshots/${snapshotId}`, tokens.consumerB, undefined, 200);
+        return m.body.state === "READY" ? m.body : null;
+      });
+
+      // STEP 6 — exactly one command_receipt for the reused key; a command/correlation-scoped
+      // fingerprint (snapshot + items + parts + audit + outbox for the winner; projection revision +
+      // revised-audit for the loser) proves the loser left ZERO partial effect and the winner exactly
+      // one — scoped by snapshot id / correlation id, never a noisy tenant-global counter.
+      const winnerFp = dbQuery(`SELECT
+          (SELECT count(*) FROM mdm_delivery.delivery_snapshot WHERE tenant_id='${STAGING.tenant1}' AND id='${snapshotId}' AND state='READY') || '|' ||
+          (SELECT count(*) FROM mdm_delivery.delivery_snapshot_item WHERE tenant_id='${STAGING.tenant1}' AND snapshot_id='${snapshotId}') || '|' ||
+          (SELECT count(*) FROM mdm_delivery.delivery_snapshot_part WHERE tenant_id='${STAGING.tenant1}' AND snapshot_id='${snapshotId}') || '|' ||
+          (SELECT count(*) FROM mdm_audit.audit_event WHERE tenant_id='${STAGING.tenant1}' AND action='delivery-snapshot.built' AND correlation_id='${buildCorr}') || '|' ||
+          (SELECT count(*) FROM mdm_delivery.outbox_event WHERE tenant_id='${STAGING.tenant1}' AND event_type='delivery-snapshot.built.v1' AND correlation_id='${buildCorr}') || '|' ||
+          (SELECT count(*) FROM mdm_delivery.command_receipt WHERE tenant_id='${STAGING.tenant1}' AND idempotency_key='${key}');`);
+      // snapshot=1, items=manifest.itemCount, parts=manifest.partCount, built-audit=1, built-outbox=1, receipt=1
+      const expectedWinner = `1|${manifest.itemCount}|${manifest.partCount}|1|1|1`;
+      if (winnerFp !== expectedWinner) throw new Error(`winner fingerprint ${winnerFp} != expected ${expectedWinner} (snapshot|items|parts|built-audit|built-outbox|receipt, all correlation/command-scoped)`);
+      if (!(manifest.itemCount >= 1 && manifest.partCount >= 1)) throw new Error(`winning build is empty (items=${manifest.itemCount} parts=${manifest.partCount}); expected a real non-empty snapshot so items/parts are actually exercised`);
+      // The loser (set-projection) rolled back at begin_idempotent: no new projection revision on subB,
+      // and no revised-projection audit row carrying its correlation id.
+      const afterProj = projCount();
+      const loserAudit = Number(dbQuery(`SELECT count(*) FROM mdm_audit.audit_event WHERE tenant_id='${STAGING.tenant1}' AND action='delivery-projection.revised' AND correlation_id='${projCorr}';`));
+      if (afterProj !== beforeProj || loserAudit !== 0) {
+        throw new Error(`losing set-projection left a partial effect: projection-revision-delta=${afterProj - beforeProj}, revised-audit(corr)=${loserAudit} (expected 0, 0)`);
+      }
+      detail = `barrier pid ${barrierPid}: build FIRST + set-projection SECOND on one key both confirmed blocked (B -> BP via pg_blocking_pids); release -> build 202 (snapshot ${snapshotId}, ${manifest.itemCount} items/${manifest.partCount} parts) + set-projection EXACT 409 (idempotency conflict, not 40P01); winner fp=${winnerFp}, loser projΔ/audit=0/0, one receipt`;
+    } finally {
+      try { await barrier.exec(`ROLLBACK;`, 5000); } catch { /* already committed */ }
+      if (buildPromise) { try { await buildPromise; } catch { /* already surfaced */ } }
+      if (projPromise) { try { await projPromise; } catch { /* already surfaced */ } }
+      await barrier.close();
+    }
+
+    // Deterministic different-key POSITIVE control: independent keys never share the idem lock, so the
+    // two commands serialize on the subscription lock and BOTH return 202 (no conflict, no deadlock).
+    const [dp, db2] = await Promise.all([setProjection(randomUUID(), randomUUID()), build(randomUUID(), randomUUID())]);
+    if (banned(dp.status) || banned(db2.status)) throw new Error(`different-keys positive control: a 40P01/422/500 surfaced (set-projection=${dp.status}, build=${db2.status})`);
+    if (dp.status !== 202 || db2.status !== 202) throw new Error(`different-keys positive control: expected both 202, got set-projection=${dp.status} build=${db2.status}`);
     const cur = await api("GET", `/delivery/subscriptions/${subB}/snapshots/current`, tokens.consumerB, undefined, 200);
-    if (!cur.body || cur.body.state !== "READY") throw new Error("different-keys: current is not a single READY serialized snapshot");
-    return `${r1}; ${r2} (1 receipt each, no partial projection/snapshot); different-keys -> both 202 (no deadlock), current is a single READY snapshot`;
+    if (!cur.body || cur.body.state !== "READY") throw new Error("different-keys positive control: current is not a single READY serialized snapshot");
+
+    // NON-GATING stress observation (kept for signal only; the group PASS never depends on this
+    // probabilistic branch). On V0027 a raw same-key Promise.all can only ever resolve to [202,409].
+    let stress;
+    try {
+      const k = randomUUID();
+      const [a, b] = await Promise.all([build(k, randomUUID()), setProjection(k, randomUUID())]);
+      const statuses = [a.status, b.status];
+      const clean = !banned(a.status) && !banned(b.status)
+        && statuses.filter((s) => s === 202).length === 1 && statuses.filter((s) => s === 409).length === 1;
+      stress = `${statuses} (${clean ? "clean [202,409]" : "NON-GATING anomaly — the deterministic barrier above is the authoritative proof"})`;
+    } catch (error) { stress = `non-gating stress skipped: ${error.message}`; }
+
+    return `${detail}; different-key positive control -> both 202, current single READY; non-gating same-key stress -> ${stress}`;
   });
 
   // ---------------------------------------------------------------- summary

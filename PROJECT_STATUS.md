@@ -1299,6 +1299,53 @@ Bundle НЕ установлен; обязательная проводка вы
 Статус — **READY FOR REVIEW, не самопринято**: `commit` делает координатор после независимых
 вердиктов Codd/Hoare; приёмка живого поведения — отдельным независимым проходом.
 
+### P3-I3-S1 — G23 сделан детерминированной distinguishing-пробой (READY FOR REVIEW, не самопринято)
+
+Независимый Hoare оставил ровно ОДИН блокер поверх принятых runtime-исправлений V0027: прежний G23
+запускал два HTTP-запроса через `Promise.all` и НЕ принуждал старый V0026-код в ABBA-интерливинг —
+при полной сериализации V0026 тоже даёт `[202,409]`, поэтому зелёный G23 не доказывал исправление.
+Настоящий проход — **только harness/evidence** (никакого V0028; V0001..V0027, runtime Java, OpenAPI,
+realm, gate-инструменты не тронуты).
+
+1. **G23 переписан на детерминированный барьер** (`tools/delivery-s1-acceptance.mjs`, группа 23).
+   Долгоживущая psql-сессия ДЕРЖИТ subscription serial lock подписки (тот самый advisory-lock, что
+   ОБА — `build_delivery_snapshot` и `set_projection` (V0027) — берут ПЕРВЫМ). Затем: (1) barrier
+   держит lock; (2) HTTP build с новым Idempotency-Key ставится ПЕРВЫМ в очередь — подтверждено, что
+   он реально заблокирован барьером и он единственный waiter (`pg_blocking_pids`, `query ILIKE`
+   `build_delivery_snapshot`); (3) HTTP set-projection с ТЕМ ЖЕ ключом ставится ВТОРЫМ — подтверждено,
+   что тоже заблокирован барьером; (4) только после ОБОИХ wait-state барьер отпускается. Результат на
+   V0027 детерминированный: ровно один **202** (build, первый в очереди) и один точный **409**, чей
+   problem-detail несёт причину `begin_idempotent` (`idempotency key reused with different request`) —
+   не 40P01/422/500/timeout. Проба даёт **exactly one `command_receipt`** для ключа и
+   command/correlation-scoped fingerprint (snapshot+items+parts+built-audit+built-outbox у победителя;
+   projection-ревизия + revised-audit по `X-Correlation-Id` у проигравшего = 0/0), без tenant-global
+   счётчика. Все сессии/запросы — bounded timeout, `finally`-cleanup, hard-kill. Прежняя вероятностная
+   гонка оставлена ТОЛЬКО как non-gating stress-наблюдение; PASS группы от неё не зависит. Обычный
+   different-key positive control (оба 202) сохранён.
+
+2. **Distinguishing-оракул `tools/delivery-abba-oracle.mjs` (новый).** На throwaway-postgres прогоняет
+   ОДНУ И ТУ ЖЕ барьерную хореографию (шаги 1–4 идентичны в обоих путях; отличается только набор
+   миграций и засеянная подписка): на V0001..V0026 — **RED** (тот же ABBA воспроизводится, ровно один
+   `40P01 deadlock detected` + один success), затем применяет V0027 и повторяет — **GREEN** (ровно
+   один success + один `23505` idempotency-conflict, ноль 40P01; build, первый в очереди, выигрывает).
+   Оба пути подтверждают одинаковые wait-state (`step2=B` build единственный waiter → `step3=BP`
+   build+proj), так что различие исходов — свойство порядка блокировок, а не HTTP-слоя или вероятности.
+
+**Доказательства (исполнены самостоятельно, воспроизводимо):**
+- `tools/delivery-abba-oracle.mjs` — **5/5** ДВА раза подряд: `V0026 -> build=success/proj=deadlock`
+  (`ERROR: deadlock detected`, RED), `V0027 -> build=success/proj=conflict`
+  (`ERROR: idempotency key reused with different request`, GREEN).
+- `tools/delivery-s1-acceptance.mjs` — **23/23 ДВА раза подряд** после `staging.mjs reset --yes`+`up`
+  (run 2 без reset). G23: `build FIRST + set-projection SECOND ... both confirmed blocked (B -> BP via
+  pg_blocking_pids); release -> build 202 (10 items/1 parts) + set-projection EXACT 409 (idempotency
+  conflict, not 40P01); winner fp=1|10|1|1|1|1, loser projΔ/audit=0/0, one receipt`.
+- `node tools/quality-gate.mjs` → **14/14**; `node tools/full-gate.mjs` → **ALL QUALITY GATES PASSED
+  (128s)** (policy 14/14, backend build+tests, probes, UPGRADE-PROBE, compose health, E2E PHASE 1
+  PASSED, mandatory-stage receipts).
+
+Статус — **READY FOR REVIEW, не самопринято**: `commit` делает координатор после независимого
+вердикта Hoare; distinguishing доказан на V0026-vs-V0027, acceptance зелёный дважды, гейты зелёные.
+
 ## Правило завершения итерации
 
 Итерация получает `DONE` только когда выполнен её exit gate и сохранены
