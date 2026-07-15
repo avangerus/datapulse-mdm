@@ -46,7 +46,9 @@ const SECRET_VARS = [
   "INGEST_USER_PASSWORD", "REVIEWER_USER_PASSWORD", "EXECUTOR_USER_PASSWORD", "TENANT2_USER_PASSWORD",
   "INTEGRATION_USER_PASSWORD",
   // Consumer Delivery (P3-I3): confidential service-account clients (client_credentials).
-  "CONSUMER_A_CLIENT_SECRET", "CONSUMER_B_CLIENT_SECRET", "DELIVERY_ADMIN_CLIENT_SECRET",
+  // CONSUMER_T2 is the tenant-2 consumer with the SAME mdm:consume scope (equal-scope
+  // isolation evidence): identical authority, different tenant binding.
+  "CONSUMER_A_CLIENT_SECRET", "CONSUMER_B_CLIENT_SECRET", "CONSUMER_T2_CLIENT_SECRET", "DELIVERY_ADMIN_CLIENT_SECRET",
 ];
 const DISTINCT_VARS = ["POSTGRES_PASSWORD", "APP_DB_PASSWORD", "APP_WORKER_DB_PASSWORD", "APP_ADMIN_DB_PASSWORD", "KEYCLOAK_DB_PASSWORD"];
 const REALM_PLACEHOLDERS = {
@@ -57,6 +59,7 @@ const REALM_PLACEHOLDERS = {
   __INTEGRATION_USER_PASSWORD__: "INTEGRATION_USER_PASSWORD",
   __CONSUMER_A_CLIENT_SECRET__: "CONSUMER_A_CLIENT_SECRET",
   __CONSUMER_B_CLIENT_SECRET__: "CONSUMER_B_CLIENT_SECRET",
+  __CONSUMER_T2_CLIENT_SECRET__: "CONSUMER_T2_CLIENT_SECRET",
   __DELIVERY_ADMIN_CLIENT_SECRET__: "DELIVERY_ADMIN_CLIENT_SECRET",
 };
 
@@ -72,6 +75,8 @@ export const STAGING = {
   // ONLY mdm:delivery-admin (no publication authority); consumers hold ONLY mdm:consume.
   consumerAClientId: "datapulse-consumer-a",
   consumerBClientId: "datapulse-consumer-b",
+  // Tenant-2 consumer with the SAME mdm:consume scope — equal-scope isolation evidence.
+  consumerT2ClientId: "datapulse-consumer-t2",
   deliveryAdminClientId: "datapulse-delivery-admin",
 };
 

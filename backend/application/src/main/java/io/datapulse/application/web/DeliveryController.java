@@ -45,6 +45,9 @@ import org.springframework.web.server.ResponseStatusException;
 public class DeliveryController {
 
     private static final String ENTITY_TYPE = "^[a-z][a-z0-9-]{1,62}$";
+    // Canonical one-segment JSON Pointer = "/" + model id. Hyphen and internal camelCase allowed;
+    // underscore, uppercase-first and nested pointers rejected identically in DB/HTTP/OpenAPI.
+    private static final String FIELD_POINTER = "^/[a-z][a-zA-Z0-9-]{1,62}$";
 
     private final DeliveryService delivery;
     private final DeliveryReadPort reads;
@@ -282,12 +285,12 @@ public class DeliveryController {
     public record RegisterSubscriptionBody(
             @NotBlank @Pattern(regexp = ENTITY_TYPE) String entityType,
             @Min(1) Integer targetFreshnessSeconds,
-            @NotNull List<@NotBlank @Size(max = 255) String> fieldAllowlist
+            @NotNull List<@NotBlank @Pattern(regexp = FIELD_POINTER) @Size(max = 64) String> fieldAllowlist
     ) {
     }
 
     public record SetProjectionBody(
-            @NotNull List<@NotBlank @Size(max = 255) String> fieldAllowlist,
+            @NotNull List<@NotBlank @Pattern(regexp = FIELD_POINTER) @Size(max = 64) String> fieldAllowlist,
             @Min(1) Integer contractRevision
     ) {
     }

@@ -46,7 +46,7 @@ function parseEnvFile(path) {
 const dotenv = parseEnvFile(ENV_FILE);
 for (const name of [
   "INGEST_USER_PASSWORD", "REVIEWER_USER_PASSWORD", "EXECUTOR_USER_PASSWORD", "TENANT2_USER_PASSWORD",
-  "DELIVERY_ADMIN_CLIENT_SECRET", "CONSUMER_A_CLIENT_SECRET", "CONSUMER_B_CLIENT_SECRET",
+  "DELIVERY_ADMIN_CLIENT_SECRET", "CONSUMER_A_CLIENT_SECRET", "CONSUMER_B_CLIENT_SECRET", "CONSUMER_T2_CLIENT_SECRET",
 ]) {
   if (!dotenv[name] || dotenv[name].trim() === "") {
     process.stderr.write(`DELIVERY-S1: staging env is missing ${name}\n`);
@@ -204,9 +204,16 @@ function openPsqlSession(user = "postgres") {
       }
       return out.slice(start, out.indexOf(marker, start)).trim();
     },
-    close() {
+    // Graceful close: ask psql to quit and WAIT for the backend to exit cleanly (so any
+    // in-flight statement finishes and its server backend is gone) before force-killing.
+    async close(timeoutMs = 8000) {
+      let exited = false;
+      const done = new Promise((resolve) => child.once("exit", () => { exited = true; resolve(); }));
       try { child.stdin.write("\\q\n"); child.stdin.end(); } catch { /* ignore */ }
-      try { child.kill("SIGKILL"); } catch { /* ignore */ }
+      const deadline = Date.now() + timeoutMs;
+      while (!exited && Date.now() < deadline) await asleep(50);
+      await Promise.race([done, asleep(0)]);
+      if (!exited) { try { child.kill("SIGKILL"); } catch { /* ignore */ } }
     },
   };
 }
@@ -352,6 +359,9 @@ async function ensurePublished(tokens, entityType, entity, note) {
   return poll(`ledger PUBLISH for ${note}`, () => (latestLedgerDecision(entity.entityId) === "PUBLISH" ? entity : null));
 }
 
+// The delivered set is exactly the masters whose TRUE latest publication decision is PUBLISH
+// (V0026): a WITHDRAW being latest — authorized OR legacy/unauthorized — excludes the master;
+// there is no rollback to a prior PUBLISH. This mirrors build_delivery_snapshot's candidate.
 function publishedSet(entityType) {
   const out = dbQuery(`
     SELECT string_agg(latest.master_entity_id::text, ',') FILTER (WHERE latest.decision='PUBLISH')
@@ -360,10 +370,81 @@ function publishedSet(entityType) {
       FROM mdm_audit.publication_decision pd
       JOIN mdm_data.master_entity m ON m.tenant_id=pd.tenant_id AND m.id=pd.master_entity_id
       WHERE pd.tenant_id='${STAGING.tenant1}' AND m.entity_type='${entityType}'
-        AND (pd.decision='PUBLISH' OR EXISTS (SELECT 1 FROM mdm_delivery.withdrawal_authorization wa WHERE wa.tenant_id=pd.tenant_id AND wa.publication_decision_id=pd.id))
       ORDER BY pd.master_entity_id, pd.decision_seq DESC
     ) latest;`);
   return new Set((out ?? "").split(",").filter(Boolean));
+}
+
+// Latest published model version for an entity type (used to stamp evidence on forged projections).
+function publishedModelVersion(entityType) {
+  return dbQuery(`SELECT version FROM mdm_control.model_version WHERE tenant_id='${STAGING.tenant1}'
+                    AND status='published' AND definition->>'entityType'='${entityType}' ORDER BY version DESC LIMIT 1;`);
+}
+
+// Full withdrawal side-effect fingerprint for ONE master: ledger rows, approvals, authorizations,
+// withdrawal-related audit rows, withdrawal outbox rows, and withdrawal command receipts. A failed
+// (fail-closed) probe must leave this string byte-identical.
+function sodFingerprint(masterId) {
+  return dbQuery(`SELECT
+      (SELECT count(*) FROM mdm_audit.publication_decision WHERE tenant_id='${STAGING.tenant1}' AND master_entity_id='${masterId}') || '|' ||
+      (SELECT count(*) FROM mdm_delivery.withdrawal_approval WHERE tenant_id='${STAGING.tenant1}' AND master_entity_id='${masterId}') || '|' ||
+      (SELECT count(*) FROM mdm_delivery.withdrawal_authorization WHERE tenant_id='${STAGING.tenant1}' AND master_entity_id='${masterId}') || '|' ||
+      (SELECT count(*) FROM mdm_audit.audit_event WHERE tenant_id='${STAGING.tenant1}' AND object_id='${masterId}' AND action IN ('delivery-withdrawal.approved','master.withdrawn')) || '|' ||
+      (SELECT count(*) FROM mdm_delivery.outbox_event WHERE tenant_id='${STAGING.tenant1}' AND aggregate_id='${masterId}' AND event_type='master.withdrawn.v1') || '|' ||
+      (SELECT count(*) FROM mdm_delivery.command_receipt WHERE tenant_id='${STAGING.tenant1}' AND command_type IN ('approve-withdrawal','execute-withdrawal'));`);
+}
+
+// One negative probe = EXACT 403, a problem-detail carrying the SPECIFIC DB refusal cause for
+// this negative (so a vacuous 403 from a scope/routing regression can never pass), AND a
+// byte-identical side-effect fingerprint (ledger/approval/authorization/audit/outbox/receipt).
+async function sodNegative(label, masterId, method, path, token, body, causeRe) {
+  const before = sodFingerprint(masterId);
+  const res = await api(method, path, token, body);
+  if (res.status !== 403) throw new Error(`${label}: expected exactly 403 (DB 42501 fail-closed), got ${res.status}: ${JSON.stringify(res.body).slice(0, 300)}`);
+  const detail = JSON.stringify(res.body ?? "");
+  if (!new RegExp(causeRe, "i").test(detail)) {
+    throw new Error(`${label}: 403 but the problem detail does not carry the pinned DB cause /${causeRe}/ — a vacuous 403 must not pass: ${detail.slice(0, 300)}`);
+  }
+  const after = sodFingerprint(masterId);
+  if (after !== before) throw new Error(`${label}: side effects leaked (fingerprint ${before} -> ${after})`);
+  return `${label} -> 403 cause=/${causeRe}/, deltas ledger/approval/auth/audit/outbox/receipt = 0 (${after})`;
+}
+
+// Forge (as the DB owner) a PUBLISHED master with full origin/author lineage so a probe reaches
+// exactly the SoD gate under test. The publish trigger records the ledger PUBLISH decision.
+function forgePublishedMaster(entityType, { originBy = "sod-someone-else", authorBy = "sod-someone-else" } = {}) {
+  const mid = randomUUID();
+  const gid = randomUUID();
+  dbQuery(`SET datapulse.tenant_id='${STAGING.tenant1}'; SET datapulse.actor_id='sod-forge';
+    INSERT INTO mdm_data.master_entity(id,tenant_id,entity_type,created_at) VALUES('${mid}','${STAGING.tenant1}','${entityType}',now());
+    INSERT INTO mdm_data.golden_record_version(id,tenant_id,master_entity_id,version,schema_version,payload,quality_score,status,calculated_at,published_at,lifecycle_state)
+      VALUES('${gid}','${STAGING.tenant1}','${mid}',1,1,'{"legalName":"SoD Forge"}'::jsonb,0.9,'published',now(),now(),'published');
+    INSERT INTO mdm_audit.golden_version_origin(id,tenant_id,golden_record_version_id,master_entity_id,initiated_by,initiated_via,recorded_at)
+      VALUES(gen_random_uuid(),'${STAGING.tenant1}','${gid}','${mid}','${originBy}','change-request',now());
+    INSERT INTO mdm_audit.golden_version_author(tenant_id,golden_record_version_id,author,author_kind)
+      VALUES('${STAGING.tenant1}','${gid}','${authorBy}','source');`);
+  return { mid, gid };
+}
+
+// Insert a purpose-built published model (direct DB insert as the owner; the acceptance needs
+// exact lifecycle shapes the model API's schema validation would reject).
+function forgePublishedModel(entityType, definition) {
+  const def = JSON.stringify(definition).replace(/'/g, "''");
+  dbQuery(`INSERT INTO mdm_control.model_version(id,tenant_id,model_id,version,definition,checksum,status,created_at,created_by)
+           VALUES(gen_random_uuid(),'${STAGING.tenant1}','${entityType}',1,'${def}'::jsonb,repeat('a',64),'published',now(),'sod-model-forge');`);
+}
+
+// Minimal model skeleton with configurable lifecycle transitions and approval policies.
+function sodModel(entityType, transitions, approvalPolicies) {
+  return {
+    apiVersion: "datapulse.io/v1", domain: "sodtest", entityType, version: 1,
+    attributes: [{ name: "legalName", type: "string", required: true, classification: "internal" }],
+    matching: { blockingKeys: [["legalName"]], features: [{ id: "n", version: 1, kind: "exact", weight: 100 }],
+      decision: { autoMatchAt: 100, reviewAt: 65, conflictFeatures: [] } },
+    survivorship: { legalName: { id: "n", version: 1, kind: "mostRecent" } },
+    approvalPolicies,
+    lifecycle: { initialState: "draft", states: ["draft", "published", "withdrawn", "review"], transitions },
+  };
 }
 
 function snapshotCount(subscriptionId) {
@@ -405,7 +486,7 @@ function parseNdjson(buffer) {
 
 // ------------------------------------------------------------------ group runner
 
-const TOTAL = 12;
+const TOTAL = 21;
 const results = {};
 async function group(number, name, fn) {
   try {
@@ -428,6 +509,8 @@ async function main() {
   tokens.admin = await clientToken(STAGING.deliveryAdminClientId, dotenv.DELIVERY_ADMIN_CLIENT_SECRET);
   tokens.consumerA = await clientToken(STAGING.consumerAClientId, dotenv.CONSUMER_A_CLIENT_SECRET);
   tokens.consumerB = await clientToken(STAGING.consumerBClientId, dotenv.CONSUMER_B_CLIENT_SECRET);
+  // Tenant-2 consumer with the SAME mdm:consume scope: equal authority, different tenant binding.
+  tokens.consumerT2 = await clientToken(STAGING.consumerT2ClientId, dotenv.CONSUMER_T2_CLIENT_SECRET);
 
   await ensureModelPublished(tokens.ingest, "supplier", supplierModel);
   await ensureModelPublished(tokens.ingest, "contact", contactModel);
@@ -471,26 +554,32 @@ async function main() {
     if (denyAllowlist !== "[]") throw new Error(`deny-all projection not stored as []: ${denyAllowlist}`);
 
     // Legacy null-projection snapshot: as DB owner, forge a V0024-style projection with NULL
-    // allowlist and a READY snapshot referencing it, then IMMEDIATELY append a SAFE projection
-    // at a higher revision so subA's LATEST projection stays safe (later groups build on subA
-    // unaffected). The forged snapshot still points at the NULL projection and must be invisible
-    // to the consumer (same consumer — proves the null-projection gate, not mere ownership) and
-    // to app_runtime, yet immutable/visible to the DB owner.
+    // allowlist (NO validation evidence) and a READY snapshot referencing it, then append a SAFE
+    // projection (WITH validation evidence) at a higher revision so subA's LATEST projection stays
+    // safe for later groups. Safety is proven by validated_model_version (V0026), never NULL-ness:
+    // the legacy projection carries no evidence and is quarantined; the restore carries evidence.
+    // Revisions are derived from the live max (no fixed numbers) so re-runs on a used staging are
+    // collision-free. The forged snapshot points at the evidence-less projection and must be
+    // invisible to the consumer and app_runtime, yet immutable/visible to the DB owner.
     const legacyProj = randomUUID();
     const legacySnap = randomUUID();
-    dbQuery(`INSERT INTO mdm_delivery.delivery_projection(id,tenant_id,subscription_id,revision,contract_revision,field_allowlist,created_at,created_by)
-             VALUES('${legacyProj}','${STAGING.tenant1}','${subA}', 90000, 90000, NULL, now(), 'legacy-v0024-probe');`);
-    dbQuery(`INSERT INTO mdm_delivery.delivery_projection(id,tenant_id,subscription_id,revision,contract_revision,field_allowlist,created_at,created_by)
-             VALUES(gen_random_uuid(),'${STAGING.tenant1}','${subA}', 90001, 90001, '["/legalName","/taxId"]'::jsonb, now(), 'legacy-v0024-probe-restore');`);
+    const modelVer = publishedModelVersion("supplier");
+    const baseRev = Number(dbQuery(`SELECT max(revision) FROM mdm_delivery.delivery_projection WHERE tenant_id='${STAGING.tenant1}' AND subscription_id='${subA}';`));
+    const legacyRev = baseRev + 1;
+    const restoreRev = baseRev + 2;
+    dbQuery(`INSERT INTO mdm_delivery.delivery_projection(id,tenant_id,subscription_id,revision,contract_revision,field_allowlist,validated_model_version,created_at,created_by)
+             VALUES('${legacyProj}','${STAGING.tenant1}','${subA}', ${legacyRev}, ${legacyRev}, NULL, NULL, now(), 'legacy-v0024-probe');`);
+    dbQuery(`INSERT INTO mdm_delivery.delivery_projection(id,tenant_id,subscription_id,revision,contract_revision,field_allowlist,validated_model_version,created_at,created_by)
+             VALUES(gen_random_uuid(),'${STAGING.tenant1}','${subA}', ${restoreRev}, ${restoreRev}, '["/legalName","/taxId"]'::jsonb, ${modelVer}, now(), 'legacy-v0024-probe-restore');`);
     dbQuery(`INSERT INTO mdm_delivery.delivery_snapshot(id,tenant_id,subscription_id,projection_id,projection_revision,contract_revision,entity_type,state,cut_at,media_type,item_count,part_count,byte_count,stream_sha256,created_at,created_by,finalized_at)
-             VALUES('${legacySnap}','${STAGING.tenant1}','${subA}','${legacyProj}',90000,90000,'supplier','READY',now(),'application/x-ndjson',0,0,0,repeat('0',64),now(),'legacy-v0024-probe',now());`);
+             VALUES('${legacySnap}','${STAGING.tenant1}','${subA}','${legacyProj}',${legacyRev},${legacyRev},'supplier','READY',now(),'application/x-ndjson',0,0,0,encode(sha256(''::bytea),'hex'),now(),'legacy-v0024-probe',now());`);
     const consumerSees = await api("GET", `/delivery/snapshots/${legacySnap}`, tokens.consumerA);
     if (consumerSees.status !== 404) throw new Error(`consumer saw legacy null-projection snapshot: ${consumerSees.status} (expected 404)`);
     const runtimeSees = Number(dbQuery(`SET datapulse.tenant_id='${STAGING.tenant1}'; SELECT count(*) FROM mdm_delivery.delivery_snapshot WHERE id='${legacySnap}';`, { user: "app_runtime" }).split(/\s+/).pop());
     if (runtimeSees !== 0) throw new Error(`app_runtime saw legacy null-projection snapshot (${runtimeSees}) — safe_projection RESTRICTIVE policy not enforced`);
     const ownerSees = Number(dbQuery(`SELECT count(*) FROM mdm_delivery.delivery_snapshot WHERE id='${legacySnap}';`));
     if (ownerSees !== 1) throw new Error(`DB owner cannot see the immutable legacy snapshot (${ownerSees})`);
-    return `missing/bare/nested/dup/unknown allowlists all rejected; [] stored as deny-all; legacy null-projection snapshot -> consumer 404, app_runtime 0 rows, DB owner 1 immutable row`;
+    return `missing/bare/nested/dup/unknown allowlists all rejected; [] stored as deny-all; evidence-less (validated_model_version NULL) snapshot -> consumer 404, app_runtime 0 rows, DB owner 1 immutable row (rev ${legacyRev}); safe restore rev ${restoreRev} carries evidence`;
   });
 
   // ---------------------------------------------------------------- G3 (build first snapshot; published != live golden)
@@ -528,6 +617,8 @@ async function main() {
     const noBody = await buildAndFetch(tokens, tokens.consumerA, subA); // empty body accepted
     if (noBody.partCount !== 1) throw new Error(`default server part size should frame the small published set as 1 part, got ${noBody.partCount}`);
     // Real multi-part: shrink the SERVER-owned part size (as the DB owner, staging-side) to 1 and rebuild.
+    // Save and restore the PRIOR value (read, not a literal) so a re-run on a used staging is clean.
+    const priorPartSize = dbQuery(`SELECT part_size FROM mdm_delivery.delivery_config LIMIT 1;`);
     dbQuery(`UPDATE mdm_delivery.delivery_config SET part_size=1;`);
     try {
       const multi = await buildAndFetch(tokens, tokens.consumerA, subA);
@@ -539,7 +630,7 @@ async function main() {
       if (sha256Hex(bytes) !== multi.streamSha256) throw new Error("multi-part reassembly sha != stream sha");
       return `HTTP pageSize -> 400 with 0 snapshot side effect (count stayed ${before}); server default frames 1 part; server part_size=1 frames ${multi.partCount} single-item parts reassembling to stream sha ${multi.streamSha256.slice(0, 12)}…`;
     } finally {
-      dbQuery(`UPDATE mdm_delivery.delivery_config SET part_size=1000;`);
+      dbQuery(`UPDATE mdm_delivery.delivery_config SET part_size=${priorPartSize};`);
     }
   });
 
@@ -557,16 +648,19 @@ async function main() {
       dup: () => Buffer.from(lines.concat(lines[0]).join("\n") + "\n", "utf8"),
       swap: () => Buffer.from(base.toString("utf8").replace(/"entityId":\s*"[0-9a-f-]+"/, '"entityId": "00000000-0000-0000-0000-000000000000"'), "utf8"),
     };
+    // NO skip: the verified part MUST be genuinely multi-line (M1+M2 are both published by
+    // program order, part size >= 2), so drop/reorder are always meaningful. If the
+    // precondition ever breaks, this is a loud FAIL, never a silently skipped attack.
+    if (lines.length < 2) throw new Error(`multi-line precondition violated: part 1 carries ${lines.length} line(s), need >=2 so drop/reorder attacks are real (no skip allowed)`);
     const survived = [];
     for (const [k, mk] of Object.entries(attacks)) {
       const mutated = mk();
-      if (lines.length < 2 && (k === "drop" || k === "reorder")) continue; // needs >=2 lines to be meaningful
       if (sha256Hex(mutated) === part.sha256) survived.push(k);
     }
     if (survived.length) throw new Error(`these mutations did NOT change the sha: ${survived}`);
     // whole-stream integrity
     if (sha256Hex(firstBytes) !== firstManifest.streamSha256) throw new Error("stream sha != concatenated bytes");
-    return `tamper/drop/reorder/dup/entityId-swap each change the recomputed sha away from the published part sha; whole-stream sha == concatenation of ${firstManifest.partCount} part(s)`;
+    return `all 5 attacks (tamper/drop/reorder/dup/entityId-swap) ran against a genuine ${lines.length}-line part — none skipped — and each changed the recomputed sha away from the published part sha; whole-stream sha == concatenation of ${firstManifest.partCount} part(s)`;
   });
 
   // ---------------------------------------------------------------- G5 mid-cut publish barrier
@@ -610,44 +704,63 @@ async function main() {
       return `old snapshot ${s0.snapshotId} byte-identical and excludes M_NEW; the build that was blocked at the lock took its cut after M_NEW committed and includes it (${newIds.size} masters) — atomic cut, deterministic old/old -> new/new`;
     } finally {
       try { await barrier.exec(`ROLLBACK;`, 5000); } catch { /* already committed */ }
-      barrier.close();
+      await barrier.close();
     }
   });
 
-  // ---------------------------------------------------------------- G7 pre-READY crash barrier
-  await group(7, "pre-READY crash (barrier + terminate backend) leaves no residue; retry rebuilds", async () => {
+  // ---------------------------------------------------------------- G7 POST-materialization crash barrier
+  await group(7, "crash immediately before READY-commit, AFTER items/parts materialized: zero deltas, prior current preserved, same-key retry", async () => {
+    // Full build side-effect fingerprint for subA: snapshot/item/part rows, build receipts,
+    // build audit rows, build outbox rows. Must be byte-identical across the crash.
+    const buildFingerprint = () => dbQuery(`SELECT
+        (SELECT count(*) FROM mdm_delivery.delivery_snapshot WHERE tenant_id='${STAGING.tenant1}' AND subscription_id='${subA}') || '|' ||
+        (SELECT count(*) FROM mdm_delivery.delivery_snapshot_item i JOIN mdm_delivery.delivery_snapshot s ON s.tenant_id=i.tenant_id AND s.id=i.snapshot_id WHERE i.tenant_id='${STAGING.tenant1}' AND s.subscription_id='${subA}') || '|' ||
+        (SELECT count(*) FROM mdm_delivery.delivery_snapshot_part p JOIN mdm_delivery.delivery_snapshot s ON s.tenant_id=p.tenant_id AND s.id=p.snapshot_id WHERE p.tenant_id='${STAGING.tenant1}' AND s.subscription_id='${subA}') || '|' ||
+        (SELECT count(*) FROM mdm_delivery.command_receipt WHERE tenant_id='${STAGING.tenant1}' AND command_type='build-delivery-snapshot') || '|' ||
+        (SELECT count(*) FROM mdm_audit.audit_event WHERE tenant_id='${STAGING.tenant1}' AND action='delivery-snapshot.built' AND object_id='${subA}') || '|' ||
+        (SELECT count(*) FROM mdm_delivery.outbox_event WHERE tenant_id='${STAGING.tenant1}' AND event_type='delivery-snapshot.built.v1' AND aggregate_id='${subA}');`);
     const barrier = openPsqlSession("postgres");
-    const key = buildLockKey(subA);
     const idemKey = randomUUID();
     try {
-      const before = snapshotCount(subA);
-      await barrier.exec(`BEGIN; SELECT pg_advisory_xact_lock(${key});`);
+      const beforeFp = buildFingerprint();
+      const beforeCurrent = (await api("GET", `/delivery/subscriptions/${subA}/snapshots/current`, tokens.consumerA, undefined, 200)).body;
+      // Hold ACCESS EXCLUSIVE on outbox_event: build writes outbox AFTER the item cut, part
+      // framing, READY update and audit insert — so the blocked backend has ALREADY materialized
+      // items/parts (uncommitted) and stands immediately before its final commit step.
+      await barrier.exec(`BEGIN; LOCK TABLE mdm_delivery.outbox_event IN ACCESS EXCLUSIVE MODE;`);
       const crashPromise = api("POST", `/delivery/subscriptions/${subA}/snapshots`, tokens.consumerA, {}, undefined, { "Idempotency-Key": idemKey }).catch((e) => ({ error: e }));
-      const pid = await poll("build blocked, backend pid", () => {
-        const p = dbQuery(`SELECT pid FROM pg_stat_activity WHERE datname='datapulse' AND state='active' AND wait_event_type='Lock' AND query ILIKE '%build_delivery_snapshot%' LIMIT 1;`);
+      // The pid must be waiting ON THE OUTBOX RELATION — positive proof the build reached its
+      // post-materialization outbox INSERT, not the entry advisory lock.
+      const pid = await poll("build blocked at its outbox INSERT (post-materialization)", () => {
+        const p = dbQuery(`SELECT l.pid FROM pg_locks l
+                             JOIN pg_class c ON c.oid = l.relation
+                             JOIN pg_stat_activity a ON a.pid = l.pid
+                            WHERE c.relname='outbox_event' AND NOT l.granted AND a.query ILIKE '%build_delivery_snapshot%' LIMIT 1;`);
         return p === "" ? null : p;
       });
-      // Terminate the in-progress build backend: its whole transaction aborts (single-statement cut
-      // never committed a BUILDING row; begin_idempotent wrote no receipt).
       dbQuery(`SELECT pg_terminate_backend(${pid});`);
-      await crashPromise; // rejected/non-2xx; we only care that the backend died
-      await barrier.exec(`COMMIT;`);
-      // No residue: snapshot count unchanged and no BUILDING snapshot lingering.
-      const after = snapshotCount(subA);
-      if (after !== before) throw new Error(`crash left residue: snapshot count ${before} -> ${after}`);
+      await crashPromise; // rejected/non-2xx; we only care that the backend died pre-commit
+      await barrier.exec(`ROLLBACK;`); // release the table barrier
+      // Zero deltas across snapshot/item/part/receipt/audit/outbox; prior current untouched.
+      const afterFp = buildFingerprint();
+      if (afterFp !== beforeFp) throw new Error(`post-materialization crash leaked side effects: ${beforeFp} -> ${afterFp}`);
       const building = Number(dbQuery(`SELECT count(*) FROM mdm_delivery.delivery_snapshot WHERE tenant_id='${STAGING.tenant1}' AND subscription_id='${subA}' AND state<>'READY';`));
       if (building !== 0) throw new Error(`${building} non-READY snapshot rows linger after crash`);
-      // Retry with the SAME idempotency key: because no receipt was written, it rebuilds cleanly.
+      const afterCurrent = (await api("GET", `/delivery/subscriptions/${subA}/snapshots/current`, tokens.consumerA, undefined, 200)).body;
+      if (afterCurrent.snapshotId !== beforeCurrent.snapshotId || afterCurrent.streamSha256 !== beforeCurrent.streamSha256) {
+        throw new Error(`prior current changed across the crash: ${beforeCurrent.snapshotId} -> ${afterCurrent.snapshotId}`);
+      }
+      // Retry with the SAME idempotency key: no receipt was committed, so it rebuilds cleanly.
       const retry = await api("POST", `/delivery/subscriptions/${subA}/snapshots`, tokens.consumerA, {}, 202, { "Idempotency-Key": idemKey });
       const rebuilt = await poll("retry rebuild READY", async () => {
         const m = await api("GET", `/delivery/snapshots/${retry.body.commandId}`, tokens.consumerA, undefined, 200);
         return m.body.state === "READY" ? m.body : null;
       });
-      if (snapshotCount(subA) !== before + 1) throw new Error("retry did not create exactly one new snapshot");
-      return `terminated build backend pid ${pid} mid-cut; 0 residual rows (count stayed ${before}, no non-READY rows); retry with the same idempotency key rebuilt snapshot ${rebuilt.snapshotId}`;
+      if (Number(buildFingerprint().split("|")[0]) !== Number(beforeFp.split("|")[0]) + 1) throw new Error("retry did not create exactly one new snapshot");
+      return `backend pid ${pid} killed while WAITING ON outbox_event (items/parts/READY/audit already materialized, uncommitted); snapshot/item/part/receipt/audit/outbox fingerprint unchanged (${afterFp}); prior current ${beforeCurrent.snapshotId} preserved; same-key retry rebuilt ${rebuilt.snapshotId}`;
     } finally {
       try { await barrier.exec(`ROLLBACK;`, 5000); } catch { /* already committed */ }
-      barrier.close();
+      await barrier.close();
     }
   });
 
@@ -752,15 +865,21 @@ async function main() {
 
   // ---------------------------------------------------------------- G11 immutability matrix
   await group(11, "immutability matrix: manifest/part/item rows reject UPDATE/DELETE (and forged INSERT) post-READY", async () => {
+    // Exact SQLSTATE per operation (no message alternations): every immutability guard raises
+    // 55000 — guard_snapshot_finalized (manifest UPDATE/DELETE), mdm_security.reject_mutation
+    // (item/part UPDATE/DELETE) and guard_snapshot_child_insert (forged INSERT into a READY
+    // parent). psql VERBOSITY=verbose prints "ERROR:  <SQLSTATE>: ..." so the code is pinned
+    // positionally, not via a free-text match.
     const sid = firstManifest.snapshotId;
-    dbExpectError(`DELETE FROM mdm_delivery.delivery_snapshot WHERE id='${sid}';`, { match: "immutable|append-only|55000|finaliz" });
-    dbExpectError(`UPDATE mdm_delivery.delivery_snapshot SET state='BUILDING' WHERE id='${sid}';`, { match: "immutable|append-only|55000|finaliz|BUILDING" });
-    dbExpectError(`UPDATE mdm_delivery.delivery_snapshot_part SET byte_count=0 WHERE snapshot_id='${sid}';`, { match: "immutable|append-only|55000" });
-    dbExpectError(`DELETE FROM mdm_delivery.delivery_snapshot_part WHERE snapshot_id='${sid}';`, { match: "immutable|append-only|55000" });
-    dbExpectError(`UPDATE mdm_delivery.delivery_snapshot_item SET projected_data='{}'::jsonb WHERE snapshot_id='${sid}';`, { match: "immutable|append-only|55000" });
-    dbExpectError(`DELETE FROM mdm_delivery.delivery_snapshot_item WHERE snapshot_id='${sid}';`, { match: "immutable|append-only|55000" });
-    dbExpectError(`INSERT INTO mdm_delivery.delivery_snapshot_part(id,tenant_id,snapshot_id,part_number,item_count,byte_count,sha256,content,created_at) VALUES(gen_random_uuid(),'${STAGING.tenant1}','${sid}',9999,0,0,repeat('0',64),'\\x00'::bytea,now());`, { match: "immutable|append-only|55000|finaliz|BUILDING" });
-    return `READY snapshot: manifest DELETE + state UPDATE rejected; part UPDATE/DELETE/forged-INSERT rejected; item UPDATE/DELETE rejected`;
+    const SQLSTATE_55000 = "ERROR:\\s+55000";
+    dbExpectError(`DELETE FROM mdm_delivery.delivery_snapshot WHERE id='${sid}';`, { sqlstate: SQLSTATE_55000 });
+    dbExpectError(`UPDATE mdm_delivery.delivery_snapshot SET state='BUILDING' WHERE id='${sid}';`, { sqlstate: SQLSTATE_55000 });
+    dbExpectError(`UPDATE mdm_delivery.delivery_snapshot_part SET byte_count=0 WHERE snapshot_id='${sid}';`, { sqlstate: SQLSTATE_55000 });
+    dbExpectError(`DELETE FROM mdm_delivery.delivery_snapshot_part WHERE snapshot_id='${sid}';`, { sqlstate: SQLSTATE_55000 });
+    dbExpectError(`UPDATE mdm_delivery.delivery_snapshot_item SET projected_data='{}'::jsonb WHERE snapshot_id='${sid}';`, { sqlstate: SQLSTATE_55000 });
+    dbExpectError(`DELETE FROM mdm_delivery.delivery_snapshot_item WHERE snapshot_id='${sid}';`, { sqlstate: SQLSTATE_55000 });
+    dbExpectError(`INSERT INTO mdm_delivery.delivery_snapshot_part(id,tenant_id,snapshot_id,part_number,item_count,byte_count,sha256,content,created_at) VALUES(gen_random_uuid(),'${STAGING.tenant1}','${sid}',9999,0,0,repeat('0',64),'\\x00'::bytea,now());`, { sqlstate: SQLSTATE_55000 });
+    return `READY snapshot: all 7 operations (manifest DELETE + state UPDATE; part UPDATE/DELETE/forged-INSERT; item UPDATE/DELETE) rejected with the EXACT SQLSTATE 55000 each`;
   });
 
   // ---------------------------------------------------------------- G9 tenant-2 / cross-consumer isolation
@@ -798,11 +917,225 @@ async function main() {
     // it applies V0001..V0024, seeds a null-projection subscription + READY snapshot, applies
     // V0025, and asserts the upgrade appended a safe latest projection, the old snapshot bytes are
     // unchanged, and the old null-projection snapshot is invisible to app_runtime.
-    const r = spawnSync(process.execPath, [join(ROOT, "tools", "delivery-v0025-upgrade.mjs")], { cwd: ROOT, encoding: "utf8" });
+    const r = spawnSync(process.execPath, [join(ROOT, "tools", "delivery-v0026-upgrade.mjs")], { cwd: ROOT, encoding: "utf8" });
     const out = ((r.stdout ?? "") + (r.stderr ?? "")).trim();
-    if (r.status !== 0) throw new Error(`delivery-v0025-upgrade.mjs FAILED:\n${out.split("\n").slice(-10).join("\n")}`);
+    if (r.status !== 0) throw new Error(`delivery-v0026-upgrade.mjs FAILED:\n${out.split("\n").slice(-10).join("\n")}`);
     const summary = out.split("\n").filter((l) => /upgrade oracle checks passed/.test(l)).pop() ?? out.split("\n").pop();
     return `separate throwaway-postgres populated-upgrade oracle passed — ${summary}`;
+  });
+
+  // ---------------------------------------------------------------- G13 projection/build monotonicity
+  await group(13, "projection/build monotonicity: read-under-lock; generation never inverts projection revision", async () => {
+    const modelVer = publishedModelVersion("supplier");
+    const maxRev = () => Number(dbQuery(`SELECT max(revision) FROM mdm_delivery.delivery_projection WHERE tenant_id='${STAGING.tenant1}' AND subscription_id='${subB}';`));
+    const base = await buildAndFetch(tokens, tokens.consumerB, subB);
+    // Race: hold subB's serial lock; fire build A (issued while r_prev is latest, blocks at the lock);
+    // commit a NEWER projection revision directly; release. A reads the latest projection UNDER the
+    // shared lock and therefore builds the NEWER revision — it can never pin the older one, and its
+    // generation is assigned under the same lock so ordering can never invert.
+    const barrier = openPsqlSession("postgres");
+    const key = buildLockKey(subB);
+    let aPromise;
+    try {
+      await barrier.exec(`BEGIN; SELECT pg_advisory_xact_lock(${key});`);
+      aPromise = api("POST", `/delivery/subscriptions/${subB}/snapshots`, tokens.consumerB, {}, 202).catch((e) => ({ error: e }));
+      await poll("build A blocked on subB serial lock", () => {
+        const b = Number(dbQuery(`SELECT count(*) FROM pg_stat_activity WHERE datname='datapulse' AND state='active' AND wait_event_type='Lock' AND query ILIKE '%build_delivery_snapshot%';`));
+        return b >= 1 ? true : null;
+      });
+      const newRev = maxRev() + 1;
+      dbQuery(`INSERT INTO mdm_delivery.delivery_projection(id,tenant_id,subscription_id,revision,contract_revision,field_allowlist,validated_model_version,created_at,created_by)
+               VALUES(gen_random_uuid(),'${STAGING.tenant1}','${subB}',${newRev},${newRev},'["/legalName"]'::jsonb,${modelVer},now(),'mono-newer-projection');`);
+      await barrier.exec(`COMMIT;`);
+      const aBuilt = await aPromise;
+      if (aBuilt.error) throw new Error(`build A failed after release: ${aBuilt.error.message}`);
+      const aManifest = await poll("A READY", async () => {
+        const m = await api("GET", `/delivery/snapshots/${aBuilt.body.commandId}`, tokens.consumerB, undefined, 200);
+        return m.body.state === "READY" ? m.body : null;
+      });
+      if (aManifest.projectionRevision !== newRev) throw new Error(`build A (issued under the older revision) built proj rev ${aManifest.projectionRevision}, expected the newer ${newRev} (read-under-lock failed)`);
+      const cur = await api("GET", `/delivery/subscriptions/${subB}/snapshots/current`, tokens.consumerB, undefined, 200);
+      if (cur.body.projectionRevision !== newRev) throw new Error(`current is not the newest projection revision: ${cur.body.projectionRevision} != ${newRev}`);
+      const inversion = Number(dbQuery(`SELECT count(*) FROM (
+          SELECT projection_revision, lag(projection_revision) OVER (ORDER BY generation) AS prev
+            FROM mdm_delivery.delivery_snapshot WHERE tenant_id='${STAGING.tenant1}' AND subscription_id='${subB}'
+        ) t WHERE prev IS NOT NULL AND projection_revision < prev;`));
+      if (inversion !== 0) throw new Error(`${inversion} generation/projection inversion(s) on subB (an older projection outranked a newer by generation)`);
+      return `base build rev ${base.projectionRevision}; build A issued under the older revision built the newer revision ${newRev} (read-under-lock); current == ${newRev}; 0 generation/projection inversions across subB snapshots`;
+    } finally {
+      try { await barrier.exec(`ROLLBACK;`, 5000); } catch { /* already committed */ }
+      await barrier.close();
+    }
+  });
+
+  // ---------------------------------------------------------------- G14 legacy WITHDRAW quarantine
+  await group(14, "legacy unauthorized WITHDRAW quarantines the master (absent, not rolled back); inventory surfaces it; only a new publication returns it", async () => {
+    const mq = await ensurePublished(tokens, "supplier", await ingestGolden(tokens, "supplier", `q1-${tag}`, { legalName: `Quar ${tag}`, taxId: uniqueTaxId(), registrationNumber: `REG-Q-${tag}` }), "M_Q");
+    const inv = () => Number(dbQuery(`SET datapulse.tenant_id='${STAGING.tenant1}'; SET datapulse.actor_id='quarantine-check';
+      SELECT count(*) FROM mdm_api.list_delivery_quarantine('${STAGING.tenant1}','quarantine-check') WHERE master_entity_id='${mq.entityId}';`).split(/\s+/).pop());
+    let ids = new Set(parseNdjson(await fetchAllBytes(tokens.consumerA, await buildAndFetch(tokens, tokens.consumerA, subA))).map((i) => i.entityId));
+    if (!ids.has(mq.entityId)) throw new Error("published M_Q missing before the legacy withdraw");
+    // Forge a legacy V0024-style raw WITHDRAW (no authorization evidence), as the DB owner.
+    dbQuery(`INSERT INTO mdm_audit.publication_decision(id,tenant_id,master_entity_id,decision,golden_record_version_id,golden_version,decided_by,reason,decided_at)
+             VALUES(gen_random_uuid(),'${STAGING.tenant1}','${mq.entityId}','WITHDRAW',NULL,NULL,'legacy-withdraw-probe','legacy raw withdraw',now());`);
+    ids = new Set(parseNdjson(await fetchAllBytes(tokens.consumerA, await buildAndFetch(tokens, tokens.consumerA, subA))).map((i) => i.entityId));
+    if (ids.has(mq.entityId)) throw new Error("legacy-withdrawn M_Q is still delivered (illegally rolled back to the prior PUBLISH)");
+    if (!ids.has(m1.entityId)) throw new Error("M1 disappeared while withdrawing M_Q");
+    if (inv() !== 1) throw new Error("quarantine inventory did not surface the legacy-withdrawn M_Q");
+    const auth = Number(dbQuery(`SELECT count(*) FROM mdm_delivery.withdrawal_authorization WHERE tenant_id='${STAGING.tenant1}' AND master_entity_id='${mq.entityId}';`));
+    if (auth !== 0) throw new Error(`authorization was synthesized for the legacy WITHDRAW (${auth})`);
+    // Resolution: a NEW publication (a new version) returns it and clears the quarantine.
+    await ensurePublished(tokens, "supplier", mq, "M_Q-republish");
+    ids = new Set(parseNdjson(await fetchAllBytes(tokens.consumerA, await buildAndFetch(tokens, tokens.consumerA, subA))).map((i) => i.entityId));
+    if (!ids.has(mq.entityId)) throw new Error("re-published M_Q was not returned to the delivered set");
+    if (inv() !== 0) throw new Error("M_Q still in the quarantine inventory after a new publication");
+    return `legacy raw WITHDRAW -> M_Q absent (not rolled back to the prior PUBLISH); quarantine inventory surfaced it; 0 synthesized authorization; a new publication returned M_Q and cleared the quarantine`;
+  });
+
+  // ---------------------------------------------------------------- G15 withdrawal SoD negatives
+  await group(15, "withdrawal SoD negatives: missing origin, missing author-set, quarantined golden, model rollover each fail closed with zero side effects", async () => {
+    // (a1) missing origin (forged published golden with NO origin and NO author-set).
+    const mMiss = randomUUID();
+    const gMiss = randomUUID();
+    dbQuery(`SET datapulse.tenant_id='${STAGING.tenant1}'; SET datapulse.actor_id='forge-sod';
+      INSERT INTO mdm_data.master_entity(id,tenant_id,entity_type,created_at) VALUES('${mMiss}','${STAGING.tenant1}','supplier',now());
+      INSERT INTO mdm_data.golden_record_version(id,tenant_id,master_entity_id,version,schema_version,payload,quality_score,status,calculated_at,published_at,lifecycle_state)
+        VALUES('${gMiss}','${STAGING.tenant1}','${mMiss}',1,1,'{"legalName":"Forge"}'::jsonb,0.9,'published',now(),now(),'published');`);
+    const r1 = await sodNegative("missing origin approve", mMiss, "POST", `/delivery/masters/${mMiss}/withdrawal-approvals`, tokens.reviewer, { approverRole: "data_steward", reason: "sod15: missing origin" }, "no recorded initiator");
+
+    // (a2) missing author-set ONLY (origin present, author set absent).
+    const mNoAuth = randomUUID();
+    const gNoAuth = randomUUID();
+    dbQuery(`SET datapulse.tenant_id='${STAGING.tenant1}'; SET datapulse.actor_id='forge-sod';
+      INSERT INTO mdm_data.master_entity(id,tenant_id,entity_type,created_at) VALUES('${mNoAuth}','${STAGING.tenant1}','supplier',now());
+      INSERT INTO mdm_data.golden_record_version(id,tenant_id,master_entity_id,version,schema_version,payload,quality_score,status,calculated_at,published_at,lifecycle_state)
+        VALUES('${gNoAuth}','${STAGING.tenant1}','${mNoAuth}',1,1,'{"legalName":"Forge"}'::jsonb,0.9,'published',now(),now(),'published');
+      INSERT INTO mdm_audit.golden_version_origin(id,tenant_id,golden_record_version_id,master_entity_id,initiated_by,initiated_via,recorded_at)
+        VALUES(gen_random_uuid(),'${STAGING.tenant1}','${gNoAuth}','${mNoAuth}','sod-someone-else','change-request',now());`);
+    const r2 = await sodNegative("missing author-set approve", mNoAuth, "POST", `/delivery/masters/${mNoAuth}/withdrawal-approvals`, tokens.reviewer, { approverRole: "data_steward", reason: "sod15: missing author set" }, "no recorded author set");
+
+    // (b) quarantined effective golden.
+    const mQg = await ensurePublished(tokens, "supplier", await ingestGolden(tokens, "supplier", `sodq-${tag}`, { legalName: `SodQ ${tag}`, taxId: uniqueTaxId(), registrationNumber: `REG-SQ-${tag}` }), "M_QG");
+    const gid = dbQuery(`SELECT golden_record_version_id FROM mdm_audit.publication_decision WHERE tenant_id='${STAGING.tenant1}' AND master_entity_id='${mQg.entityId}' AND decision='PUBLISH' ORDER BY decision_seq DESC LIMIT 1;`);
+    dbQuery(`INSERT INTO mdm_audit.golden_version_quarantine(tenant_id,golden_record_version_id,reason) VALUES('${STAGING.tenant1}','${gid}','sod test quarantine');`);
+    const r3 = await sodNegative("quarantined golden approve", mQg.entityId, "POST", `/delivery/masters/${mQg.entityId}/withdrawal-approvals`, tokens.reviewer, { approverRole: "data_steward", reason: "sod15: quarantined golden" }, "quarantined pending recalculation");
+
+    // (c) model rollover: a valid approval under model vN no longer qualifies after vN+1 is published.
+    const mR = await ensurePublished(tokens, "supplier", await ingestGolden(tokens, "supplier", `sodr-${tag}`, { legalName: `SodR ${tag}`, taxId: uniqueTaxId(), registrationNumber: `REG-SR-${tag}` }), "M_R");
+    await api("POST", `/delivery/masters/${mR.entityId}/withdrawal-approvals`, tokens.reviewer, { approverRole: "data_steward", reason: "sod15: pre-rollover approve" }, 202);
+    const curMax = Number(publishedModelVersion("supplier"));
+    dbQuery(`INSERT INTO mdm_control.model_version(id,tenant_id,model_id,version,definition,checksum,status,created_at,created_by)
+             SELECT gen_random_uuid(),'${STAGING.tenant1}','supplier',${curMax + 1},definition,repeat('a',64),'published',now(),'sod-rollover'
+               FROM mdm_control.model_version WHERE tenant_id='${STAGING.tenant1}' AND model_id='supplier' AND version=${curMax};`);
+    const r4 = await sodNegative("model-rollover execute (stale vN approval must not count)", mR.entityId, "POST", `/delivery/masters/${mR.entityId}/withdraw`, tokens.executor, { reason: "sod15: post-rollover execute" }, "withdrawal blocked: policy supplierPublication requires 1 qualifying approval\\(s\\), found 0");
+
+    return `${r1}; ${r2}; ${r3}; ${r4}`;
+  });
+
+  // ---------------------------------------------------------------- G16 tenant-2 EQUAL-scope isolation
+  await group(16, "tenant-2 client_credentials with the SAME mdm:consume scope cannot reach tenant-1 delivery", async () => {
+    const t2Claims = decodeJwt(tokens.consumerT2).payload;
+    const scopes = (t2Claims.scope ?? "").split(" ");
+    if (!scopes.includes("mdm:consume")) throw new Error(`tenant-2 consumer token lacks mdm:consume (scope='${t2Claims.scope}') — not an equal-scope proof`);
+    if (t2Claims.tenant_id !== STAGING.tenant2) throw new Error(`tenant-2 consumer token bound to tenant '${t2Claims.tenant_id}', expected ${STAGING.tenant2}`);
+    await verifyRealKeycloakSignature(tokens.consumerT2);
+    // Pre-clean any leftover forge row from an aborted earlier run so stage 1 is deterministic.
+    dbQuery(`DELETE FROM mdm_delivery.delivery_consumer WHERE tenant_id='${STAGING.tenant2}' AND iss='${t2Claims.iss}' AND sub='${t2Claims.sub}' AND created_by='g16-forge';`);
+    try {
+      // Stage 1 — equal scope, unregistered: every consume read/build is denied.
+      const unregList = await api("GET", "/delivery/subscriptions", tokens.consumerT2);
+      if (unregList.status !== 403) throw new Error(`unregistered tenant-2 consumer listed subscriptions: ${unregList.status} (expected 403)`);
+      // Stage 2 — register the SAME identity as an active consumer of ITS OWN tenant (DB owner
+      // forge; there is no tenant-2 delivery-admin in staging). Equal scope + registered:
+      // requests resolve inside tenant-2 and every tenant-1 object stays invisible.
+      dbQuery(`INSERT INTO mdm_delivery.delivery_consumer(id,tenant_id,iss,sub,azp,display_name,active,created_at,created_by)
+               VALUES(gen_random_uuid(),'${STAGING.tenant2}','${t2Claims.iss}','${t2Claims.sub}','${STAGING.consumerT2ClientId}','Tenant2 Consumer',true,now(),'g16-forge')
+               ON CONFLICT DO NOTHING;`);
+      const ownList = await api("GET", "/delivery/subscriptions", tokens.consumerT2, undefined, 200);
+      if ((ownList.body ?? []).length !== 0) throw new Error(`tenant-2 consumer sees ${(ownList.body ?? []).length} subscriptions (expected 0 of its own, none of tenant-1)`);
+      const xSnap = await api("GET", `/delivery/snapshots/${firstManifest.snapshotId}`, tokens.consumerT2);
+      if (xSnap.status !== 404) throw new Error(`tenant-2 consumer read tenant-1 snapshot: ${xSnap.status} (expected 404)`);
+      const xCur = await api("GET", `/delivery/subscriptions/${subA}/snapshots/current`, tokens.consumerT2);
+      if (xCur.status !== 404) throw new Error(`tenant-2 consumer read tenant-1 current: ${xCur.status} (expected 404)`);
+      const xBuild = await api("POST", `/delivery/subscriptions/${subA}/snapshots`, tokens.consumerT2, {});
+      if (xBuild.status !== 404) throw new Error(`tenant-2 consumer BUILT on tenant-1 subscription: ${xBuild.status} (expected 404)`);
+      const xPart = await download(`/snapshots/${firstManifest.snapshotId}/parts/${firstManifest.parts[0].partNumber}`, tokens.consumerT2);
+      if (xPart.status !== 404) throw new Error(`tenant-2 consumer downloaded tenant-1 part: ${xPart.status} (expected 404)`);
+      return `real Keycloak client_credentials token (scope mdm:consume, tenant ${STAGING.tenant2}, RS256-verified): unregistered -> 403; registered in its OWN tenant -> own list empty, tenant-1 snapshot/current/build/part all 404 at EQUAL scope`;
+    } finally {
+      // Restore the pre-run registry state so a re-run's stage-1 (unregistered 403) stays true.
+      dbQuery(`DELETE FROM mdm_delivery.delivery_consumer WHERE tenant_id='${STAGING.tenant2}' AND iss='${t2Claims.iss}' AND sub='${t2Claims.sub}' AND created_by='g16-forge';`);
+    }
+  });
+
+  // ---------------------------------------------------------------- G17 SoD negative: weaker/different withdraw policy
+  await group(17, "SoD negative: withdraw transition with a policy different from the canonical publish policy fails closed", async () => {
+    const et = `sodw-${tag}`;
+    forgePublishedModel(et, sodModel(et,
+      [
+        { event: "publish", from: "draft", to: "published", guards: ["reasonRequired"], approvalPolicy: "pub" },
+        { event: "withdraw", from: "published", to: "withdrawn", guards: ["reasonRequired"], approvalPolicy: "weak" },
+      ],
+      { pub: { requiredRoles: ["data_steward"], minApprovals: 1 }, weak: { requiredRoles: ["data_steward", "data_editor"], minApprovals: 1 } }));
+    const { mid } = forgePublishedMaster(et);
+    const a = await sodNegative("approve under weaker/different withdraw policy", mid, "POST", `/delivery/masters/${mid}/withdrawal-approvals`, tokens.reviewer, { approverRole: "data_steward", reason: "sod17: weaker policy approve" }, "declares a policy different from the publish policy");
+    const e = await sodNegative("execute under weaker/different withdraw policy", mid, "POST", `/delivery/masters/${mid}/withdraw`, tokens.ingest, { reason: "sod17: weaker policy execute" }, "declares a policy different from the publish policy");
+    return `${a}; ${e}`;
+  });
+
+  // ---------------------------------------------------------------- G18 SoD negative: missing publish transition
+  await group(18, "SoD negative: model with NO publish transition fails closed (no policy can be derived)", async () => {
+    const et = `sodm-${tag}`;
+    forgePublishedModel(et, sodModel(et,
+      [{ event: "submit", from: "draft", to: "review", guards: ["reasonRequired"], approvalPolicy: "pub" }],
+      { pub: { requiredRoles: ["data_steward"], minApprovals: 1 } }));
+    const { mid } = forgePublishedMaster(et);
+    const a = await sodNegative("approve with missing publish transition", mid, "POST", `/delivery/masters/${mid}/withdrawal-approvals`, tokens.reviewer, { approverRole: "data_steward", reason: "sod18: missing publish approve" }, "declares no publish transition");
+    const e = await sodNegative("execute with missing publish transition", mid, "POST", `/delivery/masters/${mid}/withdraw`, tokens.ingest, { reason: "sod18: missing publish execute" }, "declares no publish transition");
+    return `${a}; ${e}`;
+  });
+
+  // ---------------------------------------------------------------- G19 SoD negative: duplicate publish transition
+  await group(19, "SoD negative: model with TWO publish transitions fails closed (ambiguous canonical policy)", async () => {
+    const et = `sodd-${tag}`;
+    forgePublishedModel(et, sodModel(et,
+      [
+        { event: "publish", from: "draft", to: "published", guards: ["reasonRequired"], approvalPolicy: "pub" },
+        { event: "republish", from: "withdrawn", to: "published", guards: ["reasonRequired"], approvalPolicy: "pub" },
+      ],
+      { pub: { requiredRoles: ["data_steward"], minApprovals: 1 } }));
+    const { mid } = forgePublishedMaster(et);
+    const a = await sodNegative("approve with duplicate publish transitions", mid, "POST", `/delivery/masters/${mid}/withdrawal-approvals`, tokens.reviewer, { approverRole: "data_steward", reason: "sod19: duplicate publish approve" }, "declares 2 publish transitions \\(must be exactly one\\)");
+    const e = await sodNegative("execute with duplicate publish transitions", mid, "POST", `/delivery/masters/${mid}/withdraw`, tokens.ingest, { reason: "sod19: duplicate publish execute" }, "declares 2 publish transitions \\(must be exactly one\\)");
+    return `${a}; ${e}`;
+  });
+
+  // ---------------------------------------------------------------- G20 SoD negative: override authors as approver
+  await group(20, "SoD negative: immutable override author AND active manual-override holder cannot approve", async () => {
+    // (i) immutable override-author binding (mdm_audit.golden_version_override_author).
+    const m1f = forgePublishedMaster("supplier");
+    dbQuery(`SET datapulse.tenant_id='${STAGING.tenant1}'; SET datapulse.actor_id='sod-forge';
+      INSERT INTO mdm_audit.golden_version_override_author(tenant_id,golden_record_version_id,override_id,author)
+      VALUES('${STAGING.tenant1}','${m1f.gid}',gen_random_uuid(),'${STAGING.reviewerSub}');`);
+    const i = await sodNegative("immutable override author approve", m1f.mid, "POST", `/delivery/masters/${m1f.mid}/withdrawal-approvals`, tokens.reviewer, { approverRole: "data_steward", reason: "sod20: immutable override author" }, "manual-override author cannot approve the withdrawal");
+    // (ii) ACTIVE manual override (mdm_data.manual_override, superseded_at IS NULL).
+    const m2f = forgePublishedMaster("supplier");
+    dbQuery(`SET datapulse.tenant_id='${STAGING.tenant1}'; SET datapulse.actor_id='sod-forge';
+      INSERT INTO mdm_data.manual_override(id,tenant_id,master_entity_id,attribute_path,value,locked_by,reason,locked_at)
+      VALUES(gen_random_uuid(),'${STAGING.tenant1}','${m2f.mid}','/legalName','"locked"'::jsonb,'${STAGING.reviewerSub}','sod20 active override',now());`);
+    const a = await sodNegative("active manual-override holder approve", m2f.mid, "POST", `/delivery/masters/${m2f.mid}/withdrawal-approvals`, tokens.reviewer, { approverRole: "data_steward", reason: "sod20: active override holder" }, "manual-override author cannot approve the withdrawal");
+    return `${i}; ${a}`;
+  });
+
+  // ---------------------------------------------------------------- G21 SoD negative: approver = executor
+  await group(21, "SoD negative: the sole approver cannot execute their own withdrawal (zero side effects)", async () => {
+    const mSelf = await ensurePublished(tokens, "supplier", await ingestGolden(tokens, "supplier", `sodx-${tag}`, { legalName: `SodX ${tag}`, taxId: uniqueTaxId(), registrationNumber: `REG-SX-${tag}` }), "M_SELF");
+    // Reviewer records the ONLY qualifying approval (valid: reviewer is not initiator/author).
+    await api("POST", `/delivery/masters/${mSelf.entityId}/withdrawal-approvals`, tokens.reviewer, { approverRole: "data_steward", reason: "sod21: sole approval" }, 202);
+    // Reviewer then tries to EXECUTE: their own approval must not count -> fail closed, zero deltas.
+    const e = await sodNegative("approver=executor self-execute", mSelf.entityId, "POST", `/delivery/masters/${mSelf.entityId}/withdraw`, tokens.reviewer, { reason: "sod21: self execute" }, "withdrawal blocked: policy supplierPublication requires 1 qualifying approval\\(s\\), found 0");
+    if (latestLedgerDecision(mSelf.entityId) !== "PUBLISH") throw new Error("self-execute changed the ledger latest decision");
+    return `${e}; ledger latest stays PUBLISH (independent-quorum positive path is proven in G4)`;
   });
 
   // ---------------------------------------------------------------- summary
