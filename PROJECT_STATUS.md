@@ -1235,6 +1235,70 @@ Bundle НЕ установлен; обязательная проводка вы
 Статус — **READY FOR REVIEW, не самопринято**: `commit` делает координатор после независимых
 вердиктов; приёмка UX/безопасности/инвариантов — отдельным независимым проходом.
 
+### P3-I3-S1 — V0027 хирургическое закрытие двух runtime-блокеров (READY FOR REVIEW, не самопринято)
+
+Независимая приёмка V0026 (`4ef3df6`): **REJECT ровно по двум runtime-блокерам**. Настоящий проход —
+новая append-only миграция `V0027` поверх `4ef3df6` (V0001..V0026 не редактируются байт-в-байт).
+Продуктовые/архитектурные вопросы не открывались; принятые V0026-инварианты не ослаблены.
+
+1. **BLOCKER 1 — rollover reapproval.** V0025 auto-named unique `(tenant_id, master_entity_id,
+   effective_golden_record_version_id, approved_by)` запрещал тому же eligible-актору записать
+   СВЕЖЕЕ одобрение после model rollover (тупик: мастер больше не отозвать тем же одобряющим).
+   V0027 динамически (через `pg_constraint` по точному набору колонок, имя недетерминированно)
+   дропает её и ставит `withdrawal_approval_actor_golden_model_unique` c дополнительными
+   `model_version + policy` — точная identity `(golden, model_version, policy, actor)` уникальна, но
+   rollover допускает новое одобрение под новой версией модели. Дубликат-предпроверка в
+   `approve_withdrawal` расширена до той же identity. Старые immutable-одобрения не переписываются и
+   не удаляются (это DDL; иммутабельность-триггер срабатывает на строках, не на ALTER TABLE);
+   V0026 stale-инвалидция на execute (`wa.model_version = v_model_version AND wa.policy = v_policy`)
+   оставлена без изменений.
+2. **BLOCKER 2 — ABBA lock order.** `set_projection` брал idem-lock (`begin_idempotent`) ПЕРВЫМ,
+   sub-lock ВТОРЫМ, тогда как `build` — sub-lock первым, idem-lock вторым: одновременные
+   set-projection + build одной подписки с переиспользованным Idempotency-Key могли уйти в deadlock
+   (40P01). V0027 переставляет в `set_projection` sub-lock ПЕРЕД `begin_idempotent` (тот же порядок,
+   что у build). Единый глобальный порядок → дедлок невозможен: проигравший детерминированно получает
+   23505 (409), победитель 202, частичных projection/snapshot/receipt/audit/outbox нет. Семантика
+   idempotency-hash/receipt не тронута → same-command retry, монотонность и projection pinning
+   сохранены. Обе функции — `CREATE OR REPLACE` без смены сигнатуры (гранты/владелец сохранены).
+
+**Distinguishing probes (живые, обе стороны):**
+- G22 rollover reapproval: approve actor A @ model N → publish N+1 → execute со stale-одобрением
+  **403 / 0 side effects** → A re-approve @ N+1 **202** → повтор @ той же golden/model/policy
+  **точный 409 / 0 side effects** → в БД ровно два immutable-одобрения одной golden с
+  `model_version={N,N+1}` → независимый исполнитель withdraw **202** (ledger WITHDRAW + ровно одна
+  authorization).
+- G23 ABBA: одновременные set-projection + build одной подписки с переиспользованным
+  Idempotency-Key — оба порядка старта: **один 202, другой точный 409**, никогда 40P01/500; ровно
+  один receipt; у проигравшего нет ни новой projection-ревизии, ни нового snapshot; разными ключами
+  — оба **202** без deadlock, current — единственный READY-snapshot.
+
+**Evidence hardening (только механическое):**
+- G11: добавлена отсутствующая post-READY forged-INSERT в `delivery_snapshot_item` → точный SQLSTATE
+  55000 (guard_snapshot_child_insert на обеих child-таблицах); теперь 8 операций.
+- Upgrade-оракул (`tools/delivery-v0026-upgrade.mjs`): уникальное имя контейнера
+  (`delivery-upgrade-db-<rand>`; чужой контейнер не удаляется); сидирует СУЩЕСТВУЮЩЕЕ
+  withdrawal-одобрение до V0027 и доказывает — строка не переписана/не удалена (md5 до==после),
+  V0025 actor-unique дропнут, V0027 model/policy-unique в силе, rollover-identity (новый
+  model_version) допускается, exact-duplicate по-прежнему 23505.
+- Harness: все spawned-запросы (G5 buildPromise, G13 aPromise) обязательно `await` в `finally`;
+  добавлен run-level bounded timeout (`DELIVERY_S1_BUDGET_MS`, дефолт 8 мин) с реестром barrier-
+  сессий и `hardKill` — при истечении все сессии убиваются (серверные локи освобождаются), выход ≠0.
+
+**Доказательства (воспроизводимо, локально через Docker):**
+- Чистая установка V0001..V0027 — OK (full-gate DATABASE + container + e2e стеки, и оракул-цепочка).
+- Populated upgrade с СУЩЕСТВУЮЩИМ withdrawal-одобрением — `tools/delivery-v0026-upgrade.mjs`
+  **19/19** (матрица safety 10 + иммутабельный легаси-снапшот + инвентарь легаси-withdraw +
+  4 новые проверки existing-approval/uniqueness-migration).
+- `tools/delivery-s1-acceptance.mjs` (23 живых evidence-группы, +G22/+G23) против staging —
+  **23/23 ДВА раза подряд** на одном уже использованном стенде без reset, с внешним bounded timeout,
+  без зависаний/оставленных процессов/локов.
+- `node tools/quality-gate.mjs` → **14/14**; `node tools/full-gate.mjs` → **ALL QUALITY GATES PASSED
+  (133s)** (policy 14/14, backend build+tests, probes V15 17/17 + V16 4/4, UPGRADE-PROBE 10/10,
+  compose health, E2E PHASE 1 PASSED, mandatory-stage receipts).
+
+Статус — **READY FOR REVIEW, не самопринято**: `commit` делает координатор после независимых
+вердиктов Codd/Hoare; приёмка живого поведения — отдельным независимым проходом.
+
 ## Правило завершения итерации
 
 Итерация получает `DONE` только когда выполнен её exit gate и сохранены

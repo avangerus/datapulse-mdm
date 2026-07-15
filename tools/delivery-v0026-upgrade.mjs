@@ -1,7 +1,8 @@
-// P3-I3-S1 (V0026) — populated migration-upgrade oracle for Consumer Delivery.
+// P3-I3-S1 (V0026 + V0027) — populated migration-upgrade oracle for Consumer Delivery.
 //
-// Proves the V0024 -> V0025 -> V0026 populated upgrade against a throwaway postgres that
-// is SEEDED with V0024-era state, then upgraded. Evidence:
+// Proves the V0024 -> V0025 -> V0026 -> V0027 populated upgrade against a throwaway postgres
+// that is SEEDED with V0024-era state (plus an EXISTING withdrawal approval before V0027),
+// then upgraded. Evidence:
 //
 //   A. Projection-safety upgrade MATRIX (distinguishing evidence #4). For each seeded
 //      V0024 subscription the V0026 upgrade produces exactly one of:
@@ -25,10 +26,13 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const MIG = join(ROOT, "database", "migrations");
-const CN = "delivery-v0026-upgrade-db";
+// Unique per-run container name: two oracles (or a stale one) never collide, and this run's
+// teardown (docker rm -f CN) can only ever remove ITS OWN container, never another's.
+const CN = `delivery-upgrade-db-${randomUUID().slice(0, 8)}`;
 const IMG = "postgres:18.4-alpine3.23";
 const TENANT = "11111111-1111-1111-1111-111111111111";
 const ACTOR = "upgrade-oracle";
@@ -181,7 +185,28 @@ try {
   apply(all.find((f) => /^V0025__/.test(f)));
   process.stdout.write("[apply] V0025\n");
   apply(all.find((f) => /^V0026__/.test(f)));
-  process.stdout.write("[apply] V0026\n\n");
+  process.stdout.write("[apply] V0026\n");
+
+  // (D) An EXISTING withdrawal approval, seeded under the V0026 schema BEFORE V0027, bound to
+  // the already-seeded published master/golden (b…001 / b…002) so its FKs hold. V0027 swaps the
+  // V0025 actor-unique for a model/policy-aware one; this proves the immutable row is neither
+  // rewritten nor deleted by that DDL and that the uniqueness migrated correctly.
+  const seededApproval = "e0000000-0000-0000-0000-000000000001";
+  psql(`INSERT INTO mdm_delivery.withdrawal_approval(
+           id,tenant_id,master_entity_id,effective_golden_record_version_id,effective_version,
+           model_version,policy,approved_by,approver_role,reason,approved_at)
+         VALUES ('${seededApproval}','${TENANT}','${master}','${golden}',1,1,'p','approver-x','data_steward','seed existing approval',now());`);
+  const approvalBefore = psql(`SELECT md5(t::text) FROM (SELECT * FROM mdm_delivery.withdrawal_approval WHERE id='${seededApproval}') t;`);
+  const actorUniqueCols = `ARRAY['approved_by','effective_golden_record_version_id','master_entity_id','tenant_id']`;
+  const modelUniqueCols = `ARRAY['approved_by','effective_golden_record_version_id','master_entity_id','model_version','policy','tenant_id']`;
+  const uniqueCount = (cols) => psql(`SELECT count(*) FROM pg_constraint c
+      WHERE c.conrelid='mdm_delivery.withdrawal_approval'::regclass AND c.contype='u'
+        AND (SELECT array_agg(a.attname::text ORDER BY a.attname) FROM unnest(c.conkey) k(n)
+               JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=k.n) = ${cols}::text[];`);
+  const actorUniqueBefore = uniqueCount(actorUniqueCols);
+
+  apply(all.find((f) => /^V0027__/.test(f)));
+  process.stdout.write("[apply] V0027\n\n");
 
   // (A) matrix assertions
   expectSafe("NULL -> safe deny-all [] + evidence", cases.nullcase, "[]");
@@ -209,6 +234,23 @@ try {
   ok("legacy unauthorized WITHDRAW surfaced by quarantine inventory", quarantined === "1", `inventory rows for master=${quarantined} (expected 1)`);
   const auth = psql(`SELECT count(*) FROM mdm_delivery.withdrawal_authorization WHERE tenant_id='${TENANT}' AND master_entity_id='${master}';`);
   ok("no authorization synthesized for the legacy WITHDRAW", auth === "0", `withdrawal_authorization rows=${auth} (expected 0)`);
+
+  // (D) existing withdrawal approval survived V0027 byte-identical; uniqueness migrated.
+  const approvalAfter = psql(`SELECT md5(t::text) FROM (SELECT * FROM mdm_delivery.withdrawal_approval WHERE id='${seededApproval}') t;`);
+  ok("existing withdrawal approval not rewritten/deleted by V0027", approvalAfter === approvalBefore && approvalAfter !== "", `row md5 before==after (${approvalAfter.slice(0, 12)}…)`);
+  const actorUniqueAfter = uniqueCount(actorUniqueCols);
+  const modelUniqueAfter = uniqueCount(modelUniqueCols);
+  ok("V0025 actor-unique dropped and V0027 model/policy-aware unique in force",
+    actorUniqueBefore === "1" && actorUniqueAfter === "0" && modelUniqueAfter === "1",
+    `actor-unique ${actorUniqueBefore}->${actorUniqueAfter}, model/policy-unique=${modelUniqueAfter}`);
+  // A rollover reapproval identity (same golden+actor, NEW model_version) is now admitted...
+  const rollover = psql(`INSERT INTO mdm_delivery.withdrawal_approval(id,tenant_id,master_entity_id,effective_golden_record_version_id,effective_version,model_version,policy,approved_by,approver_role,reason,approved_at)
+      VALUES (gen_random_uuid(),'${TENANT}','${master}','${golden}',1,2,'p','approver-x','data_steward','rollover reapprove',now()); SELECT 'ok';`);
+  ok("post-rollover fresh approval (new model_version) admitted by the new uniqueness", /ok/.test(rollover), `insert with model_version=2 for the same golden/actor succeeded`);
+  // ...but an exact-identity duplicate (same golden+model_version+policy+actor) is still 23505.
+  const dup = psql(`INSERT INTO mdm_delivery.withdrawal_approval(id,tenant_id,master_entity_id,effective_golden_record_version_id,effective_version,model_version,policy,approved_by,approver_role,reason,approved_at)
+      VALUES (gen_random_uuid(),'${TENANT}','${master}','${golden}',1,1,'p','approver-x','data_steward','exact dup',now());`, { expectFail: true });
+  ok("exact-identity duplicate approval still rejected (23505)", /23505|duplicate key/i.test(dup), `duplicate rejected: ${dup.split("\n").find((l) => /ERROR|duplicate/i.test(l))?.slice(0, 90) ?? dup.slice(0, 90)}`);
 
   const failed = checks.filter((c) => !c.pass);
   process.stdout.write(`\n${checks.length - failed.length}/${checks.length} upgrade oracle checks passed\n`);
