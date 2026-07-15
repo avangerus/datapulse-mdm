@@ -5,6 +5,8 @@ import io.datapulse.persistence.api.DeliveryReadPort;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.Duration;
+import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.List;
@@ -163,6 +165,74 @@ public final class JdbcDeliveryReadPort implements DeliveryReadPort {
         });
     }
 
+    @Override
+    public Optional<DeliveryStatusView> deliveryStatus(TenantId tenantId, UUID subscriptionId) {
+        return db.inTransaction(tenantId, connection -> {
+            var sql = """
+                    SELECT s.id, s.consumer_id, s.entity_type, s.target_freshness_seconds,
+                           li.snapshot_id AS last_installed_snapshot_id,
+                           li.snapshot_generation AS last_installed_generation,
+                           li.acknowledged_at AS last_installed_at,
+                           sn.finalized_at AS snapshot_finalized_at,
+                           la.acknowledged_at AS last_ack_at,
+                           la.outcome AS last_ack_outcome,
+                           fe.error_code AS last_error_code,
+                           fe.error_message AS last_error_message,
+                           fe.acknowledged_at AS last_error_at
+                      FROM mdm_delivery.delivery_subscription s
+                      LEFT JOIN LATERAL (
+                            SELECT a.snapshot_id, a.snapshot_generation, a.acknowledged_at
+                              FROM mdm_delivery.delivery_ack a
+                             WHERE a.subscription_id = s.id AND a.outcome = 'INSTALLED'
+                             ORDER BY a.snapshot_generation DESC LIMIT 1
+                      ) li ON true
+                      LEFT JOIN mdm_delivery.delivery_snapshot sn ON sn.id = li.snapshot_id
+                      LEFT JOIN LATERAL (
+                            SELECT a.acknowledged_at, a.outcome
+                              FROM mdm_delivery.delivery_ack a
+                             WHERE a.subscription_id = s.id
+                             ORDER BY a.acknowledged_at DESC LIMIT 1
+                      ) la ON true
+                      LEFT JOIN LATERAL (
+                            SELECT a.error_code, a.error_message, a.acknowledged_at
+                              FROM mdm_delivery.delivery_ack a
+                             WHERE a.subscription_id = s.id AND a.outcome = 'FAILED'
+                             ORDER BY a.acknowledged_at DESC LIMIT 1
+                      ) fe ON true
+                     WHERE s.id = ?
+                    """;
+            try (var statement = connection.prepareStatement(sql)) {
+                statement.setObject(1, subscriptionId);
+                try (var rs = statement.executeQuery()) {
+                    return rs.next() ? Optional.of(readStatus(rs)) : Optional.<DeliveryStatusView>empty();
+                }
+            }
+        });
+    }
+
+    @Override
+    public List<QuarantineEntryView> listQuarantine(TenantId tenantId, String actorId) {
+        return db.inTransaction(tenantId, actorId, connection -> {
+            var sql = "SELECT master_entity_id, publication_decision_id, decided_by, decided_at"
+                    + " FROM mdm_api.list_delivery_quarantine(?, ?)";
+            try (var statement = connection.prepareStatement(sql)) {
+                statement.setObject(1, tenantId.value());
+                statement.setString(2, actorId);
+                try (var rs = statement.executeQuery()) {
+                    var rows = new ArrayList<QuarantineEntryView>();
+                    while (rs.next()) {
+                        rows.add(new QuarantineEntryView(
+                                rs.getObject("master_entity_id", UUID.class),
+                                rs.getObject("publication_decision_id", UUID.class),
+                                rs.getString("decided_by"),
+                                rs.getObject("decided_at", OffsetDateTime.class).toInstant()));
+                    }
+                    return List.copyOf(rows);
+                }
+            }
+        });
+    }
+
     private static String subscriptionSql(String where) {
         return """
                 SELECT s.id, s.consumer_id, s.entity_type, s.active, s.target_freshness_seconds,
@@ -233,5 +303,46 @@ public final class JdbcDeliveryReadPort implements DeliveryReadPort {
                 rs.getString("entity_type"),
                 rs.getString("media_type"),
                 finalizedAt == null ? null : finalizedAt.toInstant());
+    }
+
+    // never-installed / fresh / stale / failed. FAILED overrides the freshness headline whenever
+    // the MOST RECENT ack of any kind (la) is a FAILED one; lastInstalledGeneration/At (li) is
+    // instead the highest-generation INSTALLED ack ever recorded, which a later, lower-generation
+    // ack (arriving out of order) can never regress — see V0028 record_delivery_ack.
+    private static DeliveryStatusView readStatus(ResultSet rs) throws SQLException {
+        var subscriptionId = rs.getObject("id", UUID.class);
+        var consumerId = rs.getObject("consumer_id", UUID.class);
+        var entityType = rs.getString("entity_type");
+        var targetFreshnessSeconds = rs.getInt("target_freshness_seconds");
+        var lastInstalledSnapshotId = rs.getObject("last_installed_snapshot_id", UUID.class);
+        var lastInstalledGenerationRaw = rs.getObject("last_installed_generation");
+        Long lastInstalledGeneration = lastInstalledGenerationRaw == null
+                ? null : ((Number) lastInstalledGenerationRaw).longValue();
+        var lastInstalledAt = toInstant(rs, "last_installed_at");
+        var snapshotFinalizedAt = toInstant(rs, "snapshot_finalized_at");
+        var lastAckAt = toInstant(rs, "last_ack_at");
+        var lastAckOutcome = rs.getString("last_ack_outcome");
+        var lastErrorCode = rs.getString("last_error_code");
+        var lastErrorMessage = rs.getString("last_error_message");
+        var lastErrorAt = toInstant(rs, "last_error_at");
+
+        String state;
+        Long ageSeconds = null;
+        if (lastInstalledSnapshotId == null) {
+            state = "NEVER_INSTALLED";
+        } else if ("FAILED".equals(lastAckOutcome)) {
+            state = "FAILED";
+        } else {
+            ageSeconds = Duration.between(snapshotFinalizedAt, Instant.now()).getSeconds();
+            state = ageSeconds <= targetFreshnessSeconds ? "FRESH" : "STALE";
+        }
+        return new DeliveryStatusView(subscriptionId, consumerId, entityType, targetFreshnessSeconds, state,
+                lastInstalledSnapshotId, lastInstalledGeneration, lastInstalledAt, snapshotFinalizedAt, ageSeconds,
+                lastAckAt, lastErrorCode, lastErrorMessage, lastErrorAt);
+    }
+
+    private static Instant toInstant(ResultSet rs, String column) throws SQLException {
+        var value = rs.getObject(column, OffsetDateTime.class);
+        return value == null ? null : value.toInstant();
     }
 }

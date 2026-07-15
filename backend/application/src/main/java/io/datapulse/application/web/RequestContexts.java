@@ -52,6 +52,22 @@ public class RequestContexts {
         return roles;
     }
 
+    // Raw OAuth scope membership check (distinct from rolesOf's mdm:steward -> data_steward business
+    // role mapping): used where a controller must branch on capability (e.g. delivery-admin sees any
+    // subscription's status; a plain consumer sees only its own) rather than gate the whole endpoint.
+    public boolean hasScope(Jwt jwt, String scope) {
+        var claimed = jwt.getClaimAsString("scope");
+        if (claimed == null) {
+            return false;
+        }
+        for (var token : claimed.split(" ")) {
+            if (token.equals(scope)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public CommandContext commandContext(Jwt jwt, UUID correlationId) {
         return new CommandContext(
                 tenantOf(jwt),

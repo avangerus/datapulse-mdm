@@ -48,6 +48,7 @@ public class DeliveryController {
     // Canonical one-segment JSON Pointer = "/" + model id. Hyphen and internal camelCase allowed;
     // underscore, uppercase-first and nested pointers rejected identically in DB/HTTP/OpenAPI.
     private static final String FIELD_POINTER = "^/[a-z][a-zA-Z0-9-]{1,62}$";
+    private static final String ACK_OUTCOME = "^(INSTALLED|FAILED)$";
 
     private final DeliveryService delivery;
     private final DeliveryReadPort reads;
@@ -232,6 +233,57 @@ public class DeliveryController {
                 .body(part.content());
     }
 
+    // Consumer-reported install outcome for one immutable snapshot. INSTALLED must be sent only
+    // after the consumer's own local atomic replace has committed; FAILED reports an install error.
+    // Authority is the SAME verified (iss, sub) identity as every other consume-contour endpoint:
+    // resolveConsumer rejects an unregistered/inactive caller (covers a delivery-admin token, which
+    // never carries mdm:consume in the first place) 403; cross-tenant/cross-consumer ownership of
+    // the snapshot itself is then decided by the database (42501 -> 403), never by a pre-check that
+    // would leak a 404 for an authority violation.
+    @PostMapping("/snapshots/{snapshotId}/ack")
+    @PreAuthorize("hasAuthority('SCOPE_mdm:consume')")
+    public ResponseEntity<AcceptedCommand> acknowledgeSnapshot(
+            @AuthenticationPrincipal Jwt jwt,
+            @RequestHeader("Idempotency-Key") UUID idempotencyKey,
+            @RequestHeader("X-Correlation-Id") UUID correlationId,
+            @PathVariable UUID snapshotId,
+            @Valid @RequestBody AcknowledgeSnapshotBody body
+    ) {
+        var tenant = requestContexts.tenantOf(jwt);
+        resolveConsumer(jwt, tenant);
+        var context = requestContexts.commandContext(jwt, correlationId);
+        var id = delivery.acknowledgeSnapshot(context, idempotencyKey, snapshotId, body.outcome(), body.errorCode(), body.errorMessage());
+        return ResponseEntity.accepted().body(new AcceptedCommand(id, "accepted"));
+    }
+
+    // Delivery health for one subscription: last acknowledgement, installed-snapshot freshness/age
+    // and last error. The tenant-bound delivery-admin may read ANY subscription's status; a plain
+    // consumer may read only its own (same ownership check as every other consume-contour read).
+    // Side-effect-free.
+    @GetMapping("/subscriptions/{subscriptionId}/status")
+    @PreAuthorize("hasAnyAuthority('SCOPE_mdm:delivery-admin', 'SCOPE_mdm:consume')")
+    public DeliveryStatusResponse subscriptionStatus(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID subscriptionId) {
+        var tenant = requestContexts.tenantOf(jwt);
+        if (!requestContexts.hasScope(jwt, "mdm:delivery-admin")) {
+            var consumerId = resolveConsumer(jwt, tenant);
+            reads.subscriptionForConsumer(tenant, consumerId, subscriptionId)
+                    .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Subscription not found for this consumer"));
+        }
+        var status = reads.deliveryStatus(tenant, subscriptionId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Subscription not found"));
+        return toStatus(status);
+    }
+
+    // Masters whose true latest publication decision is an unauthorized/legacy WITHDRAW (absent
+    // from delivery; V0026 mdm_api.list_delivery_quarantine). Tenant-bound delivery-admin only —
+    // mdm:consume alone gets no admin inventory. Side-effect-free.
+    @GetMapping("/quarantine")
+    @PreAuthorize("hasAuthority('SCOPE_mdm:delivery-admin')")
+    public List<QuarantineEntryResponse> quarantine(@AuthenticationPrincipal Jwt jwt) {
+        var tenant = requestContexts.tenantOf(jwt);
+        return reads.listQuarantine(tenant, jwt.getSubject()).stream().map(DeliveryController::toQuarantineEntry).toList();
+    }
+
     // --------------------------------------------------------------- helpers
 
     private UUID resolveConsumer(Jwt jwt, TenantId tenant) {
@@ -263,6 +315,17 @@ public class DeliveryController {
     private static SubscriptionResponse toSubscription(DeliveryReadPort.SubscriptionView v) {
         return new SubscriptionResponse(v.subscriptionId(), v.consumerId(), v.entityType(), v.active(),
                 v.targetFreshnessSeconds(), v.projectionRevision(), v.contractRevision());
+    }
+
+    private static DeliveryStatusResponse toStatus(DeliveryReadPort.DeliveryStatusView v) {
+        return new DeliveryStatusResponse(v.subscriptionId(), v.consumerId(), v.entityType(), v.targetFreshnessSeconds(), v.state(),
+                v.lastInstalledSnapshotId(), v.lastInstalledGeneration(), v.lastInstalledAt(),
+                v.snapshotFinalizedAt(), v.ageSeconds(), v.lastAckAt(),
+                v.lastErrorCode(), v.lastErrorMessage(), v.lastErrorAt());
+    }
+
+    private static QuarantineEntryResponse toQuarantineEntry(DeliveryReadPort.QuarantineEntryView v) {
+        return new QuarantineEntryResponse(v.masterEntityId(), v.publicationDecisionId(), v.decidedBy(), v.decidedAt());
     }
 
     // ---------------------------------------------------------------- bodies
@@ -304,6 +367,13 @@ public class DeliveryController {
     ) {
     }
 
+    public record AcknowledgeSnapshotBody(
+            @NotBlank @Pattern(regexp = ACK_OUTCOME) String outcome,
+            @Size(min = 1, max = 128) String errorCode,
+            @Size(max = 2000) String errorMessage
+    ) {
+    }
+
     // -------------------------------------------------------------- responses
 
     @JsonInclude(JsonInclude.Include.NON_NULL)
@@ -328,5 +398,18 @@ public class DeliveryController {
             int projectionRevision, int contractRevision, String entityType, String mediaType,
             Instant finalizedAt, List<PartInfo> parts
     ) {
+    }
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public record DeliveryStatusResponse(
+            UUID subscriptionId, UUID consumerId, String entityType, int targetFreshnessSeconds, String state,
+            UUID lastInstalledSnapshotId, Long lastInstalledGeneration, Instant lastInstalledAt,
+            Instant snapshotFinalizedAt, Long ageSeconds, Instant lastAckAt,
+            String lastErrorCode, String lastErrorMessage, Instant lastErrorAt
+    ) {
+    }
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public record QuarantineEntryResponse(UUID masterEntityId, UUID publicationDecisionId, String decidedBy, Instant decidedAt) {
     }
 }

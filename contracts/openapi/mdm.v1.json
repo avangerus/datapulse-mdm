@@ -144,6 +144,42 @@
         }
       }
     },
+    "/delivery/snapshots/{snapshotId}/ack": {
+      "post": {
+        "operationId": "acknowledgeDeliverySnapshot",
+        "description": "Consumer-reported install outcome for one immutable snapshot: INSTALLED (send only after the consumer's own local atomic replace has committed) or FAILED (with an error code). Append-only; a stale (older-generation) INSTALLED acknowledgement never regresses the subscription's recorded latest-installed state. Authority is the caller's verified (iss, sub) consumer identity that owns the snapshot's subscription; cross-tenant, cross-consumer and a delivery-admin-as-consumer caller are each forbidden.",
+        "security": [{ "oidc": ["mdm:consume"] }],
+        "parameters": [{ "name": "snapshotId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } }, { "$ref": "#/components/parameters/IdempotencyKey" }, { "$ref": "#/components/parameters/CorrelationId" }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AcknowledgeDeliverySnapshot" } } } },
+        "responses": {
+          "202": { "description": "Acknowledgement recorded", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AcceptedCommand" } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      }
+    },
+    "/delivery/subscriptions/{subscriptionId}/status": {
+      "get": {
+        "operationId": "getDeliverySubscriptionStatus",
+        "description": "Delivery health for one subscription: the last acknowledgement, the currently-installed snapshot's freshness/age against the subscription's target, and the last reported error. Readable by the tenant-bound delivery-admin for any subscription in its tenant, or by the owning consumer for its own subscription. Side-effect-free.",
+        "security": [{ "oidc": ["mdm:delivery-admin"] }, { "oidc": ["mdm:consume"] }],
+        "parameters": [{ "name": "subscriptionId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } }],
+        "responses": {
+          "200": { "description": "Delivery status", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/DeliveryStatus" } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      }
+    },
+    "/delivery/quarantine": {
+      "get": {
+        "operationId": "listDeliveryQuarantine",
+        "description": "Masters whose true latest publication decision is a WITHDRAW lacking authorization evidence (legacy or otherwise unauthorized): absent from delivery, awaiting a new authorized withdraw or a new publish. Tenant-bound delivery-admin only. Side-effect-free.",
+        "security": [{ "oidc": ["mdm:delivery-admin"] }],
+        "responses": {
+          "200": { "description": "Quarantined masters", "content": { "application/json": { "schema": { "type": "array", "items": { "$ref": "#/components/schemas/DeliveryQuarantineEntry" } } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      }
+    },
     "/source-records": {
       "post": {
         "operationId": "appendSourceRecord",
@@ -1251,6 +1287,9 @@
       "DeliverySnapshotPart": { "type": "object", "required": ["partNumber", "itemCount", "byteCount", "sha256"], "properties": { "partNumber": { "type": "integer" }, "itemCount": { "type": "integer" }, "byteCount": { "type": "integer" }, "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" } } },
       "DeliverySnapshotItem": { "type": "object", "additionalProperties": false, "description": "One line of a snapshot NDJSON part. Every field is present on every line; unknown fields never appear. 'data' contains only the projected (allowlisted) attributes and is {} for a deny-all projection.", "required": ["entityId", "goldenVersion", "schemaVersion", "publishedAt", "projectionRevision", "contractRevision", "data"], "properties": { "entityId": { "$ref": "#/components/schemas/Uuid" }, "goldenVersion": { "type": "integer" }, "schemaVersion": { "type": "integer" }, "publishedAt": { "type": "string", "format": "date-time" }, "projectionRevision": { "type": "integer" }, "contractRevision": { "type": "integer" }, "data": { "type": "object", "additionalProperties": true } } },
       "DeliverySnapshotManifest": { "type": "object", "description": "A consumer only ever observes a READY snapshot. Every field below is present on a READY manifest.", "required": ["snapshotId", "subscriptionId", "state", "generation", "cutAt", "itemCount", "partCount", "byteCount", "streamSha256", "projectionRevision", "contractRevision", "entityType", "mediaType", "finalizedAt", "parts"], "properties": { "snapshotId": { "$ref": "#/components/schemas/Uuid" }, "subscriptionId": { "$ref": "#/components/schemas/Uuid" }, "state": { "type": "string", "enum": ["READY"] }, "generation": { "type": "integer" }, "cutAt": { "type": "string", "format": "date-time" }, "itemCount": { "type": "integer" }, "partCount": { "type": "integer" }, "byteCount": { "type": "integer" }, "streamSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" }, "projectionRevision": { "type": "integer" }, "contractRevision": { "type": "integer" }, "entityType": { "$ref": "#/components/schemas/Identifier" }, "mediaType": { "type": "string" }, "finalizedAt": { "type": "string", "format": "date-time" }, "parts": { "type": "array", "items": { "$ref": "#/components/schemas/DeliverySnapshotPart" } } } },
+      "AcknowledgeDeliverySnapshot": { "type": "object", "additionalProperties": false, "required": ["outcome"], "properties": { "outcome": { "type": "string", "enum": ["INSTALLED", "FAILED"] }, "errorCode": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Required when outcome is FAILED; must be absent when outcome is INSTALLED." }, "errorMessage": { "type": "string", "maxLength": 2000 } } },
+      "DeliveryStatus": { "type": "object", "description": "state is one of NEVER_INSTALLED / FRESH / STALE / FAILED: FRESH/STALE is derived from the currently-installed snapshot's own finalizedAt (cut/finalize time) against targetFreshnessSeconds; FAILED overrides that headline whenever the most recent acknowledgement of any kind is a FAILED one.", "required": ["subscriptionId", "consumerId", "entityType", "targetFreshnessSeconds", "state"], "properties": { "subscriptionId": { "$ref": "#/components/schemas/Uuid" }, "consumerId": { "$ref": "#/components/schemas/Uuid" }, "entityType": { "$ref": "#/components/schemas/Identifier" }, "targetFreshnessSeconds": { "type": "integer" }, "state": { "type": "string", "enum": ["NEVER_INSTALLED", "FRESH", "STALE", "FAILED"] }, "lastInstalledSnapshotId": { "$ref": "#/components/schemas/Uuid" }, "lastInstalledGeneration": { "type": "integer" }, "lastInstalledAt": { "type": "string", "format": "date-time" }, "snapshotFinalizedAt": { "type": "string", "format": "date-time" }, "ageSeconds": { "type": "integer" }, "lastAckAt": { "type": "string", "format": "date-time" }, "lastErrorCode": { "type": "string" }, "lastErrorMessage": { "type": "string" }, "lastErrorAt": { "type": "string", "format": "date-time" } } },
+      "DeliveryQuarantineEntry": { "type": "object", "required": ["masterEntityId", "publicationDecisionId", "decidedBy", "decidedAt"], "properties": { "masterEntityId": { "$ref": "#/components/schemas/Uuid" }, "publicationDecisionId": { "$ref": "#/components/schemas/Uuid" }, "decidedBy": { "type": "string" }, "decidedAt": { "type": "string", "format": "date-time" } } },
       "Uuid": { "type": "string", "format": "uuid" },
       "Identifier": { "type": "string", "pattern": "^[a-z][a-z0-9-]{1,62}$" },
       "SourceFactPayload": {
