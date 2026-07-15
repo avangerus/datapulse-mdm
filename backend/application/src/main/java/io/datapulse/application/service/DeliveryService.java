@@ -49,7 +49,8 @@ public class DeliveryService {
         payload.put("consumerId", consumerId);
         payload.put("entityType", entityType);
         putIfPresent(payload, "targetFreshnessSeconds", targetFreshnessSeconds);
-        putIfPresent(payload, "fieldAllowlist", fieldAllowlist);
+        // fieldAllowlist is required (an empty list means deny-all); it is never omitted.
+        payload.put("fieldAllowlist", fieldAllowlist);
         return gateway.execute(new CommandGateway.Command(context, "register-subscription", "delivery-subscription",
                 consumerId, "delivery-subscription.registered.v1", idempotencyKey, 0, "register subscription", payload));
     }
@@ -57,25 +58,33 @@ public class DeliveryService {
     public UUID setProjection(CommandContext context, UUID idempotencyKey, UUID subscriptionId, List<String> fieldAllowlist, Integer contractRevision) {
         var payload = new HashMap<String, Object>();
         payload.put("subscriptionId", subscriptionId);
-        putIfPresent(payload, "fieldAllowlist", fieldAllowlist);
+        payload.put("fieldAllowlist", fieldAllowlist);
         putIfPresent(payload, "contractRevision", contractRevision);
         return gateway.execute(new CommandGateway.Command(context, "set-projection", "delivery-subscription",
                 subscriptionId, "delivery-projection.revised.v1", idempotencyKey, 0, "set projection", payload));
     }
 
-    public UUID withdrawMaster(CommandContext context, UUID idempotencyKey, UUID masterEntityId, String reason) {
+    public UUID approveWithdrawal(CommandContext context, UUID idempotencyKey, UUID masterEntityId, String approverRole, String reason) {
+        var payload = new HashMap<String, Object>();
+        payload.put("masterEntityId", masterEntityId);
+        payload.put("approverRole", approverRole);
+        payload.put("reason", reason);
+        return gateway.execute(new CommandGateway.Command(context, "approve-withdrawal", "master-entity",
+                masterEntityId, "delivery-withdrawal.approved.v1", idempotencyKey, 0, reason, payload));
+    }
+
+    public UUID executeWithdrawal(CommandContext context, UUID idempotencyKey, UUID masterEntityId, String reason) {
         var payload = new HashMap<String, Object>();
         payload.put("masterEntityId", masterEntityId);
         payload.put("reason", reason);
-        return gateway.execute(new CommandGateway.Command(context, "withdraw-master", "master-entity",
+        return gateway.execute(new CommandGateway.Command(context, "execute-withdrawal", "master-entity",
                 masterEntityId, "master.withdrawn.v1", idempotencyKey, 0, reason, payload));
     }
 
-    public UUID buildSnapshot(CommandContext context, UUID idempotencyKey, UUID consumerId, UUID subscriptionId, Integer pageSize) {
+    public UUID buildSnapshot(CommandContext context, UUID idempotencyKey, UUID consumerId, UUID subscriptionId) {
         var payload = new HashMap<String, Object>();
         payload.put("consumerId", consumerId);
         payload.put("subscriptionId", subscriptionId);
-        putIfPresent(payload, "pageSize", pageSize);
         return gateway.execute(new CommandGateway.Command(context, "build-delivery-snapshot", "delivery-snapshot",
                 subscriptionId, "delivery-snapshot.built.v1", idempotencyKey, 0, "build consumer snapshot", payload));
     }

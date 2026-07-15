@@ -7,11 +7,13 @@ import io.datapulse.persistence.api.DeliveryReadPort;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Size;
 import java.net.URI;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -121,6 +123,23 @@ public class DeliveryController {
 
     // ------------------------------------------------------------ publication
 
+    // Record one qualifying approval for a withdrawal. The DB enforces model-versioned
+    // policy + SoD quorum; delivery-admin/consumer tokens lack mdm:steward and cannot reach here.
+    @PostMapping("/masters/{masterEntityId}/withdrawal-approvals")
+    @PreAuthorize("hasAuthority('SCOPE_mdm:steward')")
+    public ResponseEntity<AcceptedCommand> approveWithdrawal(
+            @AuthenticationPrincipal Jwt jwt,
+            @RequestHeader("Idempotency-Key") UUID idempotencyKey,
+            @RequestHeader("X-Correlation-Id") UUID correlationId,
+            @PathVariable UUID masterEntityId,
+            @Valid @RequestBody WithdrawalApprovalBody body
+    ) {
+        var context = requestContexts.commandContext(jwt, correlationId);
+        var id = delivery.approveWithdrawal(context, idempotencyKey, masterEntityId, body.approverRole(), body.reason());
+        return ResponseEntity.accepted().body(new AcceptedCommand(id, "accepted"));
+    }
+
+    // Execute the withdrawal; the DB rejects it unless a qualifying quorum already exists.
     @PostMapping("/masters/{masterEntityId}/withdraw")
     @PreAuthorize("hasAuthority('SCOPE_mdm:steward')")
     public ResponseEntity<AcceptedCommand> withdrawMaster(
@@ -131,7 +150,7 @@ public class DeliveryController {
             @Valid @RequestBody ReasonBody body
     ) {
         var context = requestContexts.commandContext(jwt, correlationId);
-        var id = delivery.withdrawMaster(context, idempotencyKey, masterEntityId, body.reason());
+        var id = delivery.executeWithdrawal(context, idempotencyKey, masterEntityId, body.reason());
         return ResponseEntity.accepted().body(new AcceptedCommand(id, "accepted"));
     }
 
@@ -152,15 +171,22 @@ public class DeliveryController {
             @RequestHeader("Idempotency-Key") UUID idempotencyKey,
             @RequestHeader("X-Correlation-Id") UUID correlationId,
             @PathVariable UUID subscriptionId,
-            @Valid @RequestBody(required = false) BuildSnapshotBody body
+            @RequestBody(required = false) Map<String, Object> body
     ) {
+        // Snapshot framing (part count, part size) is server-owned. The request body carries no
+        // parameters; any property (notably a caller-supplied page size) is rejected so the caller
+        // can never influence framing. A typed empty record cannot enforce this because Spring Boot
+        // disables FAIL_ON_UNKNOWN_PROPERTIES globally, so unknown fields would be silently dropped.
+        if (body != null && !body.isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
+                    "Snapshot framing is server-owned; the request body accepts no parameters");
+        }
         var tenant = requestContexts.tenantOf(jwt);
         var consumerId = resolveConsumer(jwt, tenant);
         reads.subscriptionForConsumer(tenant, consumerId, subscriptionId)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Subscription not found for this consumer"));
         var context = requestContexts.commandContext(jwt, correlationId);
-        var pageSize = body == null ? null : body.pageSize();
-        var snapshotId = delivery.buildSnapshot(context, idempotencyKey, consumerId, subscriptionId, pageSize);
+        var snapshotId = delivery.buildSnapshot(context, idempotencyKey, consumerId, subscriptionId);
         return ResponseEntity.accepted()
                 .location(URI.create("/api/v1/delivery/snapshots/" + snapshotId))
                 .body(new AcceptedCommand(snapshotId, "accepted"));
@@ -256,12 +282,12 @@ public class DeliveryController {
     public record RegisterSubscriptionBody(
             @NotBlank @Pattern(regexp = ENTITY_TYPE) String entityType,
             @Min(1) Integer targetFreshnessSeconds,
-            List<@NotBlank @Size(max = 255) String> fieldAllowlist
+            @NotNull List<@NotBlank @Size(max = 255) String> fieldAllowlist
     ) {
     }
 
     public record SetProjectionBody(
-            List<@NotBlank @Size(max = 255) String> fieldAllowlist,
+            @NotNull List<@NotBlank @Size(max = 255) String> fieldAllowlist,
             @Min(1) Integer contractRevision
     ) {
     }
@@ -269,7 +295,10 @@ public class DeliveryController {
     public record ReasonBody(@NotBlank @Size(min = 3, max = 2000) String reason) {
     }
 
-    public record BuildSnapshotBody(@Min(1) Integer pageSize) {
+    public record WithdrawalApprovalBody(
+            @NotBlank @Size(max = 128) String approverRole,
+            @NotBlank @Size(min = 3, max = 2000) String reason
+    ) {
     }
 
     // -------------------------------------------------------------- responses

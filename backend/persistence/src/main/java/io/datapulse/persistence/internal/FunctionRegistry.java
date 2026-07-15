@@ -195,7 +195,11 @@ public final class FunctionRegistry {
                     new SqlParam("p_reason", Kind.TEXT))),
             // Consumer Delivery (V0024): publication withdrawal + consumer/subscription/projection
             // registry + consistent-cut snapshot build. All postgres-owned SECURITY DEFINER.
-            Map.entry("withdraw-master", binding("mdm_api.withdraw_master",
+            Map.entry("approve-withdrawal", binding("mdm_api.approve_withdrawal",
+                    new SqlParam("p_master_entity_id", Kind.UUID),
+                    new SqlParam("p_approver_role", Kind.TEXT),
+                    new SqlParam("p_reason", Kind.TEXT))),
+            Map.entry("execute-withdrawal", binding("mdm_api.execute_withdrawal",
                     new SqlParam("p_master_entity_id", Kind.UUID),
                     new SqlParam("p_reason", Kind.TEXT))),
             Map.entry("register-consumer", binding("mdm_api.register_consumer",
@@ -219,8 +223,7 @@ public final class FunctionRegistry {
                     new SqlParam("p_contract_revision", Kind.INTEGER))),
             Map.entry("build-delivery-snapshot", binding("mdm_api.build_delivery_snapshot",
                     new SqlParam("p_consumer_id", Kind.UUID),
-                    new SqlParam("p_subscription_id", Kind.UUID),
-                    new SqlParam("p_page_size", Kind.INTEGER)))
+                    new SqlParam("p_subscription_id", Kind.UUID)))
     );
 
     private FunctionRegistry() {

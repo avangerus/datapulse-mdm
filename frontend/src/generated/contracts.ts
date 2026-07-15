@@ -5,6 +5,7 @@ export const operations = {
   "appendSourceRecordsBulk": { method: "POST", path: "/source-records/bulk" },
   "approveChangeRequest": { method: "POST", path: "/change-requests/{changeRequestId}/approve" },
   "approveEntityLifecycle": { method: "POST", path: "/entities/{entityType}/{entityId}/approvals" },
+  "approveMasterWithdrawal": { method: "POST", path: "/delivery/masters/{masterEntityId}/withdrawal-approvals" },
   "buildDeliverySnapshot": { method: "POST", path: "/delivery/subscriptions/{subscriptionId}/snapshots" },
   "closeIngestionBatch": { method: "POST", path: "/ingestion-batches/{batchId}/close" },
   "createChangeRequest": { method: "POST", path: "/entities/{entityId}/change-requests" },
