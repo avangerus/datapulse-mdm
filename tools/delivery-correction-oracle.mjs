@@ -11,18 +11,15 @@
 //      call is SQLSTATE 42501 and writes no ack.
 //   B. CORRECT AUDIT FACT — PRE: the ack's audit_event is actor_type='user'. POST: 'service'
 //      (an OAuth client_credentials service account), tied to the canonical consumerId.
-//   C. GENERATION-AWARE STATUS — acks INSTALLED gen171 then a later FAILED gen2. PRE (most-recent-
-//      by-wall-clock lateral): headline ack is the FAILED -> state would be FAILED. POST (effective
-//      = max snapshot_generation lateral): headline ack is the INSTALLED gen171 -> state stays
-//      installed; the FAILED of the lower generation is history only.
-//   E. CONSUMER REPLICA MONOTONICITY — a local install of a LOWER generation. PRE (no guard): the
-//      singleton replica_meta is overwritten to the lower generation. POST (the reference consumer's
-//      FOR UPDATE lock + monotonicity guard): the install is refused (55000) and meta stays higher.
 //
-// D (reference-consumer manifest binding) is a pure client-side check; it is proven LIVE and
-// genuinely-distinguishing by delivery-s2-acceptance.mjs G12 (a snapshot of a different subscription
-// than requested is REJECTED before any download; replica+meta byte-identical, no ack), so it is not
-// re-implemented here. E is ALSO proven live by G13; this oracle adds its self-contained differential.
+// Scope: this oracle asserts ONLY the two defects whose RED/GREEN differential runs the REAL shipped
+// artifact — the mdm_api.record_delivery_ack DB function — on a throwaway V0028-vs-V0029 database.
+// C (generation-aware status) and E (consumer replica monotonicity) are deliberately NOT re-asserted
+// here: a raw-SQL status lateral or a hand-copied guard block would exercise a COPY of the logic, not
+// the shipped artifact, so their RED/GREEN would not be authoritative. C and E are proven LIVE, on
+// the real artifacts, by delivery-s2-acceptance.mjs — G11 (the real HTTP status endpoint over the
+// real JdbcDeliveryReadPort effective-generation query) and G13 (the real reference consumer's
+// install-transaction monotonicity guard). D (manifest binding) is likewise proven live by G12.
 //
 // Exit 0 iff every RED probe was RED and every GREEN probe GREEN. Usage: node tools/delivery-correction-oracle.mjs
 import { readFileSync, readdirSync } from "node:fs";
@@ -108,23 +105,6 @@ try {
   const auditActorOld = psql(`SELECT actor_type FROM mdm_audit.audit_event WHERE tenant_id='${TENANT}' AND action='delivery-ack.recorded' ORDER BY occurred_at DESC LIMIT 1;`);
   expect("B: ack audit_event actor_type is 'user' (wrong for a service account)", "RED-pre", auditActorOld, "user");
 
-  // ===== C (RED): seed INSTALLED gen171 (earlier) then FAILED gen2 (later). The OLD status lateral
-  // (most recent by acknowledged_at) picks the FAILED -> headline would be FAILED. =====
-  psql(`
-    INSERT INTO mdm_delivery.delivery_ack(id,tenant_id,consumer_id,subscription_id,snapshot_id,snapshot_generation,outcome,error_code,error_message,acknowledged_at)
-      VALUES ('${randomUUID()}','${TENANT}','${consumerA}','${sub}','${snap}',171,'INSTALLED',NULL,NULL, now() - interval '10 min'),
-             ('${randomUUID()}','${TENANT}','${consumerA}','${sub}','${snap}',2,'FAILED','OLD','older-gen failure', now());`);
-  const oldLateral = psql(`SELECT outcome FROM mdm_delivery.delivery_ack WHERE subscription_id='${sub}' ORDER BY acknowledged_at DESC LIMIT 1;`);
-  expect("C: most-recent-by-wall-clock lateral yields a FAILED headline for a stale FAILED", "RED-pre", oldLateral, "FAILED");
-
-  // ===== E (RED): a consumer replica install of a LOWER generation with NO guard overwrites meta. =====
-  psql(`
-    CREATE TABLE replica_meta (singleton boolean PRIMARY KEY DEFAULT true, subscription_id uuid, snapshot_id uuid, generation bigint, entity_type text);
-    INSERT INTO replica_meta(singleton, subscription_id, snapshot_id, generation, entity_type) VALUES (true,'${sub}','${snap}',171,'supplier');`);
-  psql(`BEGIN; UPDATE replica_meta SET generation=2, snapshot_id='${snap}' WHERE singleton; COMMIT;`);
-  const metaNoGuard = psql(`SELECT generation FROM replica_meta WHERE singleton;`);
-  expect("E: an unguarded install regresses the replica to a LOWER generation", "RED-pre", metaNoGuard, "2");
-
   // ---------------------------------------------------------------- apply the correction
   apply(all.find((f) => /^V0029__/.test(f)));
   process.stdout.write("\n[apply] V0029 (correction)\n");
@@ -143,32 +123,11 @@ try {
   const auditNew = psql(`SELECT actor_type || '|' || coalesce(details->>'consumerId','no-consumerId') FROM mdm_audit.audit_event WHERE tenant_id='${TENANT}' AND action='delivery-ack.recorded' AND (details->>'ackId')='${legitAckId}';`);
   expect("B: corrected ack audit_event is actor_type='service' linked to the canonical consumer", "GREEN-post", auditNew, `service|${consumerA}`);
 
-  // ===== C (GREEN): the NEW effective lateral (max snapshot_generation) picks the INSTALLED gen171,
-  // so a stale FAILED gen2 does NOT become the headline. =====
-  const newLateral = psql(`SELECT outcome || '|' || snapshot_generation FROM mdm_delivery.delivery_ack WHERE subscription_id='${sub}' AND snapshot_generation IN (171,2) ORDER BY snapshot_generation DESC, acknowledged_at DESC, id DESC LIMIT 1;`);
-  expect("C: effective-by-generation lateral yields the INSTALLED gen171 headline (stale FAILED is history)", "GREEN-post", newLateral, "INSTALLED|171");
-
-  // ===== E (GREEN): the reference consumer's monotonicity guard refuses a lower-generation install
-  // and leaves meta at the higher generation. =====
-  psql(`UPDATE replica_meta SET generation=171 WHERE singleton;`);
-  const guard = `DO $guard$
-DECLARE cur RECORD;
-BEGIN
-  SELECT subscription_id, snapshot_id, generation, entity_type INTO cur FROM replica_meta WHERE singleton FOR UPDATE;
-  IF cur.generation IS NOT NULL AND 2 < cur.generation THEN
-    RAISE EXCEPTION 'replica-guard: generation monotonicity refused (incoming 2 < installed %)', cur.generation USING ERRCODE = '55000';
-  END IF;
-END $guard$;`;
-  const guardCause = psql(`BEGIN; ${guard} UPDATE replica_meta SET generation=2 WHERE singleton; COMMIT;`, { expectFail: true });
-  const metaGuarded = psql(`SELECT generation FROM replica_meta WHERE singleton;`);
-  expect("E: the monotonicity guard refuses a lower-generation install (55000)", "GREEN-post", /55000/.test(guardCause) && /replica-guard/.test(guardCause), true);
-  expect("E: guarded meta stays at the higher generation", "GREEN-post", metaGuarded, "171");
-
   const red = checks.filter((c) => c.phase === "RED-pre");
   const green = checks.filter((c) => c.phase === "GREEN-post");
   const failed = checks.filter((c) => !c.pass);
   process.stdout.write(`\n${checks.length - failed.length}/${checks.length} oracle probes passed (RED-pre ${red.filter((c) => c.pass).length}/${red.length}, GREEN-post ${green.filter((c) => c.pass).length}/${green.length})\n`);
-  process.stdout.write("D (reference-consumer manifest binding) is proven live + distinguishing by delivery-s2-acceptance.mjs G12.\n");
+  process.stdout.write("C/D/E are proven live on the REAL artifacts by delivery-s2-acceptance.mjs G11 (status), G12 (binding), G13 (monotonicity).\n");
   if (failed.length) process.exitCode = 1;
 } catch (e) {
   process.stdout.write(`\nFATAL: ${e.message}\n`);

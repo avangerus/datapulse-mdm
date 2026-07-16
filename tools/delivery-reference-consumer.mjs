@@ -34,12 +34,28 @@
 //       tamper-byte | truncate-part | reorder-parts | drop-part | duplicate-part |
 //       wrong-item-count | hash-mismatch      (byte/structural artifact faults — reject before any
 //                                              local write; NO acknowledgement is ever sent)
+//       bad-content-sha-header                (corrupt ONLY part 0's X-Content-SHA256 transport
+//                                              header; bytes+manifest sha+stream sha stay correct, so
+//                                              it reaches EXACTLY the header-vs-manifest check)
+//       bad-manifest-byte-count               (corrupt ONLY the whole-snapshot manifest.byteCount;
+//                                              reaches EXACTLY the reassembled-total byteCount check)
+//       bad-part-item-count                   (total-preserving shift of one item's count between
+//                                              parts; global itemCount intact, so it reaches EXACTLY
+//                                              the per-part itemCount check, not the structural one)
+//       manifest-snapshot-id                  (rewrite the resolved manifest's snapshotId so it no
+//                                              longer matches --snapshot; reaches EXACTLY the
+//                                              snapshotId binding branch, distinct from subscriptionId)
 //       sql-fail-mid-install                  (a genuine local SQL error partway through the atomic
 //                                              replace; the transaction rolls back and, unless
 //                                              --no-ack, a FAILED acknowledgement is sent)
 //       kill-before-commit                    (the process is SIGKILLed after writing into the open
 //                                              local transaction but strictly before COMMIT, so
 //                                              Postgres itself rolls back on disconnect)
+//   DELIVERY_FAULT_ALT_SNAPSHOT, DELIVERY_DISABLE_CHECKS — TEST-ONLY, env-gated (default off). The
+//     first feeds the manifest-snapshot-id fault a real alternate snapshot id; the second disables an
+//     individual verification check (content-sha-header | manifest-byte-count | part-item-count |
+//     snapshot-id-binding) so a mutation battery can prove each is load-bearing. With both unset the
+//     install/verify flow is the production path, byte-for-byte.
 //
 // stdout carries EXACTLY one line: a JSON result object, so a caller can parse it reliably even
 // when stderr carries human-readable progress. Exit code is 0 for "ran to completion" (regardless
@@ -56,10 +72,26 @@ const DB_USER = process.env.DELIVERY_CONSUMER_DB_USER || "postgres";
 const CLIENT_ID = process.env.DELIVERY_CLIENT_ID;
 const CLIENT_SECRET = process.env.DELIVERY_CLIENT_SECRET;
 const FAULT = process.env.DELIVERY_FAULT || "";
+// TEST-ONLY, env-gated. A snapshot id substituted into the RESOLVED manifest by the
+// `manifest-snapshot-id` fault, so its `snapshotId != --snapshot` binding branch fires in isolation
+// (subscriptionId is left correct). When a real alternate snapshot of the SAME subscription is
+// supplied, disabling the binding check makes the un-requested snapshot download+install cleanly —
+// the mutation battery's RED path. Empty by default.
+const FAULT_ALT_SNAPSHOT = process.env.DELIVERY_FAULT_ALT_SNAPSHOT || "";
+// TEST-ONLY, env-gated set of individual verification checks to DISABLE, so a mutation battery can
+// prove each is load-bearing (a disabled check must let its matching fault through and INSTALL).
+// Empty by default: with neither DELIVERY_FAULT nor DELIVERY_DISABLE_CHECKS set, the install/verify
+// flow below is the production path unchanged. Ids: content-sha-header | manifest-byte-count |
+// part-item-count | snapshot-id-binding.
+const DISABLED_CHECKS = new Set((process.env.DELIVERY_DISABLE_CHECKS || "").split(",").map((s) => s.trim()).filter(Boolean));
+const checkOn = (id) => !DISABLED_CHECKS.has(id);
 
 const KNOWN_FAULTS = new Set([
   "", "tamper-byte", "truncate-part", "reorder-parts", "drop-part", "duplicate-part",
   "wrong-item-count", "hash-mismatch", "sql-fail-mid-install", "kill-before-commit",
+  // Four isolated single-quantity faults (below): each corrupts ONLY its target quantity so it
+  // reaches EXACTLY one verification check and is not short-circuited by an adjacent one.
+  "bad-content-sha-header", "bad-manifest-byte-count", "bad-part-item-count", "manifest-snapshot-id",
 ]);
 
 function log(message) {
@@ -170,7 +202,7 @@ async function resolveManifest(args, token) {
 // asked for. Without this, `--subscription A --snapshot <B's snapshot>` would silently install B's
 // data into A's local replica. Checked BEFORE any part download or local write.
 function manifestBindingError(args, manifest) {
-  if (args.snapshot && manifest.snapshotId !== args.snapshot) {
+  if (checkOn("snapshot-id-binding") && args.snapshot && manifest.snapshotId !== args.snapshot) {
     return `manifest snapshotId ${manifest.snapshotId} != requested --snapshot ${args.snapshot}`;
   }
   if (manifest.subscriptionId !== args.subscription) {
@@ -225,6 +257,39 @@ function applyFault(fault, manifest, partsData) {
       const flipped = manifest.streamSha256.slice(0, -1) + (last === "0" ? "1" : "0");
       return { manifest: { ...manifest, streamSha256: flipped }, partsData };
     }
+    // Isolated: corrupt ONLY part 0's X-Content-SHA256 transport header value. Its bytes, the
+    // manifest per-part sha, and the whole-stream sha stay correct, so byte-size and per-part-sha
+    // pass and the fault reaches EXACTLY the header-vs-manifest check.
+    case "bad-content-sha-header": {
+      const mutated = partsData.map((p) => ({ ...p }));
+      const good = mutated[0].sha256Header ?? sha256Hex(mutated[0].bytes);
+      mutated[0].sha256Header = good.slice(0, -1) + (good.slice(-1) === "0" ? "1" : "0");
+      return { manifest, partsData: mutated };
+    }
+    // Isolated: corrupt ONLY the whole-snapshot manifest.byteCount. Every per-part field and the
+    // stream sha stay correct, so the fault reaches EXACTLY the reassembled-total byteCount check
+    // (asserted before the stream-sha check).
+    case "bad-manifest-byte-count":
+      return { manifest: { ...manifest, byteCount: manifest.byteCount + 1 }, partsData };
+    // Isolated: a total-preserving shift of one item's count from the LAST part to the FIRST, so the
+    // GLOBAL itemCount is unchanged (the structural check stays satisfied) but part 0's declared
+    // per-part itemCount no longer equals its real NDJSON line count — reaching EXACTLY the per-part
+    // itemCount check at BYTE level.
+    case "bad-part-item-count": {
+      requireMultiPart(partsData, fault);
+      const parts = manifest.parts.map((p) => ({ ...p }));
+      const ordered = [...parts].sort((a, b) => a.partNumber - b.partNumber);
+      const lastPart = ordered[ordered.length - 1];
+      if (lastPart.itemCount < 1) {
+        throw new Error(`${fault} fault needs a last part with itemCount >= 1 to keep the global total; got ${lastPart.itemCount}. Test precondition failure, not a verification result.`);
+      }
+      ordered[0].itemCount += 1;
+      lastPart.itemCount -= 1;
+      return { manifest: { ...manifest, parts }, partsData };
+    }
+    case "manifest-snapshot-id":
+      // Applied EARLIER (to the resolved manifest, before the binding check); here the downloaded
+      // parts are genuine and pass verification unchanged when the binding check is disabled.
     case "sql-fail-mid-install":
     case "kill-before-commit":
       // Applied later, during the local install step; the downloaded artifact itself is genuine
@@ -267,19 +332,19 @@ function verifyByteLevel(manifest, partsData) {
     }
     // The server's X-Content-SHA256 transport header must corroborate the manifest's per-part sha,
     // tying the bytes actually delivered on the wire to the immutable manifest (not just to itself).
-    if (got.sha256Header !== want.sha256) {
+    if (checkOn("content-sha-header") && got.sha256Header !== want.sha256) {
       throw new Error(`part ${want.partNumber} X-Content-SHA256 header ${got.sha256Header} disagrees with the manifest sha ${want.sha256}`);
     }
     // Per-part item count == NDJSON line count (every framed line, including the part's last, ends
     // with LF), checked at BYTE level against the manifest's declared per-part itemCount.
     const lineCount = countNewlines(got.bytes);
-    if (lineCount !== want.itemCount) {
+    if (checkOn("part-item-count") && lineCount !== want.itemCount) {
       throw new Error(`part ${want.partNumber} item-count mismatch: ${lineCount} NDJSON line(s) but manifest declares itemCount ${want.itemCount}`);
     }
   }
   const stream = Buffer.concat(partsData.map((p) => p.bytes));
   // Total received bytes must equal the manifest's declared whole-snapshot byteCount.
-  if (stream.length !== manifest.byteCount) {
+  if (checkOn("manifest-byte-count") && stream.length !== manifest.byteCount) {
     throw new Error(`total byte-count mismatch: reassembled ${stream.length} bytes, manifest declares byteCount ${manifest.byteCount}`);
   }
   const streamSha = sha256Hex(stream);
@@ -509,8 +574,19 @@ async function main() {
   log(`subscription=${args.subscription} snapshot=${args.snapshot ?? "(current)"} build=${args.build} fault=${FAULT || "(none)"}`);
   const token = await getToken();
 
-  const rawManifest = await resolveManifest(args, token);
+  let rawManifest = await resolveManifest(args, token);
   log(`manifest snapshot=${rawManifest.snapshotId} generation=${rawManifest.generation} parts=${rawManifest.partCount} items=${rawManifest.itemCount}`);
+
+  if (FAULT === "manifest-snapshot-id") {
+    // Rewrite the RESOLVED manifest's snapshotId so its identity no longer matches --snapshot, in
+    // isolation from the subscriptionId branch (subscriptionId stays correct). Substitute a real
+    // alternate snapshot of the SAME subscription when supplied, so that disabling the binding check
+    // makes the un-requested snapshot download+install cleanly (the mutation battery's RED path);
+    // otherwise a random id (the enabled-check path rejects before any download, so it is unused).
+    const forged = FAULT_ALT_SNAPSHOT || randomUUID();
+    log(`FAULT manifest-snapshot-id: rewriting resolved manifest snapshotId ${rawManifest.snapshotId} -> ${forged}`);
+    rawManifest = { ...rawManifest, snapshotId: forged };
+  }
 
   const bindingError = manifestBindingError(args, rawManifest);
   if (bindingError) {

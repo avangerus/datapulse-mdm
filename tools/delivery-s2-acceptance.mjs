@@ -22,8 +22,8 @@
 //   G8  acknowledgement authority: cross-tenant / cross-consumer / delivery-admin-as-consumer
 //       each 403 (one with a direct SQLSTATE 42501 probe); a stale ack never regresses the
 //       recorded latest; a reused Idempotency-Key with a different request is an exact 409    [EE6]
-//   G9  GET status and GET quarantine are side-effect-free (zero new snapshot/ack/audit/outbox
-//       rows from a read)                                                                    [EE8]
+//   G9  GET status/quarantine are side-effect-free under their OWN correlation, even with a REAL
+//       concurrent same-subscription writer (no false-red); a read that produced a row is caught [EE8]
 //   G10 quarantine inventory: HTTP surfaces the existing DB inventory; delivery-admin only,
 //       mdm:consume alone gets no admin inventory (403)                                      [scope + EE6-adjacent]
 //   G11 generation-aware status: a late FAILED of an OLDER generation never flips a newer
@@ -32,6 +32,10 @@
 //       than requested is REJECTED before any download; replica+meta intact, no ack (correction D)
 //   G13 reference-consumer replica monotonicity: a stale lower-generation install is refused in
 //       the local transaction; replica/meta stay at the higher generation, no ack (correction E)
+//   G14 four isolated single-quantity faults (bad X-Content-SHA256 header / manifest byteCount /
+//       per-part itemCount / manifest snapshotId) each REJECT at exactly their target check, with
+//       replica+meta byte-identical and zero acks; each check's load-bearing role is proven by
+//       tools/delivery-mutation-battery.mjs (disable it -> the matching fault installs)
 //
 // EE9 (S1 unchanged) and EE10 (quality-gate/full-gate) are proven by separate invocations
 // (node tools/delivery-s1-acceptance.mjs, node tools/quality-gate.mjs, node tools/full-gate.mjs),
@@ -41,6 +45,7 @@
 import { randomUUID, createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
 import { ENV_FILE, STAGING } from "./staging.mjs";
 
@@ -175,24 +180,27 @@ function dbExpectError(sql, { user = "postgres", sqlstate, match } = {}) {
   return output.split("\n").find((l) => /ERROR|DETAIL/.test(l)) ?? output.split("\n")[0];
 }
 
-// Side-effect fingerprint for the read-only status/quarantine probes, scoped to THIS run's EXACT
-// subject so a concurrent legitimate writer elsewhere in the tenant can neither trip nor mask it
-// (a tenant-wide counter would do both). snapshot/ack are scoped to the subscription under test;
-// audit_event/outbox_event to the exact correlation_id the reads carry (both tables carry it);
-// command_receipt (which has no correlation_id column) to record-delivery-ack receipts whose result
-// is an ack of this subscription. A read that wrongly performed a mutation would necessarily append
-// under this subscription and/or carry this correlation id, so the check stays genuinely
-// distinguishing while being immune to unrelated parallel tenant activity. (A GET carries no
-// Idempotency-Key, so it structurally cannot reach begin_idempotent — a receipt is impossible — but
-// it is included so a regression that added one would still be caught.)
-function fingerprint(subscriptionId, correlationId) {
+// Read-path side-effect detector, attributed STRICTLY to a correlation id (never a subscription-wide
+// counter, which a legitimate concurrent same-subscription writer would move — a false red). A GET
+// creates nothing; any genuine mutation runs the canonical append INSERT + audit_event + outbox_event
+// idiom under its request correlation, so counting those two tables (the only delivery/audit tables
+// that carry correlation_id) under the GET correlation is a COMPLETE detector of a read that wrongly
+// mutated — and is immune to a concurrent writer, which carries a DIFFERENT correlation.
+// (delivery_snapshot/delivery_ack/command_receipt have no correlation_id column, but none of them is
+// ever written without an accompanying audit_event + outbox_event under the same correlation, so a
+// rogue read that touched them is caught transitively; a GET also carries no Idempotency-Key, so it
+// structurally cannot reach begin_idempotent to write a receipt at all.) Returns "audit|outbox".
+function correlationEffect(correlationId) {
   return dbQuery(`SELECT
-      (SELECT count(*) FROM mdm_delivery.delivery_snapshot WHERE tenant_id='${STAGING.tenant1}' AND subscription_id='${subscriptionId}') || '|' ||
-      (SELECT count(*) FROM mdm_delivery.delivery_ack WHERE tenant_id='${STAGING.tenant1}' AND subscription_id='${subscriptionId}') || '|' ||
       (SELECT count(*) FROM mdm_audit.audit_event WHERE tenant_id='${STAGING.tenant1}' AND correlation_id='${correlationId}') || '|' ||
-      (SELECT count(*) FROM mdm_delivery.outbox_event WHERE tenant_id='${STAGING.tenant1}' AND correlation_id='${correlationId}') || '|' ||
-      (SELECT count(*) FROM mdm_delivery.command_receipt cr JOIN mdm_delivery.delivery_ack a ON a.id=cr.result_id
-         WHERE cr.tenant_id='${STAGING.tenant1}' AND cr.command_type='record-delivery-ack' AND a.subscription_id='${subscriptionId}');`);
+      (SELECT count(*) FROM mdm_delivery.outbox_event WHERE tenant_id='${STAGING.tenant1}' AND correlation_id='${correlationId}');`);
+}
+
+// Subscription-wide snapshot counter, used ONLY as a positive control: it must MOVE across a
+// concurrent same-subscription build, demonstrating that the RETIRED subscription-wide fingerprint
+// would have false-RED'd the read probe — which the correlation-scoped detector above does not.
+function snapshotCountForSub(subscriptionId) {
+  return Number(dbQuery(`SELECT count(*) FROM mdm_delivery.delivery_snapshot WHERE tenant_id='${STAGING.tenant1}' AND subscription_id='${subscriptionId}';`));
 }
 
 function ackCount(snapshotId) {
@@ -318,6 +326,19 @@ async function buildAndFetch(subscriptionId, token) {
   });
 }
 
+// A build whose mutating POST carries a SPECIFIC correlation id, so its audit/outbox effects are
+// attributable to that correlation. Returns the snapshot id once READY. Used by G9 as the genuine
+// concurrent same-subscription writer that must NOT false-RED the correlation-scoped read probe.
+async function buildUnderCorrelation(subscriptionId, token, correlationId) {
+  const build = await api("POST", `/delivery/subscriptions/${subscriptionId}/snapshots`, token, {}, 202, { "X-Correlation-Id": correlationId });
+  const snapshotId = build.body.commandId;
+  await poll(`writer snapshot ${snapshotId} READY`, async () => {
+    const m = await api("GET", `/delivery/snapshots/${snapshotId}`, token, undefined, 200);
+    return m.body.state === "READY" ? m.body : null;
+  });
+  return snapshotId;
+}
+
 // ------------------------------------------------------------------ separate consumer PostgreSQL (throwaway)
 
 const versions = JSON.parse(readFileSync(join(ROOT, "versions.json"), "utf8"));
@@ -373,7 +394,7 @@ function replicaRows(container) {
 // Runs the real reference-consumer executable as a subprocess (never imported/inlined) and parses
 // its single JSON stdout line. Non-zero exit is always an unexpected internal error (the script's
 // OWN contract: REJECTED/INSTALL_FAILED are ok:true outcomes on exit 0).
-function runReferenceConsumer(clientId, clientSecret, subscriptionId, container, { snapshot, build, noAck, fault } = {}) {
+function runReferenceConsumer(clientId, clientSecret, subscriptionId, container, { snapshot, build, noAck, fault, altSnapshot, disableChecks } = {}) {
   const args = ["--subscription", subscriptionId];
   if (snapshot) args.push("--snapshot", snapshot);
   if (build) args.push("--build");
@@ -384,6 +405,10 @@ function runReferenceConsumer(clientId, clientSecret, subscriptionId, container,
   const env = { ...process.env, DELIVERY_CLIENT_ID: clientId, DELIVERY_CONSUMER_DB_CONTAINER: container };
   setEnvCredential(env, "DELIVERY_CLIENT", "SECRET", clientSecret);
   if (fault) env.DELIVERY_FAULT = fault;
+  // TEST-ONLY, off by default: the alt-snapshot for the manifest-snapshot-id fault, and the set of
+  // reference-consumer verification checks to disable (mutation battery). Absent -> production flow.
+  if (altSnapshot) env.DELIVERY_FAULT_ALT_SNAPSHOT = altSnapshot;
+  if (disableChecks) env.DELIVERY_DISABLE_CHECKS = disableChecks;
   const r = spawnSync(process.execPath, [REFERENCE_CONSUMER, ...args], { encoding: "utf8", env, cwd: ROOT });
   const lastLine = (r.stdout ?? "").trim().split("\n").filter(Boolean).pop();
   let result;
@@ -396,7 +421,7 @@ function runReferenceConsumer(clientId, clientSecret, subscriptionId, container,
 
 // ------------------------------------------------------------------ group runner
 
-const TOTAL = 13;
+const TOTAL = 14;
 const results = {};
 async function group(number, name, fn) {
   try {
@@ -750,21 +775,48 @@ async function main() {
   });
 
   // ---------------------------------------------------------------- G9 (EE8)
-  await group(9, "GET status and GET quarantine are side-effect-free (zero new snapshot/ack/audit/outbox/receipt rows from a read)", async () => {
-    // One fixed correlation id for every read below, so the fingerprint proves THIS read sequence
-    // wrote nothing (audit/outbox scoped to this correlation, snapshot/ack to this subscription) —
-    // robust to any concurrent legitimate writer elsewhere in the tenant, which carries its own
-    // correlation id and never touches this subscription.
-    const cid = randomUUID();
-    const before = fingerprint(subA, cid);
+  await group(9, "GET status/quarantine are side-effect-free under their OWN correlation, even with a concurrent same-subscription writer (no false-red); a read that produced a row would be caught (non-vacuous)", async () => {
+    // Attribute effects to the CALLER's correlation, not to a subscription-wide counter. All 15 reads
+    // below carry one readCid; a REAL concurrent build of the SAME subscription runs WHILE they
+    // execute, under a DIFFERENT writerCid. The correlation-scoped detector must stay 0 for the reads
+    // despite that writer (no false-red), the writer must genuinely land its own effects under its
+    // correlation, and a real mutation injected under readCid must move the detector (non-vacuous).
+    const readCid = randomUUID();
+    const writerCid = randomUUID();
+    const before = correlationEffect(readCid);
+    if (before !== "0|0") throw new Error(`read correlation ${readCid} was not clean at start: ${before}`);
+    const snapsBefore = snapshotCountForSub(subA);
+
+    // Launch the concurrent writer (do NOT await yet) so its build overlaps the reads in flight.
+    const writer = buildUnderCorrelation(subA, tokens.consumerA, writerCid);
     for (let i = 0; i < 5; i++) {
-      await api("GET", `/delivery/subscriptions/${subA}/status`, tokens.consumerA, undefined, 200, { "X-Correlation-Id": cid });
-      await api("GET", `/delivery/subscriptions/${subA}/status`, tokens.admin, undefined, 200, { "X-Correlation-Id": cid });
-      await api("GET", "/delivery/quarantine", tokens.admin, undefined, 200, { "X-Correlation-Id": cid });
+      await api("GET", `/delivery/subscriptions/${subA}/status`, tokens.consumerA, undefined, 200, { "X-Correlation-Id": readCid });
+      await api("GET", `/delivery/subscriptions/${subA}/status`, tokens.admin, undefined, 200, { "X-Correlation-Id": readCid });
+      await api("GET", "/delivery/quarantine", tokens.admin, undefined, 200, { "X-Correlation-Id": readCid });
     }
-    const after = fingerprint(subA, cid);
-    if (before !== after) throw new Error(`reads were NOT side-effect-free: scoped fingerprint ${before} -> ${after} (a read appended a snapshot/ack/audit/outbox/receipt row under this subscription/correlation)`);
-    return `15 reads (5x status as consumer, 5x status as admin, 5x quarantine as admin) under one correlation id -> subscription/correlation-scoped fingerprint (snapshot|ack|audit|outbox|receipt) unchanged at ${after}`;
+    const writerSnap = await writer;
+
+    const after = correlationEffect(readCid);
+    if (after !== before) throw new Error(`reads were NOT side-effect-free under their correlation: audit|outbox ${before} -> ${after}`);
+    // Positive control: the concurrent writer genuinely mutated the SAME subscription. Its effects
+    // appear under ITS correlation (a build writes an audit_event under p_correlation_id), and the
+    // subscription-wide snapshot count moved — exactly what would have false-RED'd the OLD
+    // subscription-scoped fingerprint, proving the re-architecture is load-bearing.
+    const writerEffect = correlationEffect(writerCid);
+    const writerAudit = Number(writerEffect.split("|")[0]);
+    if (!(writerAudit > 0)) throw new Error(`concurrent writer left no attributable effect under its correlation: ${writerEffect}`);
+    const snapsAfter = snapshotCountForSub(subA);
+    if (!(snapsAfter > snapsBefore)) throw new Error(`concurrent writer did not add a snapshot to subA (${snapsBefore} -> ${snapsAfter}) — positive control failed`);
+
+    // NON-VACUOUS: inject a REAL mutation carrying readCid — ack the writer's snapshot as consumerA
+    // under readCid (a genuine append-only ack that writes audit+outbox under p_correlation_id=readCid,
+    // never a synthetic row into an append-only table). The SAME detector must now report non-zero,
+    // proving the GREEN above is not vacuous: any GET that had mutated under its correlation is caught.
+    await api("POST", `/delivery/snapshots/${writerSnap}/ack`, tokens.consumerA, { outcome: "INSTALLED" }, 202, { "X-Correlation-Id": readCid });
+    const injected = correlationEffect(readCid);
+    if (injected === before) throw new Error(`a real mutation under the read correlation did NOT move the detector (${before} -> ${injected}) — the probe would be vacuous`);
+
+    return `15 reads under one read-correlation left audit|outbox ${after} (==${before}) DESPITE a concurrent same-subscription build (writer effect ${writerEffect} under its own correlation; subA snapshots ${snapsBefore}->${snapsAfter}, which would have false-RED'd the retired subscription-wide fingerprint); a real mutation injected under the read correlation moved the detector to ${injected} (non-vacuous)`;
   });
 
   // ---------------------------------------------------------------- G10
@@ -920,6 +972,46 @@ async function main() {
     }
   });
 
+  // ---------------------------------------------------------------- G14 (four isolated faults)
+  await group(14, "four isolated single-quantity faults each REJECT at exactly their target check (pinned stage/reason); the old replica + meta stay byte-identical and NO ack is sent", async () => {
+    const metaSql = "SELECT coalesce(subscription_id::text,'none')||'|'||coalesce(snapshot_id::text,'none')||'|'||coalesce(generation::text,'none')||'|'||coalesce(entity_type,'none') FROM delivery_replica_meta;";
+    const baselineDump = dumpReplica(mainCn);
+    const baselineMeta = consumerPsql(mainCn, metaSql);
+    const priorPartSize = dbQuery("SELECT part_size FROM mdm_delivery.delivery_config LIMIT 1;");
+    dbQuery("UPDATE mdm_delivery.delivery_config SET part_size=1;");
+    const observed = [];
+    try {
+      // A genuine multi-part target (part_size=1) so bad-part-item-count has >= 2 parts to shift between.
+      const target = await buildAndFetch(subA, tokens.consumerA);
+      if (target.partCount < 2) throw new Error(`expected a multi-part target with part_size=1, got partCount=${target.partCount}`);
+      const baselineAck = ackCount(target.snapshotId);
+
+      // Each fault pins a UNIQUE stage+reason for its own check, so a PASS proves the fault reached
+      // EXACTLY that check and was not short-circuited by an adjacent one.
+      const cases = [
+        { fault: "bad-content-sha-header", stage: "byte-level", reason: /X-Content-SHA256 header/ },
+        { fault: "bad-manifest-byte-count", stage: "byte-level", reason: /total byte-count mismatch/ },
+        { fault: "bad-part-item-count", stage: "byte-level", reason: /item-count mismatch:.*NDJSON line/ },
+        // The snapshotId binding branch, DISTINCT from G12's subscriptionId branch: rejected before
+        // any download. A random forged id is used (the enabled check rejects before it is fetched).
+        { fault: "manifest-snapshot-id", stage: "binding", reason: /snapshotId .* != requested --snapshot/ },
+      ];
+      for (const c of cases) {
+        const r = runReferenceConsumer(STAGING.consumerAClientId, dotenv.CONSUMER_A_CLIENT_SECRET, subA, mainCn, { snapshot: target.snapshotId, fault: c.fault });
+        if (r.outcome !== "REJECTED" || r.stage !== c.stage || !c.reason.test(r.reason ?? "")) {
+          throw new Error(`${c.fault}: expected REJECTED@${c.stage} matching ${c.reason}, got ${JSON.stringify(r)}`);
+        }
+        if (dumpReplica(mainCn) !== baselineDump) throw new Error(`${c.fault}: replica changed after a rejected install (old generation not intact)`);
+        if (consumerPsql(mainCn, metaSql) !== baselineMeta) throw new Error(`${c.fault}: replica_meta changed after a rejected install`);
+        if (ackCount(target.snapshotId) !== baselineAck) throw new Error(`${c.fault}: an acknowledgement leaked for a rejected install`);
+        observed.push(`${c.fault}=REJECTED@${c.stage} (${(r.reason ?? "").slice(0, 48)}...)`);
+      }
+    } finally {
+      dbQuery(`UPDATE mdm_delivery.delivery_config SET part_size=${priorPartSize};`);
+    }
+    return `four isolated faults each reached exactly their target and REJECTED [${observed.join("; ")}]; replica + meta byte-identical to the pre-fault baseline; zero acknowledgements`;
+  });
+
   if (mainCn) teardownConsumerDb(mainCn);
 
   process.stdout.write("\n=== DELIVERY S2 ACCEPTANCE SUMMARY ===\n");
@@ -934,8 +1026,22 @@ async function main() {
   if (passed !== TOTAL) process.exit(1);
 }
 
-main().catch((error) => {
-  process.stderr.write(`\nFATAL: ${error.stack ?? error.message}\n`);
-  for (const name of [...openContainers]) dockerSh(["rm", "-f", name]);
-  process.exit(1);
-});
+function runMain() {
+  main().catch((error) => {
+    process.stderr.write(`\nFATAL: ${error.stack ?? error.message}\n`);
+    for (const name of [...openContainers]) dockerSh(["rm", "-f", name]);
+    process.exit(1);
+  });
+}
+
+// Execute the full acceptance ONLY when invoked directly (node tools/delivery-s2-acceptance.mjs).
+// When imported (e.g. by tools/delivery-mutation-battery.mjs) expose the harness helpers without
+// running anything, so there is ONE source of setup truth for the mutation battery.
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) runMain();
+
+export {
+  dotenv, STAGING, supplierModel, uniqueTaxId,
+  passwordToken, clientToken, decodeJwt, api, dbQuery, ackCount,
+  ensureModelPublished, ingestGolden, ensurePublished, buildAndFetch,
+  spawnConsumerDb, teardownConsumerDb, consumerPsql, dumpReplica, runReferenceConsumer,
+};
