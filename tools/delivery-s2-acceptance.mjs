@@ -26,6 +26,12 @@
 //       rows from a read)                                                                    [EE8]
 //   G10 quarantine inventory: HTTP surfaces the existing DB inventory; delivery-admin only,
 //       mdm:consume alone gets no admin inventory (403)                                      [scope + EE6-adjacent]
+//   G11 generation-aware status: a late FAILED of an OLDER generation never flips a newer
+//       INSTALLED to FAILED; newer FAILED does; later INSTALLED clears it (V0029 correction C)
+//   G12 reference-consumer fail-closed manifest binding: a snapshot of a DIFFERENT subscription
+//       than requested is REJECTED before any download; replica+meta intact, no ack (correction D)
+//   G13 reference-consumer replica monotonicity: a stale lower-generation install is refused in
+//       the local transaction; replica/meta stay at the higher generation, no ack (correction E)
 //
 // EE9 (S1 unchanged) and EE10 (quality-gate/full-gate) are proven by separate invocations
 // (node tools/delivery-s1-acceptance.mjs, node tools/quality-gate.mjs, node tools/full-gate.mjs),
@@ -169,20 +175,24 @@ function dbExpectError(sql, { user = "postgres", sqlstate, match } = {}) {
   return output.split("\n").find((l) => /ERROR|DETAIL/.test(l)) ?? output.split("\n")[0];
 }
 
-// Tenant-scoped side-effect fingerprint: the COUNT of ALL rows in each of the five tables a
-// delivery mutation can ever append to — snapshot, ack, audit, outbox and command receipt — scoped
-// to the tenant and NOT narrowed to specific action/event types. Narrowing by type (the earlier
-// form) could let a read that appended a DIFFERENTLY-typed audit/outbox row slip past unnoticed;
-// counting every row for the tenant makes the group's "zero new rows from a read" claim genuinely
-// falsifiable. Kept tenant-scoped (never a cross-tenant global count) so a scoped write can never
-// hide behind unrelated volume from another tenant.
-function fingerprint() {
+// Side-effect fingerprint for the read-only status/quarantine probes, scoped to THIS run's EXACT
+// subject so a concurrent legitimate writer elsewhere in the tenant can neither trip nor mask it
+// (a tenant-wide counter would do both). snapshot/ack are scoped to the subscription under test;
+// audit_event/outbox_event to the exact correlation_id the reads carry (both tables carry it);
+// command_receipt (which has no correlation_id column) to record-delivery-ack receipts whose result
+// is an ack of this subscription. A read that wrongly performed a mutation would necessarily append
+// under this subscription and/or carry this correlation id, so the check stays genuinely
+// distinguishing while being immune to unrelated parallel tenant activity. (A GET carries no
+// Idempotency-Key, so it structurally cannot reach begin_idempotent — a receipt is impossible — but
+// it is included so a regression that added one would still be caught.)
+function fingerprint(subscriptionId, correlationId) {
   return dbQuery(`SELECT
-      (SELECT count(*) FROM mdm_delivery.delivery_snapshot WHERE tenant_id='${STAGING.tenant1}') || '|' ||
-      (SELECT count(*) FROM mdm_delivery.delivery_ack WHERE tenant_id='${STAGING.tenant1}') || '|' ||
-      (SELECT count(*) FROM mdm_audit.audit_event WHERE tenant_id='${STAGING.tenant1}') || '|' ||
-      (SELECT count(*) FROM mdm_delivery.outbox_event WHERE tenant_id='${STAGING.tenant1}') || '|' ||
-      (SELECT count(*) FROM mdm_delivery.command_receipt WHERE tenant_id='${STAGING.tenant1}');`);
+      (SELECT count(*) FROM mdm_delivery.delivery_snapshot WHERE tenant_id='${STAGING.tenant1}' AND subscription_id='${subscriptionId}') || '|' ||
+      (SELECT count(*) FROM mdm_delivery.delivery_ack WHERE tenant_id='${STAGING.tenant1}' AND subscription_id='${subscriptionId}') || '|' ||
+      (SELECT count(*) FROM mdm_audit.audit_event WHERE tenant_id='${STAGING.tenant1}' AND correlation_id='${correlationId}') || '|' ||
+      (SELECT count(*) FROM mdm_delivery.outbox_event WHERE tenant_id='${STAGING.tenant1}' AND correlation_id='${correlationId}') || '|' ||
+      (SELECT count(*) FROM mdm_delivery.command_receipt cr JOIN mdm_delivery.delivery_ack a ON a.id=cr.result_id
+         WHERE cr.tenant_id='${STAGING.tenant1}' AND cr.command_type='record-delivery-ack' AND a.subscription_id='${subscriptionId}');`);
 }
 
 function ackCount(snapshotId) {
@@ -386,7 +396,7 @@ function runReferenceConsumer(clientId, clientSecret, subscriptionId, container,
 
 // ------------------------------------------------------------------ group runner
 
-const TOTAL = 10;
+const TOTAL = 13;
 const results = {};
 async function group(number, name, fn) {
   try {
@@ -564,14 +574,20 @@ async function main() {
     const convergedDump = dumpReplica(mainCn);
 
     const target2 = await buildAndFetch(subA, tokens.consumerA);
+    const acksBeforeKill = ackCount(target2.snapshotId);
     const killed = runReferenceConsumer(STAGING.consumerAClientId, dotenv.CONSUMER_A_CLIENT_SECRET, subA, mainCn, { snapshot: target2.snapshotId, fault: "kill-before-commit" });
-    if (killed.outcome !== "REJECTED" || killed.ack.attempted !== false) throw new Error(`kill-before-commit: expected REJECTED with no ack attempt, got ${JSON.stringify(killed)}`);
+    if (killed.outcome !== "REJECTED") throw new Error(`kill-before-commit: expected REJECTED, got ${JSON.stringify(killed)}`);
     if (dumpReplica(mainCn) !== convergedDump) throw new Error("kill-before-commit: the previously-installed replica was NOT left intact");
+    // Authoritative "no acknowledgement" proof: query DataPulse's OWN ack ledger for that snapshot,
+    // NOT the crashed process's self-reported JSON (a SIGKILLed consumer cannot be trusted to report
+    // honestly). A crash strictly before COMMIT must leave zero acks for the snapshot.
+    const acksAfterKill = ackCount(target2.snapshotId);
+    if (acksAfterKill !== acksBeforeKill) throw new Error(`kill-before-commit: DataPulse recorded ${acksAfterKill - acksBeforeKill} ack(s) for the crashed install (expected 0) — the crash path must never acknowledge`);
 
     const retry2 = runReferenceConsumer(STAGING.consumerAClientId, dotenv.CONSUMER_A_CLIENT_SECRET, subA, mainCn, { snapshot: target2.snapshotId });
     if (retry2.outcome !== "INSTALLED") throw new Error(`clean retry after kill-before-commit did not converge: ${JSON.stringify(retry2)}`);
 
-    return `sql-fail-mid-install -> INSTALL_FAILED + FAILED ack, old replica intact, clean retry converged to snapshot ${target1.snapshotId}; kill-before-commit -> REJECTED + no ack, prior replica intact, clean retry converged to snapshot ${target2.snapshotId}`;
+    return `sql-fail-mid-install -> INSTALL_FAILED + FAILED ack, old replica intact, clean retry converged to snapshot ${target1.snapshotId}; kill-before-commit -> REJECTED + DataPulse-ledger-verified zero acks, prior replica intact, clean retry converged to snapshot ${target2.snapshotId}`;
   });
 
   // ---------------------------------------------------------------- G7 (EE7)
@@ -645,14 +661,45 @@ async function main() {
       if (crossTenant.status !== 403) throw new Error(`cross-tenant ack expected 403, got ${crossTenant.status}: ${JSON.stringify(crossTenant.body)}`);
 
       // Direct SQL-level probe: the SAME cross-tenant call, invoked directly against the DB as the
-      // asserted actor, pins the exact SQLSTATE 42501 (not merely the HTTP status it maps to).
+      // asserted actor, pins the exact SQLSTATE 42501 (not merely the HTTP status it maps to). V0029
+      // arity: p_consumer_id precedes p_snapshot_id (any uuid here — the tenant-mismatch check fires
+      // first, before the consumer-identity check).
       var sqlCause = dbExpectError(
         `SET datapulse.tenant_id='${STAGING.tenant2}'; SET datapulse.actor_id='${claimsT2.sub}';
-         SELECT mdm_api.record_delivery_ack('${STAGING.tenant2}','${claimsT2.sub}','${randomUUID()}','${randomUUID()}','${randomUUID()}','${target.snapshotId}','INSTALLED',NULL,NULL);`,
+         SELECT mdm_api.record_delivery_ack('${STAGING.tenant2}','${claimsT2.sub}','${randomUUID()}','${randomUUID()}','${randomUUID()}','${randomUUID()}','${target.snapshotId}','INSTALLED',NULL,NULL);`,
         { sqlstate: "42501", match: "different tenant" }
       );
     } finally {
       dbQuery(`DELETE FROM mdm_delivery.delivery_consumer WHERE tenant_id='${STAGING.tenant2}' AND iss='${claimsT2.iss}' AND sub='${claimsT2.sub}' AND created_by='s2-forge';`);
+    }
+
+    // A. EXACT CONSUMER IDENTITY (V0029). delivery_consumer is UNIQUE(tenant,iss,sub) but NOT
+    // (tenant,sub), so forge inside tenant1 a SECOND consumer sharing consumerA's REAL sub under a
+    // DIFFERENT iss (marker created_by='s2-iss-forge', removed in finally). Under the OLD sub-only
+    // authority this consumer could ack consumerA's snapshot (identical sub); the corrected function
+    // authorizes by the EXACT canonical consumer id, so a direct record_delivery_ack passing this
+    // forged consumer id is 42501 and writes ZERO ack/receipt rows. (No real token exists for a
+    // synthetic iss, so the bypass is driven at the DB-function level; the RED/GREEN differential is
+    // in the correction oracle. This probe goes RED if the primary consumer-id check is ever removed:
+    // the sub-only defense-in-depth would then admit it and CREATE an ack.)
+    const forgedIssConsumerId = randomUUID();
+    dbQuery(`DELETE FROM mdm_delivery.delivery_consumer WHERE tenant_id='${STAGING.tenant1}' AND created_by='s2-iss-forge';`);
+    try {
+      dbQuery(`SET datapulse.tenant_id='${STAGING.tenant1}'; SET datapulse.actor_id='s2-iss-forge';
+        INSERT INTO mdm_delivery.delivery_consumer(id, tenant_id, iss, sub, azp, display_name, active, created_at, created_by)
+        VALUES ('${forgedIssConsumerId}', '${STAGING.tenant1}', 's2-iss-forge-${tag}', '${claimsA.sub}', NULL, 'S2 same-sub diff-iss', true, now(), 's2-iss-forge');`);
+      const acksBeforeIss = ackCount(target.snapshotId);
+      const receiptsBeforeIss = dbQuery(`SELECT count(*) FROM mdm_delivery.command_receipt WHERE tenant_id='${STAGING.tenant1}' AND command_type='record-delivery-ack';`);
+      var issCause = dbExpectError(
+        `SET datapulse.tenant_id='${STAGING.tenant1}'; SET datapulse.actor_id='${claimsA.sub}';
+         SELECT mdm_api.record_delivery_ack('${STAGING.tenant1}','${claimsA.sub}','${randomUUID()}','${randomUUID()}','${randomUUID()}','${forgedIssConsumerId}','${target.snapshotId}','INSTALLED',NULL,NULL);`,
+        { sqlstate: "42501", match: "does not belong to the calling consumer" }
+      );
+      if (ackCount(target.snapshotId) !== acksBeforeIss) throw new Error("same-sub/different-iss ack was CREATED (identity bypass) — expected zero new ack rows");
+      const receiptsAfterIss = dbQuery(`SELECT count(*) FROM mdm_delivery.command_receipt WHERE tenant_id='${STAGING.tenant1}' AND command_type='record-delivery-ack';`);
+      if (receiptsAfterIss !== receiptsBeforeIss) throw new Error(`same-sub/different-iss ack wrote a command_receipt (${receiptsBeforeIss} -> ${receiptsAfterIss}) — expected none`);
+    } finally {
+      dbQuery(`DELETE FROM mdm_delivery.delivery_consumer WHERE tenant_id='${STAGING.tenant1}' AND created_by='s2-iss-forge';`);
     }
 
     // delivery-admin-as-consumer: the delivery-admin client carries mdm:delivery-admin but NOT
@@ -674,6 +721,13 @@ async function main() {
     if (ackNewer.status !== 202) throw new Error(`ack newer expected 202, got ${ackNewer.status}`);
     const statusAfterNewer = await api("GET", `/delivery/subscriptions/${subA}/status`, tokens.consumerA, undefined, 200);
     if (statusAfterNewer.body.lastInstalledGeneration !== newer.generation) throw new Error(`status did not record the newer generation: ${JSON.stringify(statusAfterNewer.body)}`);
+
+    // B. CORRECT IMMUTABLE AUDIT FACT (V0029): the successful ack just recorded must have written an
+    // audit_event with actor_type='service' (an OAuth client_credentials service account, not
+    // 'user') tied to the canonical consumer id. Read the REAL row back — a positive probe.
+    const ackAudit = dbQuery(`SELECT actor_type || '|' || coalesce(details->>'consumerId','none') FROM mdm_audit.audit_event
+      WHERE tenant_id='${STAGING.tenant1}' AND action='delivery-ack.recorded' AND (details->>'ackId')='${ackNewer.body.commandId}';`);
+    if (ackAudit !== `service|${consumerAId}`) throw new Error(`ack audit_event must be actor_type='service' linked to consumer ${consumerAId}, got '${ackAudit}'`);
     const ackStale = await api("POST", `/delivery/snapshots/${target.snapshotId}/ack`, tokens.consumerA, { outcome: "INSTALLED" });
     if (ackStale.status !== 202) throw new Error(`stale ack itself must still be accepted (append-only), got ${ackStale.status}`);
     const statusAfterStale = await api("GET", `/delivery/subscriptions/${subA}/status`, tokens.consumerA, undefined, 200);
@@ -692,20 +746,25 @@ async function main() {
     if (different.status !== 409) throw new Error(`reused key with a different request expected 409, got ${different.status}: ${JSON.stringify(different.body)}`);
     if (!/idempotency key reused with different request/i.test(JSON.stringify(different.body))) throw new Error(`409 missing the pinned begin_idempotent cause: ${JSON.stringify(different.body)}`);
 
-    return `cross-consumer -> 403 (DB cause pinned); cross-tenant -> 403 (HTTP) + direct SQL probe pinned SQLSTATE 42501 (${sqlCause.trim()}); delivery-admin-as-consumer -> 403 (bare SCOPE-layer denial, empty problem body, distinct from the DB-cause 403s); newer ack recorded gen ${newer.generation}, stale ack (gen ${target.generation}) accepted but did NOT regress it; reused key: same-body converges to one commandId, different-body -> exact 409`;
+    return `cross-consumer -> 403 (DB cause pinned); cross-tenant -> 403 (HTTP) + direct SQL SQLSTATE 42501 (${sqlCause.trim()}); same-sub/different-iss -> 42501 (${issCause.trim()}) with zero ack/receipt rows (exact-identity, not sub-only); delivery-admin-as-consumer -> 403 (bare SCOPE-layer denial, empty body); ack audit_event actor_type='service' linked to the canonical consumer; newer ack gen ${newer.generation}, stale ack (gen ${target.generation}) did NOT regress it; reused key: same-body one commandId, different-body -> exact 409`;
   });
 
   // ---------------------------------------------------------------- G9 (EE8)
   await group(9, "GET status and GET quarantine are side-effect-free (zero new snapshot/ack/audit/outbox/receipt rows from a read)", async () => {
-    const before = fingerprint();
+    // One fixed correlation id for every read below, so the fingerprint proves THIS read sequence
+    // wrote nothing (audit/outbox scoped to this correlation, snapshot/ack to this subscription) —
+    // robust to any concurrent legitimate writer elsewhere in the tenant, which carries its own
+    // correlation id and never touches this subscription.
+    const cid = randomUUID();
+    const before = fingerprint(subA, cid);
     for (let i = 0; i < 5; i++) {
-      await api("GET", `/delivery/subscriptions/${subA}/status`, tokens.consumerA, undefined, 200);
-      await api("GET", `/delivery/subscriptions/${subA}/status`, tokens.admin, undefined, 200);
-      await api("GET", "/delivery/quarantine", tokens.admin, undefined, 200);
+      await api("GET", `/delivery/subscriptions/${subA}/status`, tokens.consumerA, undefined, 200, { "X-Correlation-Id": cid });
+      await api("GET", `/delivery/subscriptions/${subA}/status`, tokens.admin, undefined, 200, { "X-Correlation-Id": cid });
+      await api("GET", "/delivery/quarantine", tokens.admin, undefined, 200, { "X-Correlation-Id": cid });
     }
-    const after = fingerprint();
-    if (before !== after) throw new Error(`reads were NOT side-effect-free: tenant fingerprint ${before} -> ${after} (a read appended a row to snapshot/ack/audit/outbox/receipt)`);
-    return `15 reads (5x status as consumer, 5x status as admin, 5x quarantine as admin) -> tenant-wide fingerprint (snapshot|ack|audit|outbox|receipt) unchanged at ${after}`;
+    const after = fingerprint(subA, cid);
+    if (before !== after) throw new Error(`reads were NOT side-effect-free: scoped fingerprint ${before} -> ${after} (a read appended a snapshot/ack/audit/outbox/receipt row under this subscription/correlation)`);
+    return `15 reads (5x status as consumer, 5x status as admin, 5x quarantine as admin) under one correlation id -> subscription/correlation-scoped fingerprint (snapshot|ack|audit|outbox|receipt) unchanged at ${after}`;
   });
 
   // ---------------------------------------------------------------- G10
@@ -753,6 +812,112 @@ async function main() {
     if (!entry) throw new Error(`${reused ? "reused" : "forged"} quarantined master ${mq} did not appear in the HTTP inventory: ${JSON.stringify(inventory.body).slice(0, 300)}`);
     if (entry.decidedBy !== "s2-quarantine-forge") throw new Error(`unexpected decidedBy: ${JSON.stringify(entry)}`);
     return `mdm:consume-only -> 403 (${consumeOnly.status}); a ${reused ? "reused" : "freshly forged"} legacy-unauthorized-WITHDRAW master (${mq}) appears in the delivery-admin HTTP inventory (decidedBy=${entry.decidedBy}); append-only forge is idempotent by marker, so permanent residue stays bounded to 1`;
+  });
+
+  // ---------------------------------------------------------------- G11 (C: generation-aware status)
+  await group(11, "generation-aware delivery status: a late FAILED of an OLDER generation never flips a newer INSTALLED to FAILED; a FAILED of a newer generation does; a later INSTALLED of the same-or-newer generation clears it; state and error share one effective generation", async () => {
+    // Two snapshots on subB with strictly increasing generations. Every ack below is at a generation
+    // >= these, so the EFFECTIVE ack (max generation) is always among them — isolating this probe
+    // from subB's earlier history regardless of prior runs.
+    const low = await buildAndFetch(subB, tokens.consumerB);
+    const high = await buildAndFetch(subB, tokens.consumerB);
+    if (high.generation <= low.generation) throw new Error(`expected strictly increasing generations, got low=${low.generation} high=${high.generation}`);
+
+    await api("POST", `/delivery/snapshots/${high.snapshotId}/ack`, tokens.consumerB, { outcome: "INSTALLED" }, 202);
+    let st = (await api("GET", `/delivery/subscriptions/${subB}/status`, tokens.admin, undefined, 200)).body;
+    if (st.state === "FAILED" || st.state === "NEVER_INSTALLED") throw new Error(`after installing gen ${high.generation}, expected FRESH/STALE, got ${st.state}`);
+    if (st.lastInstalledGeneration !== high.generation) throw new Error(`lastInstalledGeneration ${st.lastInstalledGeneration} != ${high.generation}`);
+    const installedState = st.state;
+
+    // [case 3 — THE distinguishing one] A late FAILED of the OLDER generation is history only: the
+    // headline stays the newer INSTALLED and NO active error surfaces. (Pre-fix, the most-recent
+    // ack by wall clock being FAILED flipped this to FAILED.)
+    await api("POST", `/delivery/snapshots/${low.snapshotId}/ack`, tokens.consumerB, { outcome: "FAILED", errorCode: "OLDGEN", errorMessage: "stale failure" }, 202);
+    st = (await api("GET", `/delivery/subscriptions/${subB}/status`, tokens.admin, undefined, 200)).body;
+    if (st.state === "FAILED") throw new Error(`a FAILED of OLDER gen ${low.generation} wrongly flipped a newer INSTALLED gen ${high.generation} to FAILED`);
+    if (st.lastErrorCode !== undefined || st.lastErrorGeneration !== undefined) throw new Error(`older-generation failure must not surface as an active error: ${JSON.stringify(st)}`);
+    if (st.lastInstalledGeneration !== high.generation) throw new Error(`lastInstalledGeneration regressed to ${st.lastInstalledGeneration}`);
+
+    // [case 5] A FAILED of a strictly NEWER generation -> FAILED, error bound to THAT generation.
+    const higher = await buildAndFetch(subB, tokens.consumerB);
+    await api("POST", `/delivery/snapshots/${higher.snapshotId}/ack`, tokens.consumerB, { outcome: "FAILED", errorCode: "NEWGEN", errorMessage: "new failure" }, 202);
+    st = (await api("GET", `/delivery/subscriptions/${subB}/status`, tokens.admin, undefined, 200)).body;
+    if (st.state !== "FAILED") throw new Error(`a FAILED of newer gen ${higher.generation} must be FAILED, got ${st.state}`);
+    if (st.lastErrorCode !== "NEWGEN" || st.lastErrorGeneration !== higher.generation) throw new Error(`error must bind to the effective (newest) generation ${higher.generation}: ${JSON.stringify(st)}`);
+    if (st.lastInstalledGeneration !== high.generation) throw new Error(`lastInstalled must remain the last good install gen ${high.generation}, got ${st.lastInstalledGeneration}`);
+
+    // [case 4] A later INSTALLED of the same-or-newer generation clears the FAILED headline.
+    await api("POST", `/delivery/snapshots/${higher.snapshotId}/ack`, tokens.consumerB, { outcome: "INSTALLED" }, 202);
+    st = (await api("GET", `/delivery/subscriptions/${subB}/status`, tokens.admin, undefined, 200)).body;
+    if (st.state === "FAILED") throw new Error(`a later INSTALLED of gen ${higher.generation} must clear the FAILED headline, got ${st.state}`);
+    if (st.lastErrorCode !== undefined || st.lastErrorGeneration !== undefined) throw new Error(`error must clear once the effective ack is INSTALLED: ${JSON.stringify(st)}`);
+    if (st.lastInstalledGeneration !== higher.generation) throw new Error(`lastInstalledGeneration should advance to ${higher.generation}, got ${st.lastInstalledGeneration}`);
+
+    return `install gen ${high.generation} -> ${installedState}; late FAILED of OLDER gen ${low.generation} stayed non-FAILED (no active error); FAILED of NEWER gen ${higher.generation} -> FAILED (lastErrorGeneration=${higher.generation}, lastInstalled stayed ${high.generation}); later INSTALLED of gen ${higher.generation} cleared the error and advanced lastInstalled to ${higher.generation}`;
+  });
+
+  // ---------------------------------------------------------------- G12 (D: reference-consumer manifest binding)
+  await group(12, "reference consumer fail-closed manifest binding: a snapshot whose subscriptionId != the requested --subscription is REJECTED before any download/install; the active replica + meta stay byte-identical and NO ack is sent", async () => {
+    const cn = await spawnConsumerDb(`bind-${tag}`);
+    try {
+      // Legit baseline install for consumerB/subB, so there is a real active replica + meta to protect.
+      const good = runReferenceConsumer(STAGING.consumerBClientId, dotenv.CONSUMER_B_CLIENT_SECRET, subB, cn, { build: true });
+      if (good.outcome !== "INSTALLED") throw new Error(`baseline install expected INSTALLED, got ${JSON.stringify(good)}`);
+      const beforeReplica = dumpReplica(cn);
+      const metaSql = "SELECT coalesce(subscription_id::text,'none')||'|'||coalesce(snapshot_id::text,'none')||'|'||coalesce(generation::text,'none')||'|'||coalesce(entity_type,'none') FROM delivery_replica_meta;";
+      const beforeMeta = consumerPsql(cn, metaSql);
+      const acksBefore = ackCount(good.snapshotId);
+
+      // Mismatch: request --subscription subA but a snapshot that belongs to subB (fetchable by
+      // consumerB, which owns it) — manifest.subscriptionId (subB) != the requested subA.
+      const mismatch = runReferenceConsumer(STAGING.consumerBClientId, dotenv.CONSUMER_B_CLIENT_SECRET, subA, cn, { snapshot: good.snapshotId });
+      if (mismatch.outcome !== "REJECTED" || mismatch.stage !== "binding") throw new Error(`expected REJECTED at manifest binding, got ${JSON.stringify(mismatch)}`);
+      if (mismatch.acked !== false) throw new Error(`binding rejection must not acknowledge: ${JSON.stringify(mismatch)}`);
+      if (dumpReplica(cn) !== beforeReplica) throw new Error("binding rejection changed the local replica (must be byte-identical)");
+      const afterMeta = consumerPsql(cn, metaSql);
+      if (afterMeta !== beforeMeta) throw new Error(`binding rejection changed replica_meta: ${beforeMeta} -> ${afterMeta}`);
+      if (ackCount(good.snapshotId) !== acksBefore) throw new Error("binding rejection recorded an ack in DataPulse (expected none)");
+
+      return `--subscription ${subA} --snapshot <subB's snapshot ${good.snapshotId}> -> REJECTED at binding before any download; local replica + meta byte-identical (${afterMeta}); zero acks recorded`;
+    } finally {
+      teardownConsumerDb(cn);
+    }
+  });
+
+  // ---------------------------------------------------------------- G13 (E: consumer-owned replica monotonicity)
+  await group(13, "reference consumer replica monotonicity: a stale (lower-generation) install is fail-closed refused inside the local transaction; the replica/meta stay at the higher generation and NO ack is sent; a same-generation reinstall converges byte-identical", async () => {
+    const cn = await spawnConsumerDb(`mono-${tag}`);
+    try {
+      const low = await buildAndFetch(subB, tokens.consumerB);
+      const high = await buildAndFetch(subB, tokens.consumerB);
+      if (high.generation <= low.generation) throw new Error(`need strictly increasing generations, got ${low.generation}/${high.generation}`);
+
+      // Install the HIGHER generation first.
+      const installHigh = runReferenceConsumer(STAGING.consumerBClientId, dotenv.CONSUMER_B_CLIENT_SECRET, subB, cn, { snapshot: high.snapshotId });
+      if (installHigh.outcome !== "INSTALLED") throw new Error(`install high expected INSTALLED, got ${JSON.stringify(installHigh)}`);
+      const afterHighReplica = dumpReplica(cn);
+      const metaGenHigh = consumerPsql(cn, "SELECT generation FROM delivery_replica_meta;");
+      if (metaGenHigh !== String(high.generation)) throw new Error(`meta generation ${metaGenHigh} != installed ${high.generation}`);
+
+      // Attempt to install the LOWER generation -> fail-closed guard refusal: no replace, no ack.
+      const acksLowBefore = ackCount(low.snapshotId);
+      const stale = runReferenceConsumer(STAGING.consumerBClientId, dotenv.CONSUMER_B_CLIENT_SECRET, subB, cn, { snapshot: low.snapshotId });
+      if (stale.outcome !== "REJECTED" || stale.stage !== "local-install-guard") throw new Error(`stale (lower-gen) install expected REJECTED at local-install-guard, got ${JSON.stringify(stale)}`);
+      if (stale.ack && stale.ack.attempted) throw new Error(`stale install must not acknowledge: ${JSON.stringify(stale)}`);
+      if (dumpReplica(cn) !== afterHighReplica) throw new Error("stale install changed the replica (must stay at the higher generation)");
+      const metaGenAfterStale = consumerPsql(cn, "SELECT generation FROM delivery_replica_meta;");
+      if (metaGenAfterStale !== String(high.generation)) throw new Error(`stale install regressed meta generation to ${metaGenAfterStale} (expected ${high.generation})`);
+      if (ackCount(low.snapshotId) !== acksLowBefore) throw new Error("stale install recorded an ack in DataPulse (expected none)");
+
+      // A same-generation reinstall of the higher snapshot is an idempotent no-op replace.
+      const reinstall = runReferenceConsumer(STAGING.consumerBClientId, dotenv.CONSUMER_B_CLIENT_SECRET, subB, cn, { snapshot: high.snapshotId, noAck: true });
+      if (reinstall.outcome !== "INSTALLED") throw new Error(`same-generation reinstall expected INSTALLED, got ${JSON.stringify(reinstall)}`);
+      if (dumpReplica(cn) !== afterHighReplica) throw new Error("same-generation reinstall changed the replica (must be byte-identical)");
+
+      return `installed gen ${high.generation}; a stale gen ${low.generation} install was fail-closed REJECTED at the replica guard (meta stayed ${high.generation}, replica byte-identical, zero acks); a same-generation reinstall converged byte-identical`;
+    } finally {
+      teardownConsumerDb(cn);
+    }
   });
 
   if (mainCn) teardownConsumerDb(mainCn);

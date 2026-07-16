@@ -88,6 +88,7 @@ function parseArgs(argv) {
 
 const asleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const sha256Hex = (buffer) => createHash("sha256").update(buffer).digest("hex");
+const countNewlines = (buffer) => { let n = 0; for (const b of buffer) if (b === 0x0a) n += 1; return n; };
 
 function sqlLiteral(value) {
   if (value === null || value === undefined) return "NULL";
@@ -163,6 +164,19 @@ async function resolveManifest(args, token) {
   const res = await api("GET", `/delivery/subscriptions/${args.subscription}/snapshots/current`, token);
   if (res.status !== 200) throw new Error(`GET current -> ${res.status}: ${JSON.stringify(res.body)}`);
   return res.body;
+}
+
+// Fail-closed: the manifest the server returned MUST be the exact snapshot/subscription the caller
+// asked for. Without this, `--subscription A --snapshot <B's snapshot>` would silently install B's
+// data into A's local replica. Checked BEFORE any part download or local write.
+function manifestBindingError(args, manifest) {
+  if (args.snapshot && manifest.snapshotId !== args.snapshot) {
+    return `manifest snapshotId ${manifest.snapshotId} != requested --snapshot ${args.snapshot}`;
+  }
+  if (manifest.subscriptionId !== args.subscription) {
+    return `manifest subscriptionId ${manifest.subscriptionId} != requested --subscription ${args.subscription}`;
+  }
+  return null;
 }
 
 async function acknowledge(snapshotId, token, outcome, errorCode, errorMessage) {
@@ -251,8 +265,23 @@ function verifyByteLevel(manifest, partsData) {
     if (gotSha !== want.sha256) {
       throw new Error(`part ${want.partNumber} SHA-256 mismatch: downloaded bytes hash to ${gotSha}, manifest declares ${want.sha256}`);
     }
+    // The server's X-Content-SHA256 transport header must corroborate the manifest's per-part sha,
+    // tying the bytes actually delivered on the wire to the immutable manifest (not just to itself).
+    if (got.sha256Header !== want.sha256) {
+      throw new Error(`part ${want.partNumber} X-Content-SHA256 header ${got.sha256Header} disagrees with the manifest sha ${want.sha256}`);
+    }
+    // Per-part item count == NDJSON line count (every framed line, including the part's last, ends
+    // with LF), checked at BYTE level against the manifest's declared per-part itemCount.
+    const lineCount = countNewlines(got.bytes);
+    if (lineCount !== want.itemCount) {
+      throw new Error(`part ${want.partNumber} item-count mismatch: ${lineCount} NDJSON line(s) but manifest declares itemCount ${want.itemCount}`);
+    }
   }
   const stream = Buffer.concat(partsData.map((p) => p.bytes));
+  // Total received bytes must equal the manifest's declared whole-snapshot byteCount.
+  if (stream.length !== manifest.byteCount) {
+    throw new Error(`total byte-count mismatch: reassembled ${stream.length} bytes, manifest declares byteCount ${manifest.byteCount}`);
+  }
   const streamSha = sha256Hex(stream);
   if (streamSha !== manifest.streamSha256) {
     throw new Error(`ordered-stream SHA-256 mismatch: reassembled bytes hash to ${streamSha}, manifest declares ${manifest.streamSha256}`);
@@ -367,6 +396,38 @@ function replicaRowValues(item) {
   return `(${sqlLiteral(item.entityId)}::uuid, ${item.goldenVersion}, ${item.schemaVersion}, ${sqlLiteral(item.publishedAt)}::timestamptz, ${item.projectionRevision}, ${item.contractRevision}, ${sqlLiteral(JSON.stringify(item.data))}::jsonb)`;
 }
 
+// Consumer-owned replica monotonicity + identity guard, run FIRST inside the SAME install
+// transaction. It locks the singleton meta row (FOR UPDATE) and, once a prior generation exists,
+// fails CLOSED on: a different subscription/entity identity (a snapshot of a DIFFERENT subscription
+// must never silently overwrite this replica), or an incoming generation strictly LOWER than the
+// installed one (a stale/older snapshot must never regress the replica). Same-or-newer generation
+// of the SAME identity is allowed (a same-generation reinstall is an idempotent no-op replace). The
+// FOR UPDATE lock serializes concurrent installs on the meta row, so in ANY completion order the
+// older install either blocks then refuses, or is cleanly superseded — the old generation can never
+// remain active. Refusals raise SQLSTATE 55000 with a 'replica-guard:' marker the caller maps to a
+// fail-closed REJECTED (no replace, no acknowledgement).
+function guardStatement(manifest) {
+  const sub = `${sqlLiteral(manifest.subscriptionId)}::uuid`;
+  const entity = sqlLiteral(manifest.entityType);
+  const gen = Number(manifest.generation);
+  return `DO $guard$
+DECLARE cur RECORD;
+BEGIN
+  SELECT subscription_id, snapshot_id, generation, entity_type INTO cur FROM delivery_replica_meta WHERE singleton FOR UPDATE;
+  IF cur.generation IS NOT NULL THEN
+    IF cur.subscription_id IS DISTINCT FROM ${sub} THEN
+      RAISE EXCEPTION 'replica-guard: subscription identity change refused (installed % vs incoming %)', cur.subscription_id, ${sub} USING ERRCODE = '55000';
+    END IF;
+    IF cur.entity_type IS DISTINCT FROM ${entity} THEN
+      RAISE EXCEPTION 'replica-guard: entity-type identity change refused (installed % vs incoming %)', cur.entity_type, ${entity} USING ERRCODE = '55000';
+    END IF;
+    IF ${gen} < cur.generation THEN
+      RAISE EXCEPTION 'replica-guard: generation monotonicity refused (incoming % < installed %)', ${gen}, cur.generation USING ERRCODE = '55000';
+    END IF;
+  END IF;
+END $guard$;`;
+}
+
 // staging -> validate (already done by verify*) -> atomic replace. The whole replace is ONE
 // transaction: readers of delivery_replica never see a partial state, and a master absent from
 // the new full item set is simply never re-inserted (the DELETE+INSERT-from-staging IS the
@@ -385,18 +446,24 @@ function stagingAndReplaceStatements(manifest, items) {
   ];
 }
 
+function guardRefusal(out) {
+  return /replica-guard:/.test(out) ? (out.split("\n").find((l) => /replica-guard:/.test(l)) ?? out).trim() : null;
+}
+
 async function installAtomically(manifest, items, fault) {
   ensureReplicaSchema();
+  const guard = guardStatement(manifest);
   const statements = stagingAndReplaceStatements(manifest, items);
 
   if (fault === "kill-before-commit") {
     const session = openDbSession();
     try {
       await session.exec("BEGIN;");
-      // Everything up to and including the replace is applied and CONFIRMED (via the marker
-      // protocol) inside the open transaction — then the process is killed BEFORE any COMMIT is
-      // ever sent. Postgres rolls back the whole transaction when the backend's connection drops.
-      for (const statement of statements) {
+      // The monotonicity/identity guard runs first inside the open transaction, then everything up
+      // to and including the replace is applied and CONFIRMED (via the marker protocol) — then the
+      // process is killed BEFORE any COMMIT is ever sent. Postgres rolls back the whole transaction
+      // when the backend's connection drops.
+      for (const statement of [guard, ...statements]) {
         await session.exec(statement);
       }
       session.hardKill();
@@ -414,15 +481,23 @@ async function installAtomically(manifest, items, fault) {
     const idx = statements.indexOf("DELETE FROM delivery_replica;");
     const withFault = [...statements];
     withFault.splice(idx + 2, 0, "INSERT INTO delivery_replica(entity_id, golden_version, schema_version, published_at, projection_revision, contract_revision, data) VALUES (NULL, 0, 0, now(), 0, 0, '{}'::jsonb);");
-    const script = ["BEGIN;", ...withFault, "COMMIT;"].join("\n");
+    const script = ["BEGIN;", guard, ...withFault, "COMMIT;"].join("\n");
     const result = oneShotPsql(script, { allowFail: true });
     if (result.status === 0) throw new Error("sql-fail-mid-install: the deliberately invalid statement did not fail (test harness bug)");
     return { committed: false, failed: true, reason: `local SQL error mid-install: ${result.out.split("\n").find((l) => /ERROR/i.test(l)) ?? result.out}` };
   }
 
-  const script = ["BEGIN;", ...statements, "COMMIT;"].join("\n");
-  oneShotPsql(script);
-  return { committed: true };
+  const script = ["BEGIN;", guard, ...statements, "COMMIT;"].join("\n");
+  const result = oneShotPsql(script, { allowFail: true });
+  if (result.status === 0) return { committed: true };
+  const refusal = guardRefusal(result.out);
+  if (refusal) {
+    // The replica guard fail-closed: stale generation or a different subscription/entity identity.
+    // The transaction aborted with NO replace; the caller sends NO acknowledgement.
+    return { committed: false, refused: true, reason: refusal };
+  }
+  // Any other local failure is a genuine unexpected error — fail loud.
+  throw new Error(`unexpected local install failure: ${result.out}`);
 }
 
 // ------------------------------------------------------------------ main
@@ -436,6 +511,13 @@ async function main() {
 
   const rawManifest = await resolveManifest(args, token);
   log(`manifest snapshot=${rawManifest.snapshotId} generation=${rawManifest.generation} parts=${rawManifest.partCount} items=${rawManifest.itemCount}`);
+
+  const bindingError = manifestBindingError(args, rawManifest);
+  if (bindingError) {
+    log(`REJECTED at manifest binding (fail-closed, before any download or local write): ${bindingError}`);
+    emit({ ok: true, outcome: "REJECTED", stage: "binding", reason: bindingError, snapshotId: rawManifest.snapshotId, subscriptionId: args.subscription, acked: false });
+    return;
+  }
 
   const downloaded = [];
   for (const part of [...rawManifest.parts].sort((a, b) => a.partNumber - b.partNumber)) {
@@ -474,10 +556,15 @@ async function main() {
       ackResult = { attempted: true, status: res.status, outcome: "FAILED" };
       log(`sent FAILED acknowledgement -> HTTP ${res.status}`);
     } else {
-      log("NO acknowledgement sent (crash-simulation or --no-ack)");
+      log("NO acknowledgement sent (crash-simulation, replica-guard refusal, or --no-ack)");
     }
     emit({
-      ok: true, outcome: install.crashed ? "REJECTED" : "INSTALL_FAILED", stage: "local-install", reason: install.reason,
+      ok: true,
+      // A genuine local SQL error is an INSTALL_FAILED (a FAILED ack is a true report); a crash or a
+      // fail-closed replica-guard refusal is a REJECTED with NO acknowledgement of any outcome.
+      outcome: install.failed ? "INSTALL_FAILED" : "REJECTED",
+      stage: install.refused ? "local-install-guard" : "local-install",
+      reason: install.reason,
       snapshotId: rawManifest.snapshotId, subscriptionId: args.subscription, ack: ackResult,
     });
     return;

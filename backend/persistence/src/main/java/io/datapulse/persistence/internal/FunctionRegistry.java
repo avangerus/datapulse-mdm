@@ -224,10 +224,14 @@ public final class FunctionRegistry {
             Map.entry("build-delivery-snapshot", binding("mdm_api.build_delivery_snapshot",
                     new SqlParam("p_consumer_id", Kind.UUID),
                     new SqlParam("p_subscription_id", Kind.UUID))),
-            // Consumer Delivery acknowledgement (V0028, P3-I3-S2): append-only install-outcome
-            // ledger entry. consumerId/subscriptionId are resolved and authority-checked inside the
-            // function itself (from p_snapshot_id + the asserted actor), not client-supplied.
+            // Consumer Delivery acknowledgement (V0029, P3-I3-S2 correction): append-only
+            // install-outcome ledger entry. p_consumer_id is the caller's CANONICAL consumer id
+            // (the controller resolved it from the verified iss+sub); the function authorizes the
+            // ack PRIMARILY by v_sub.consumer_id = p_consumer_id (exact identity), closing the
+            // same-sub/different-iss bypass a sub-only check allowed. Order matches the V0029 SQL
+            // signature: p_consumer_id then p_snapshot_id.
             Map.entry("record-delivery-ack", binding("mdm_api.record_delivery_ack",
+                    new SqlParam("p_consumer_id", Kind.UUID),
                     new SqlParam("p_snapshot_id", Kind.UUID),
                     new SqlParam("p_outcome", Kind.TEXT),
                     new SqlParam("p_error_code", Kind.TEXT),

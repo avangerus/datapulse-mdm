@@ -236,10 +236,12 @@ public class DeliveryController {
     // Consumer-reported install outcome for one immutable snapshot. INSTALLED must be sent only
     // after the consumer's own local atomic replace has committed; FAILED reports an install error.
     // Authority is the SAME verified (iss, sub) identity as every other consume-contour endpoint:
-    // resolveConsumer rejects an unregistered/inactive caller (covers a delivery-admin token, which
-    // never carries mdm:consume in the first place) 403; cross-tenant/cross-consumer ownership of
-    // the snapshot itself is then decided by the database (42501 -> 403), never by a pre-check that
-    // would leak a 404 for an authority violation.
+    // resolveConsumer maps the token to the caller's CANONICAL consumer id (rejecting an
+    // unregistered/inactive caller — which covers a delivery-admin token, denied a step earlier at
+    // the SCOPE layer — with 403). That canonical id is threaded to the DB as the authorization
+    // principal, so the ack is authorized by the EXACT (iss+sub-resolved) consumer, not by sub
+    // alone; cross-tenant/cross-consumer ownership of the snapshot is decided by the database
+    // (42501 -> 403), never by a pre-check that would leak a 404 for an authority violation.
     @PostMapping("/snapshots/{snapshotId}/ack")
     @PreAuthorize("hasAuthority('SCOPE_mdm:consume')")
     public ResponseEntity<AcceptedCommand> acknowledgeSnapshot(
@@ -250,9 +252,9 @@ public class DeliveryController {
             @Valid @RequestBody AcknowledgeSnapshotBody body
     ) {
         var tenant = requestContexts.tenantOf(jwt);
-        resolveConsumer(jwt, tenant);
+        var consumerId = resolveConsumer(jwt, tenant);
         var context = requestContexts.commandContext(jwt, correlationId);
-        var id = delivery.acknowledgeSnapshot(context, idempotencyKey, snapshotId, body.outcome(), body.errorCode(), body.errorMessage());
+        var id = delivery.acknowledgeSnapshot(context, idempotencyKey, consumerId, snapshotId, body.outcome(), body.errorCode(), body.errorMessage());
         return ResponseEntity.accepted().body(new AcceptedCommand(id, "accepted"));
     }
 
@@ -321,7 +323,7 @@ public class DeliveryController {
         return new DeliveryStatusResponse(v.subscriptionId(), v.consumerId(), v.entityType(), v.targetFreshnessSeconds(), v.state(),
                 v.lastInstalledSnapshotId(), v.lastInstalledGeneration(), v.lastInstalledAt(),
                 v.snapshotFinalizedAt(), v.ageSeconds(), v.lastAckAt(),
-                v.lastErrorCode(), v.lastErrorMessage(), v.lastErrorAt());
+                v.lastErrorCode(), v.lastErrorMessage(), v.lastErrorGeneration(), v.lastErrorAt());
     }
 
     private static QuarantineEntryResponse toQuarantineEntry(DeliveryReadPort.QuarantineEntryView v) {
@@ -405,7 +407,7 @@ public class DeliveryController {
             UUID subscriptionId, UUID consumerId, String entityType, int targetFreshnessSeconds, String state,
             UUID lastInstalledSnapshotId, Long lastInstalledGeneration, Instant lastInstalledAt,
             Instant snapshotFinalizedAt, Long ageSeconds, Instant lastAckAt,
-            String lastErrorCode, String lastErrorMessage, Instant lastErrorAt
+            String lastErrorCode, String lastErrorMessage, Long lastErrorGeneration, Instant lastErrorAt
     ) {
     }
 
