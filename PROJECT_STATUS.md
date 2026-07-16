@@ -20,8 +20,9 @@
 - OWNER DECISION: Consumer Delivery V1 назначен текущей итерацией **`P3-I3` (IN PROGRESS)**;
   Release Candidate перенесён на `P3-I4`, Production rollout — на `P3-I5`.
 - `P2-I1` — PARTIAL/DEFERRED: Synology Git Server даёт только bare git (нет PR/required CI).
-- Текущая итерация: `P3-I3` — Consumer Delivery V1; **S1 = ACCEPT / DONE (baseline `2ce7450`)**, идёт
-  **S2** (reference consumer, acknowledgement, delivery health — на независимой проверке). `P2-I4`
+- Текущая итерация: `P3-I3` — Consumer Delivery V1; **S1 = ACCEPT / DONE (baseline `2ce7450`)**,
+  **S2 = ACCEPT / DONE (baseline `1173f9a`)**; текущий slice — **S3** (retention/GC и capacity
+  certification, сейчас — read-only blueprint round, реализация не начата). `P2-I4`
   (operations readiness) и `P2-I5` (NFR/security) остаются PLANNED и являются обязательными
   prerequisites до Release Candidate.
 - До production: эксплуатационная готовность (`P2-I4`), NFR/security (`P2-I5`), UAT/pilot,
@@ -62,7 +63,7 @@ Exit gate: ...
 | `P2-I5` | NFR и security | Load/soak, concurrency, tenant penetration, dependency/license checks | PLANNED |
 | `P3-I1` | Supplier Stewardship vertical slice | Рабочий контур ответственного за данные (Обзор, Мастер-данные, Проверка дублей, Заявки, Качество) на реальных API; два раунда независимого UX-аудита пройдены (R1, R2); Публикации и онбординг источников вынесены в P3-I2 | ACCEPT |
 | `P3-I2` | Source onboarding & mapping vertical slice | Контур интеграционного специалиста: источник → CSV → объект → сопоставление → dry run → активация → реальная загрузка через конвейер → мастер-записи; V0018 Control Plane, роль mdm:configure | DONE (CSV) |
-| `P3-I3` | Consumer delivery V1 | Внешний потребитель безопасно обновляет свою локальную реплику периодическим immutable snapshot только явно опубликованного current state | IN PROGRESS (S1 = ACCEPT @ `2ce7450`; S2 на независимой проверке) |
+| `P3-I3` | Consumer delivery V1 | Внешний потребитель безопасно обновляет свою локальную реплику периодическим immutable snapshot только явно опубликованного current state | IN PROGRESS (S1 = ACCEPT @ `2ce7450`; S2 = ACCEPT/DONE @ `1173f9a`; S3 = текущий slice) |
 | `P3-I4` | Release Candidate | Freeze, tag `v0.1.0-rc.1`, SBOM, pinned/signed images, upgrade rehearsal; prerequisites: `P2-I4`, `P2-I5` | PLANNED |
 | `P3-I5` | Production rollout | Backup, миграция, canary, go/no-go и проверенный rollback | PLANNED |
 | `P4-I1` | Post-release stabilization | 24–72 часа наблюдения, triage и подтверждённые SLO | PLANNED |
@@ -1122,7 +1123,7 @@ prerequisites до Release Candidate (`P3-I4`).
 > детерминированная ABBA distinguishing-проба (G23). Независимо подтверждено: acceptance 23/23,
 > ABBA-oracle RED@V0026 / GREEN@V0027, quality/full-gate зелёные. Подразделы ниже — исторические
 > READY-FOR-REVIEW записи проходов S1; не переоткрывать S1 без нового конкретного executable
-> regression. Текущий slice — **S2** (см. раздел «P3-I3-S2» ниже).
+> regression. S2 также принят (ACCEPT-баннер в разделе «P3-I3-S2» ниже); текущий slice — **S3**.
 
 ### P3-I3-S1 — correction pass (READY FOR REVIEW, не самопринято)
 
@@ -1355,6 +1356,15 @@ realm, gate-инструменты не тронуты).
 
 Статус — **READY FOR REVIEW, не самопринято**: `commit` делает координатор после независимого
 вердикта Hoare; distinguishing доказан на V0026-vs-V0027, acceptance зелёный дважды, гейты зелёные.
+
+> **P3-I3-S2 — ACCEPT / DONE (baseline `1173f9a`).** Владелец принял S2 окончательно. Принятая
+> цепочка: `5083aa6` (reference consumer, acknowledgement, delivery health) → `84feb9f`
+> (consolidated correction — точная ack-identity, gen-aware status, consumer binding + monotonicity) →
+> `1173f9a` (evidence-only hardening — изолированные fault-cases, mutation battery, correlation-scoped
+> G9). Независимо подтверждено: Codd (runtime/contract/security review), Hoare (test integrity),
+> mutation battery 4/4, S2 acceptance 14/14, full-gate ALL QUALITY GATES PASSED. Подраздел ниже —
+> историческая READY-FOR-REVIEW запись первого прохода S2 (10/10 evidence-групп на baseline
+> `5083aa6`); не переоткрывать S2 без нового конкретного executable regression. Текущий slice — **S3**.
 
 ### P3-I3-S2 — Reference consumer, acknowledgement, delivery health (READY FOR REVIEW, не самопринято)
 
