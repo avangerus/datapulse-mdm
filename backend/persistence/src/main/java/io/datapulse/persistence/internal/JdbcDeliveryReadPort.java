@@ -95,15 +95,18 @@ public final class JdbcDeliveryReadPort implements DeliveryReadPort {
     @Override
     public Optional<SnapshotView> currentSnapshot(TenantId tenantId, UUID consumerId, UUID subscriptionId) {
         return db.inTransaction(tenantId, connection -> {
-            // Monotonic current: a snapshot built on a newer projection revision always wins,
-            // and generation breaks ties within a revision. The V0026 subscription serial lock
-            // guarantees generation order never inverts projection order, so this can never
-            // prefer an older projection revision that happened to get a later generation.
-            var sql = snapshotSql("sn.subscription_id = ? AND s.consumer_id = ? AND sn.state = 'READY'")
-                    + " ORDER BY sn.projection_revision DESC, sn.generation DESC LIMIT 1";
+            // Single source of "current": the read and the retention janitor (V0031) share ONE
+            // canonical definition — mdm_delivery.current_snapshot_id, the highest-ranked READY
+            // snapshot over a validated projection by (projection_revision DESC, generation DESC).
+            // Resolving current here through that function (instead of re-expressing the ORDER BY
+            // in SQL) guarantees the janitor can never protect a different snapshot than the one a
+            // consumer reads. Ownership (consumer_id) and validated-projection visibility are still
+            // enforced by snapshotSql, so a foreign/quarantined result is filtered out.
+            var sql = snapshotSql("sn.id = mdm_delivery.current_snapshot_id(?, ?) AND s.consumer_id = ? AND sn.state = 'READY'");
             try (var statement = connection.prepareStatement(sql)) {
-                statement.setObject(1, subscriptionId);
-                statement.setObject(2, consumerId);
+                statement.setObject(1, tenantId.value());
+                statement.setObject(2, subscriptionId);
+                statement.setObject(3, consumerId);
                 try (var rs = statement.executeQuery()) {
                     return rs.next() ? Optional.of(readSnapshot(rs)) : Optional.<SnapshotView>empty();
                 }

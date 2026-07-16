@@ -543,11 +543,19 @@ original-набора перед удалением журнала и печат
    `PROBE_CONTAINER_NAMESPACE` (проба чтит префикс — safe-sweep только своих контейнеров),
    HMAC-расписка `"delivery-upgrade"` после завершения. Оракул Keycloak-независим (только
    throwaway-Postgres), поэтому CI-совместим. Он доказывает: (фаза 1) чистая установка
-   `V0001..V0030` даёт retention-поверхность с least privilege (janitor исполним ТОЛЬКО
-   `app_worker`); (фаза 2) НАПОЛНЕННАЯ V0029-база апгрейдится через V0030 — backfill пиннутой
-   гарантии на каждый legacy READY snapshot при byte-identity остальных колонок, end-to-end reclaim
-   с объяснимым RECLAIMED-tombstone (payload удалён, audit+outbox, защищённые новые поколения
-   целы), child-delete guard переживает апгрейд (13/13).
+   `V0001..V0031` даёт retention-поверхность с least privilege (janitor исполним ТОЛЬКО
+   `app_worker`), неослабляемыми retention-knobs и каноническим определением current
+   (`current_snapshot_id`/`ranked_ready_snapshots`); (фаза 2) НАПОЛНЕННАЯ V0029-база апгрейдится
+   через V0030 — backfill пиннутой гарантии на каждый legacy READY snapshot при byte-identity
+   остальных колонок, end-to-end reclaim с объяснимым RECLAIMED-tombstone (payload удалён,
+   audit+outbox, защищённые новые поколения целы), child-delete guard переживает апгрейд;
+   (фаза 3, C1) НАПОЛНЕННАЯ V0030-база апгрейдится через V0031 — слишком короткая пиннутая
+   гарантия поднята ДО серверного floor, более длинная — byte-identical, config больше не
+   ослабляется (18/18 mandatory-checks).
+   C1: стадия больше НЕ самоаттестуется — ребёнок пишет собственную HMAC-расписку
+   (challenge+secret рана, digest миграционного оракула V0029/V0030/V0031, точный состав
+   18 mandatory-checks), и `stageDeliveryUpgrade()` записывает `"delivery-upgrade"` ТОЛЬКО
+   после её верификации (`verifyDeliveryUpgradeReceipt`).
 
 **quality-gate.mjs:**
 2. `"delivery-upgrade"` — в `MANDATORY_STAGE_NAMES` (авторитетная расписочная проверка);
@@ -555,6 +563,12 @@ original-набора перед удалением журнала и печат
    `tools/delivery-v0030-upgrade.mjs` и `tools/delivery-reference-consumer.mjs` — в
    поведенческую deny-матрицу `gateHookIntegrity` (установленный pre-tool обязан ОТКАЗАТЬ
    Bash-записи каждого).
+   C1: новый гейт `gateDeliveryUpgradeWired` (`DELIVERY_UPGRADE`) закрывает false-green
+   структурного grep'а: sha256-пин самой пробы + comment-stripped проверки, что full-gate
+   реально импортирует `verifyDeliveryUpgradeReceipt`, спавнит пробу через `runTracked`,
+   передаёт ребёнку challenge/secret, верифицирует child-расписку и лишь затем пишет
+   `appendReceipt("delivery-upgrade")` — закомментированный/заглушенный вызов, выпотрошенная
+   проба или родительская саморасписка дают красный.
 
 **pre-tool.mjs:**
 3. `tools/delivery-v0030-upgrade.mjs` (замороженный оракул обязательной стадии) и

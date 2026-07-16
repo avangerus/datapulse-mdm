@@ -610,6 +610,54 @@ function gateNumericBoundaryWired() {
   if (!failures.some((entry) => entry.startsWith("NUMERIC_BOUNDARY:"))) ok("NUMERIC_BOUNDARY");
 }
 
+// P3-I3-S3a-C1: prove the mandatory delivery retention/reclaim upgrade probe is genuinely WIRED into
+// tools/full-gate.mjs as a real tracked child spawn whose CHILD-produced HMAC completion receipt is
+// independently verified before the "delivery-upgrade" stage receipt is recorded. This closes the S3a
+// false-green: the pre-existing structural check (gateMandatoryStagesPresent / spawnsAsSubprocess) is
+// satisfied by full-gate.mjs's own descriptive comment that mentions "spawn", so deleting the real
+// `await runTracked(... delivery-v0030-upgrade.mjs ...)` did NOT redden the gate while the parent still
+// self-issued the "delivery-upgrade" receipt (parent self-attestation, not child execution). Here every
+// check runs on the COMMENT-STRIPPED source, so a commented / stubbed / descriptive mention cannot satisfy
+// it, and the probe file itself is sha-pinned so a gutted probe (fewer mandatory checks, weakened
+// migration-oracle digest, hollowed receipt logic) turns this red regardless of internal self-consistency.
+const DELIVERY_UPGRADE_PROBE_SHA256 = "048b4d53349172d17f72d7b6758d3a6e6272be59523182e8639097ecf5f86fca";
+
+function gateDeliveryUpgradeWired() {
+  const probe = "tools/delivery-v0030-upgrade.mjs";
+  if (!existsSync(join(root, probe))) {
+    fail("DELIVERY_UPGRADE", `${probe} is missing`);
+  } else {
+    const actual = createHash("sha256").update(readFileSync(join(root, probe))).digest("hex");
+    if (actual !== DELIVERY_UPGRADE_PROBE_SHA256) {
+      fail("DELIVERY_UPGRADE", `${probe} does not match the pinned probe sha256 (expected ${DELIVERY_UPGRADE_PROBE_SHA256}, got ${actual}) — the delivery-upgrade probe (its mandatory check set / migration-oracle digest / receipt logic) was tampered`);
+    }
+  }
+  // Strip comments so a commented-out call or a descriptive "spawn" comment cannot satisfy any tripwire below.
+  const fullGate = stripComments(read("tools/full-gate.mjs"));
+  // (1) full-gate must IMPORT the child's receipt verifier from the probe module...
+  if (!/import\s*\{[^}]*\bverifyDeliveryUpgradeReceipt\b[^}]*\}\s*from\s*["']\.\/delivery-v0030-upgrade\.mjs["']/.test(fullGate)) {
+    fail("DELIVERY_UPGRADE", "tools/full-gate.mjs does not import verifyDeliveryUpgradeReceipt from ./delivery-v0030-upgrade.mjs");
+  }
+  // (2) ...and SPAWN the probe as a real tracked child (not merely mention it in a comment)...
+  if (!/\brunTracked\s*\([^;]*delivery-v0030-upgrade\.mjs[^;]*;/s.test(fullGate)) {
+    fail("DELIVERY_UPGRADE", "tools/full-gate.mjs does not spawn tools/delivery-v0030-upgrade.mjs via a real tracked child call (a commented or descriptive mention does not count)");
+  }
+  // (3) ...handing the child THIS run's receipt challenge and secret, so the CHILD (not the parent) must
+  // produce the HMAC receipt — a self-issued parent receipt cannot pass verification...
+  if (!/DELIVERY_UPGRADE_RECEIPT_CHALLENGE\s*:/.test(fullGate) || !/DELIVERY_UPGRADE_RECEIPT_SECRET\s*:/.test(fullGate)) {
+    fail("DELIVERY_UPGRADE", "tools/full-gate.mjs does not pass the run's receipt challenge/secret to the delivery-upgrade child; the child cannot produce a verifiable completion receipt");
+  }
+  // (4) ...independently VERIFY that child-produced receipt (runtime proof, not just a call)...
+  if (!/\bverifyDeliveryUpgradeReceipt\s*\(/.test(fullGate)) {
+    fail("DELIVERY_UPGRADE", "tools/full-gate.mjs does not call verifyDeliveryUpgradeReceipt (a child spawn without receipt verification is not proof of execution)");
+  }
+  // (5) ...and record the mandatory "delivery-upgrade" stage receipt (recorded by full-gate ONLY after (4)).
+  if (!/appendReceipt\s*\(\s*["']delivery-upgrade["']\s*\)/.test(fullGate)) {
+    fail("DELIVERY_UPGRADE", "tools/full-gate.mjs does not record the mandatory \"delivery-upgrade\" stage receipt");
+  }
+  if (!failures.some((entry) => entry.startsWith("DELIVERY_UPGRADE:"))) ok("DELIVERY_UPGRADE");
+}
+
 function gateSecretsAndPins() {
   const files = walk(".").filter((path) => !path.startsWith(".git/") && ![".png", ".jpg", ".jar"].includes(extname(path)));
   const secretRules = [
@@ -675,6 +723,7 @@ gateInstallJournal();
 gateHookIntegrity();
 gateMandatoryStagesPresent();
 gateNumericBoundaryWired();
+gateDeliveryUpgradeWired();
 
 for (const gate of pass) console.log(`PASS ${gate}`);
 if (failures.length) {
