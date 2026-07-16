@@ -53,9 +53,9 @@
 //                                              Postgres itself rolls back on disconnect)
 //   DELIVERY_FAULT_ALT_SNAPSHOT, DELIVERY_DISABLE_CHECKS — TEST-ONLY, env-gated (default off). The
 //     first feeds the manifest-snapshot-id fault a real alternate snapshot id; the second disables an
-//     individual verification check (content-sha-header | manifest-byte-count | part-item-count |
-//     snapshot-id-binding) so a mutation battery can prove each is load-bearing. With both unset the
-//     install/verify flow is the production path, byte-for-byte.
+//     individual verification/safety check (content-sha-header | manifest-byte-count | part-item-count |
+//     snapshot-id-binding | start-window) so a mutation battery can prove each is load-bearing. With both
+//     unset the install/verify flow is the production path, byte-for-byte.
 //
 // stdout carries EXACTLY one line: a JSON result object, so a caller can parse it reliably even
 // when stderr carries human-readable progress. Exit code is 0 for "ran to completion" (regardless
@@ -82,9 +82,20 @@ const FAULT_ALT_SNAPSHOT = process.env.DELIVERY_FAULT_ALT_SNAPSHOT || "";
 // prove each is load-bearing (a disabled check must let its matching fault through and INSTALL).
 // Empty by default: with neither DELIVERY_FAULT nor DELIVERY_DISABLE_CHECKS set, the install/verify
 // flow below is the production path unchanged. Ids: content-sha-header | manifest-byte-count |
-// part-item-count | snapshot-id-binding.
+// part-item-count | snapshot-id-binding | start-window.
 const DISABLED_CHECKS = new Set((process.env.DELIVERY_DISABLE_CHECKS || "").split(",").map((s) => s.trim()).filter(Boolean));
 const checkOn = (id) => !DISABLED_CHECKS.has(id);
+
+// Start-window guard (P3-I3-S3a). A snapshot is retained at least until its published
+// manifest.retainedAtLeastUntil; a single min-age floor cannot protect a download STARTED a
+// second before that deadline. So BEFORE downloading, the consumer requires at least
+// START_WINDOW_SECONDS of guaranteed window to remain; short of it, it starts NOTHING (no
+// download, no replica/meta change, no ack) and re-resolves (or builds) current instead. The
+// value tracks the approved envelope (a full install completes well within 15 minutes). The
+// "start-window" id is one more env-gated DELIVERY_DISABLE_CHECKS switch (default ON), so a
+// mutation battery can prove the guard is load-bearing (disable it -> a short-window snapshot
+// is downloaded and installed instead of being skipped).
+const START_WINDOW_SECONDS = Number(process.env.DELIVERY_START_WINDOW_SECONDS || 900);
 
 const KNOWN_FAULTS = new Set([
   "", "tamper-byte", "truncate-part", "reorder-parts", "drop-part", "duplicate-part",
@@ -209,6 +220,45 @@ function manifestBindingError(args, manifest) {
     return `manifest subscriptionId ${manifest.subscriptionId} != requested --subscription ${args.subscription}`;
   }
   return null;
+}
+
+// Seconds of the published retention guarantee still remaining (null when the manifest
+// carries no guarantee, e.g. a pre-retention server — then the guard is a no-op).
+function windowRemainingSeconds(manifest) {
+  if (!manifest || !manifest.retainedAtLeastUntil) return null;
+  const until = Date.parse(manifest.retainedAtLeastUntil);
+  if (Number.isNaN(until)) return null;
+  return (until - Date.now()) / 1000;
+}
+
+// Fail-closed start-window guard: if the requested snapshot has < START_WINDOW_SECONDS of
+// guaranteed window left, abandon it WITHOUT any download/replica/meta change/ack and
+// re-resolve current; if current is also short, build a fresh one. Returns { manifest } to
+// proceed with (possibly switched to current), or { insufficient: true } when even a fresh
+// current cannot offer a sufficient window.
+async function ensureStartWindow(args, manifest, token) {
+  if (!checkOn("start-window")) return { manifest };
+  const remaining = windowRemainingSeconds(manifest);
+  if (remaining === null || remaining >= START_WINDOW_SECONDS) return { manifest };
+  log(`start-window guard: only ${Math.round(remaining)}s of retention guarantee remains (< ${START_WINDOW_SECONDS}s) for snapshot ${manifest.snapshotId}; NOT starting it (no download, no replica/meta change, no ack). Re-resolving current...`);
+  const cur = await api("GET", `/delivery/subscriptions/${args.subscription}/snapshots/current`, token);
+  if (cur.status === 200) {
+    const curRemaining = windowRemainingSeconds(cur.body);
+    if (curRemaining !== null && curRemaining >= START_WINDOW_SECONDS) {
+      log(`re-resolved current snapshot ${cur.body.snapshotId} (${Math.round(curRemaining)}s window) — installing it instead`);
+      return { manifest: cur.body, switched: true };
+    }
+  }
+  const built = await api("POST", `/delivery/subscriptions/${args.subscription}/snapshots`, token, {});
+  if (built.status === 202) {
+    const fresh = await pollManifestReady(built.body.commandId, token);
+    const freshRemaining = windowRemainingSeconds(fresh);
+    if (freshRemaining !== null && freshRemaining >= START_WINDOW_SECONDS) {
+      log(`built a fresh current snapshot ${fresh.snapshotId} (${Math.round(freshRemaining)}s window) — installing it instead`);
+      return { manifest: fresh, switched: true };
+    }
+  }
+  return { insufficient: true };
 }
 
 async function acknowledge(snapshotId, token, outcome, errorCode, errorMessage) {
@@ -593,6 +643,20 @@ async function main() {
     log(`REJECTED at manifest binding (fail-closed, before any download or local write): ${bindingError}`);
     emit({ ok: true, outcome: "REJECTED", stage: "binding", reason: bindingError, snapshotId: rawManifest.snapshotId, subscriptionId: args.subscription, acked: false });
     return;
+  }
+
+  // Start-window guard: BEFORE any download or local write, ensure enough of the published
+  // retention guarantee remains to safely complete the install; otherwise re-resolve/build
+  // current. The bound snapshot is only abandoned for a same-subscription current.
+  const guarded = await ensureStartWindow(args, rawManifest, token);
+  if (guarded.insufficient) {
+    log(`REJECTED at start-window guard (fail-closed): no snapshot with >= ${START_WINDOW_SECONDS}s of guaranteed window is available; nothing downloaded, replica/meta unchanged, no ack`);
+    emit({ ok: true, outcome: "REJECTED", stage: "start-window", reason: `insufficient retention window (< ${START_WINDOW_SECONDS}s) and no sufficient current available`, snapshotId: rawManifest.snapshotId, subscriptionId: args.subscription, acked: false });
+    return;
+  }
+  if (guarded.switched) {
+    log(`start-window guard switched the install target to snapshot ${guarded.manifest.snapshotId} (generation ${guarded.manifest.generation})`);
+    rawManifest = guarded.manifest;
   }
 
   const downloaded = [];

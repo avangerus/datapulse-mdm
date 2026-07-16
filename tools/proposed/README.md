@@ -532,6 +532,60 @@ original-набора перед удалением журнала и печат
 `INSTALL_FAULT=fail-restore-<basename>` и `INSTALL_FAULT=crash-before-gate-restore` (в дополнение к
 `crash-after-copy-<n>`).
 
+### P3-I3-S3a — что добавлено сверх R10 (delivery retention/reclaim mandatory-проводка)
+
+По прецеденту Аудита-8 (обязательная стадия `upgrade` + заморозка её оракула):
+
+**full-gate.mjs:**
+1. Новая обязательная стадия `stageDeliveryUpgrade()` («5c/7 delivery-upgrade») запускает
+   `node tools/delivery-v0030-upgrade.mjs` тем же паттерном, что `stageUpgrade()`: `runTracked()`
+   (трекаемый асинхронный spawn, killable по SIGINT/SIGTERM), run-scoped
+   `PROBE_CONTAINER_NAMESPACE` (проба чтит префикс — safe-sweep только своих контейнеров),
+   HMAC-расписка `"delivery-upgrade"` после завершения. Оракул Keycloak-независим (только
+   throwaway-Postgres), поэтому CI-совместим. Он доказывает: (фаза 1) чистая установка
+   `V0001..V0030` даёт retention-поверхность с least privilege (janitor исполним ТОЛЬКО
+   `app_worker`); (фаза 2) НАПОЛНЕННАЯ V0029-база апгрейдится через V0030 — backfill пиннутой
+   гарантии на каждый legacy READY snapshot при byte-identity остальных колонок, end-to-end reclaim
+   с объяснимым RECLAIMED-tombstone (payload удалён, audit+outbox, защищённые новые поколения
+   целы), child-delete guard переживает апгрейд (13/13).
+
+**quality-gate.mjs:**
+2. `"delivery-upgrade"` — в `MANDATORY_STAGE_NAMES` (авторитетная расписочная проверка);
+   `tools/delivery-v0030-upgrade.mjs` — в `requiredSpawnTargets` (структурный tripwire);
+   `tools/delivery-v0030-upgrade.mjs` и `tools/delivery-reference-consumer.mjs` — в
+   поведенческую deny-матрицу `gateHookIntegrity` (установленный pre-tool обязан ОТКАЗАТЬ
+   Bash-записи каждого).
+
+**pre-tool.mjs:**
+3. `tools/delivery-v0030-upgrade.mjs` (замороженный оракул обязательной стадии) и
+   `tools/delivery-reference-consumer.mjs` (reference consumer, чьи fail-closed
+   byte-level/structural/start-window проверки — load-bearing delivery-доказательства; их
+   distinguishing-статус доказан S3a mutation battery 6/6) добавлены в `PROTECTED_PATHS` и
+   `PROTECTED_NAME_PATTERN`; их канонические single-line `node tools/<name>.mjs`-формы добавлены
+   в Bash-allowlist (как probe-runner/probe-concurrency).
+
+**Осознанные решения состава (зафиксированы, не упущения):**
+- Staging-only суиты (`tools/delivery-s3a-acceptance.mjs`, `tools/delivery-s3a-mutation-battery.mjs`)
+  в mandatory НЕ проведены и НЕ заморожены: им нужен живой Keycloak staging-стенд, которого нет ни в
+  CI, ни в full-gate — та же граница, на которой уже стоят S1/S2 acceptance-суиты (прецедент S2).
+- `node tools/delivery-v0030-upgrade.mjs` НЕ добавлен в required-run-commands `gateAutomation`:
+  `.github/workflows/quality-gates.yml` заморожен и НЕ входит в install-транзакцию bundle, поэтому
+  такое требование сделало бы post-verify свежеустановленного гейта красным до отдельной ручной
+  правки CI → автоматический rollback установки. Прецедент тот же: `node tools/upgrade-probe.mjs`
+  (Аудит-8) тоже не входит в required-run-commands — авторитетное принуждение обеих upgrade-проб
+  живёт в mandatory-стадии full-gate с HMAC-распиской. Рекомендованная (необязательная для гейта)
+  ручная правка CI: шаг `node tools/delivery-v0030-upgrade.mjs` в job `probes` рядом с
+  `node tools/upgrade-probe.mjs`.
+
+**Проверка ЭТОЙ ревизии bundle (до коммита):** синтаксис всех правленых `.mjs` (`node --check`);
+поведенческая проверка предложенного `pre-tool.mjs` живыми PreToolUse-payload'ами (deny
+Edit/Write/Bash-write обоих новых замороженных файлов, allow их канонических exec-форм, allow
+benign-контроль); структурная сверка предложенной пары full-gate/quality-gate (каждый
+`requiredSpawnTargets` проходит `spawnsAsSubprocess` по предложенному full-gate; каждое имя из
+`MANDATORY_STAGE_NAMES` имеет `appendReceipt("<имя>")`); `verify-bundle.mjs` — манифест
+перегенерирован, все хэши сходятся. Полная verify+install-транзакция возможна только на чистом
+дереве на проревьюированном коммите (см. Шаг 0) и остаётся за человеком.
+
 ## Принципиальная граница (не решается внутри репозитория)
 
 Текстовый hook не может остановить команду, которая **не упоминает** защищённый путь:

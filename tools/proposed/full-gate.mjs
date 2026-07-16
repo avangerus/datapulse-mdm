@@ -124,6 +124,12 @@
 //     unrelated, still-running process and `processAlive()` would otherwise
 //     report true forever. The owner-token allow-list in releaseLock() is
 //     unchanged.
+//
+// P3-I3-S3a adds one mandatory stage: stageDeliveryUpgrade() runs the delivery
+// retention/reclaim populated-upgrade probe (tools/delivery-v0030-upgrade.mjs)
+// right after stageUpgrade(), with the identical tracked-spawn / run-scoped
+// container-namespace / HMAC-receipt ("delivery-upgrade") pattern. See the
+// stage's own comment for what the probe proves.
 
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
@@ -571,6 +577,33 @@ async function stageUpgrade() {
   }
 }
 
+// P3-I3-S3a: the delivery retention/reclaim migration-upgrade probe. A second
+// populated-upgrade FROZEN ORACLE in the exact stageUpgrade() mould: it proves
+// (phase 1) a CLEAN V0001..V0030 install exposes the retention surface with
+// least privilege (reclaim janitor executable by app_worker ONLY), and
+// (phase 2) a POPULATED V0029 database upgrades through V0030 — the pinned
+// retention-guarantee backfill lands on every legacy READY snapshot with all
+// other columns byte-identical, an end-to-end reclaim leaves an explainable
+// RECLAIMED metadata tombstone (payload deleted, audit+outbox evidence,
+// protected newer generations intact), and the child-delete guard survives.
+// Keycloak-independent (throwaway postgres only), so the stage is
+// CI-compatible. It runs tools/delivery-v0030-upgrade.mjs as a tracked async
+// spawn() under a run-scoped PROBE_CONTAINER_NAMESPACE (the probe honours the
+// same prefix contract as tools/upgrade-probe.mjs) and appends an HMAC-bound
+// "delivery-upgrade" receipt on completion.
+async function stageDeliveryUpgrade() {
+  log("5c/7 delivery-upgrade", "delivery retention upgrade probe (tools/delivery-v0030-upgrade.mjs): clean V0001..V0030 install + a populated V0029 database upgrades through V0030");
+  const deliveryUpgradeNamespace = `delivery-upgrade-${runId}-`;
+  const deliveryUpgradeEnv = { ...process.env, PROBE_CONTAINER_NAMESPACE: deliveryUpgradeNamespace };
+  activeResources.dbContainerNamePrefixes = [...activeResources.dbContainerNamePrefixes, deliveryUpgradeNamespace];
+  try {
+    await runTracked(process.execPath, [join(root, "tools", "delivery-v0030-upgrade.mjs")], { env: deliveryUpgradeEnv });
+    appendReceipt("delivery-upgrade");
+  } finally {
+    activeResources.dbContainerNamePrefixes = activeResources.dbContainerNamePrefixes.filter((prefix) => prefix !== deliveryUpgradeNamespace);
+  }
+}
+
 function stageComposeSmoke() {
   log("6/7 compose", "build images, start stack, wait for health");
   const project = "datapulse-smoke";
@@ -698,7 +731,7 @@ function stageE2E() {
 // quality-gate.mjs can verify each receipt's HMAC, not just its presence.
 // This is the ONLY place that secret is ever handed to another process.
 function verifyMandatoryStageReceipts() {
-  log("mandatory-stages", `verifying runtime receipts for run ${runId} (probes, probe-concurrency, e2e)`);
+  log("mandatory-stages", `verifying runtime receipts for run ${runId} (probes, probe-concurrency, upgrade, delivery-upgrade, e2e, numeric-corpus)`);
   run(process.execPath, [join(root, "tools", "quality-gate.mjs")], {
     env: { ...process.env, FULL_GATE_RUN_ID: runId, FULL_GATE_RUN_SECRET: runSecret },
   });
@@ -719,6 +752,8 @@ try {
   // Audit-8, requirement 3: the migration-upgrade-safety probe, run right
   // after the role-aware probes stage (same tracked-spawn / namespace pattern).
   await stageUpgrade();
+  // P3-I3-S3a: the delivery retention/reclaim populated-upgrade probe, same pattern.
+  await stageDeliveryUpgrade();
   stageComposeSmoke();
   stageE2E();
   verifyMandatoryStageReceipts();

@@ -3,6 +3,7 @@ package io.datapulse.application.worker;
 import io.datapulse.delivery.api.ConsumerNames;
 import io.datapulse.delivery.api.EventEnvelope;
 import io.datapulse.delivery.api.OutboxReadPort;
+import io.datapulse.persistence.api.DeliveryReadPort;
 import io.datapulse.persistence.api.OverrideReadPort;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -19,6 +20,7 @@ public class PipelineWorker {
 
     private final OutboxReadPort outbox;
     private final OverrideReadPort overrides;
+    private final DeliveryReadPort delivery;
     private final MatchingHandler matching;
     private final GoldenHandler golden;
     private final PublicationHandler publication;
@@ -27,6 +29,7 @@ public class PipelineWorker {
     public PipelineWorker(
             OutboxReadPort outbox,
             OverrideReadPort overrides,
+            DeliveryReadPort delivery,
             MatchingHandler matching,
             GoldenHandler golden,
             PublicationHandler publication,
@@ -34,6 +37,7 @@ public class PipelineWorker {
     ) {
         this.outbox = outbox;
         this.overrides = overrides;
+        this.delivery = delivery;
         this.matching = matching;
         this.golden = golden;
         this.publication = publication;
@@ -43,6 +47,7 @@ public class PipelineWorker {
     @Scheduled(fixedDelayString = "${datapulse.pipeline.poll-interval-ms}")
     public void poll() {
         expireOverrides();
+        reclaimSnapshots();
         drain(ConsumerNames.MATCHING, matching::handle);
         drain(ConsumerNames.GOLDEN, golden::handle);
         drainPublication();
@@ -56,6 +61,22 @@ public class PipelineWorker {
             }
         } catch (RuntimeException exception) {
             log.warn("manual override expiry sweep failed: {}", exception.getMessage());
+        }
+    }
+
+    // P3-I3-S3a: bounded retention garbage collection of published delivery snapshots, driven by
+    // the SAME existing tick as the override-expiry sweep (no separate scheduler or cadence
+    // config). Every protection (current / N previous generations / latest-INSTALLED / published
+    // retention guarantee) lives in mdm_api.reclaim_delivery_snapshots itself; a failed sweep is
+    // logged and retried on the next tick.
+    private void reclaimSnapshots() {
+        try {
+            var reclaimed = delivery.reclaimEligibleSnapshots(batchSize);
+            if (reclaimed > 0) {
+                log.info("reclaimed {} delivery snapshot generations past their retention guarantee", reclaimed);
+            }
+        } catch (RuntimeException exception) {
+            log.warn("delivery snapshot retention sweep failed: {}", exception.getMessage());
         }
     }
 

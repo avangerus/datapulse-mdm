@@ -1537,6 +1537,251 @@ Bundle не устанавливался; git add/commit не выполняли
 **READY FOR REVIEW, не самопринято**: `commit` делает координатор после независимых вердиктов
 Codd/Hoare; приёмка UX/безопасности/инвариантов — отдельным независимым проходом.
 
+### P3-I3-S3a — Snapshot retention & garbage collection (READY FOR REVIEW, не самопринято)
+
+**Coordinate:** `P3-I3-S3a`. Поверх принятого S2-baseline `1173f9a` (V0001..V0029 не редактируются
+байт-в-байт). Устаревшая derived-payload опубликованных снимков освобождает измеримое место, при этом
+metadata-tombstone, ack/audit-история и freshness остаются корректны; защищённые и безопасно начатые
+загрузки не ломаются; reclaim crash-safe, tenant-bound и объясним через audit + outbox. Добавляет ровно
+то, что в IN SCOPE слайса: V0030-миграция, one-way READY→RECLAIMED tombstone без физического DELETE
+родителя, retention-config + публичное manifest-поле, owner-410/foreign-404, reference-consumer
+start-window guard, OpenAPI + перегенерированные контракты, probes/mutation/crash/upgrade.
+
+**Новые файлы:**
+- `database/migrations/V0030__consumer_delivery_retention_reclaim.sql` — append-only. (1) три retention-ручки
+  на singleton `delivery_config` (`retention_min_hours` DEFAULT 24 / `retention_freshness_multiplier`
+  DEFAULT 2 / `retention_protected_generations` DEFAULT 2, каждая CHECK ≥ 0; app_runtime сохраняет только
+  SELECT). (2) `delivery_snapshot.retained_at_least_until timestamptz` — публично пиннится при
+  финализации. (3) admit RECLAIMED: авто-именованный V0024 state-CHECK находится по своему value-set
+  (не по угаданному имени, fail-loud RAISE если отсутствует), DROP + re-add суперсетом. (4)
+  `mdm_delivery.snapshot_retention_floor(...)` — единственный источник формулы `finalized_at +
+  GREATEST(make_interval(hours=>min), make_interval(secs=>mult×freshness))`. (5) `CREATE OR REPLACE
+  guard_snapshot_finalized`: DELETE всегда запрещён; BUILDING→READY пиннит `retained_at_least_until`
+  от freshness В ЭТОТ МОМЕНТ; ровно один новый UPDATE — one-way READY→RECLAIMED со всеми immutable-колонками
+  `IS NOT DISTINCT`; отдельная ветка backfill NULL→value для legacy READY. (6) backfill существующих READY.
+  (7) сужение item/part-immutability: старые триггеры уходили в общий `reject_mutation` (все UPDATE/DELETE);
+  новый `guard_snapshot_child_mutation` по-прежнему запрещает всякий UPDATE, но пускает DELETE ТОЛЬКО когда
+  родитель уже RECLAIMED (общий `reject_mutation` не тронут — от него зависят другие frozen-таблицы).
+  (8) `mdm_api.reclaim_delivery_snapshots(p_limit)` — bounded (1..1000) janitor по идиоме V0011
+  `expire_manual_overrides`: SECURITY DEFINER, `FOR UPDATE SKIP LOCKED`, SNAP-лок (тот же класс+ключ, что
+  build/set_projection) берётся ПЕРВЫМ, повторная проверка eligibility под локом, tombstone→delete
+  parts→delete items→один audit_event + один outbox_event на generation; `GRANT EXECUTE` только app_worker.
+- `tools/delivery-s3a-acceptance.mjs` — 10 live evidence-групп против staging + throwaway consumer-Postgres
+  (переиспользует экспортируемые хелперы `delivery-s2-acceptance.mjs`).
+- `tools/delivery-s3a-mutation-battery.mjs` — 6 mutation-классов; каждый red-ит свой load-bearing механизм
+  (control = механизм на месте → безопасно; mutation = механизм убран/обойдён → запрещённый исход).
+- `tools/delivery-v0030-upgrade.mjs` — throwaway-oracle в две фазы (стиль `delivery-v0029-upgrade.mjs`):
+  clean install V0001..V0030 + populated V0029→V0030 upgrade (backfill, byte-identity, end-to-end reclaim).
+
+**Изменённые файлы (только добавления, ни один существующий метод не переименован/не удалён):**
+- `backend/persistence/.../api/DeliveryReadPort.java` — `isReclaimedForConsumer(tenant,consumerId,snapshotId)`
+  + поле `Instant retainedAtLeastUntil` в `SnapshotView` + `reclaimEligibleSnapshots(limit)` (bounded
+  janitor-вызов для worker-тика).
+- `backend/persistence/.../internal/JdbcDeliveryReadPort.java` — реализация `isReclaimedForConsumer`
+  (`SELECT 1 … JOIN delivery_subscription ON consumer_id … AND state='RECLAIMED'` — ownership-предикат
+  `s.consumer_id=?` load-bearing) + `sn.retained_at_least_until` в `snapshotSql`/маппинге +
+  `reclaimEligibleSnapshots` — `SELECT mdm_api.reclaim_delivery_snapshots(?)` на `workerDb` (пул
+  app_worker), байт-в-байт идиома `JdbcOverrideReadPort.expireOverdueOverrides`.
+- `backend/persistence/.../api/Persistence.java` — `JdbcDeliveryReadPort` получает второй аргумент
+  `workerDb` (как `JdbcOutboxPort`/`JdbcOverrideReadPort`).
+- `backend/application/.../worker/PipelineWorker.java` — `reclaimSnapshots()` в СУЩЕСТВУЮЩЕМ тике
+  `poll()` сразу после `expireOverrides()`, той же идиомой: bounded `batchSize`
+  (`datapulse.pipeline.batch-size`, 25), try/catch + warn-лог, retry следующим тиком; никакого
+  нового scheduler/конфига cadence.
+- `backend/application/.../web/DeliveryController.java` — `getSnapshot()`: если снимок присутствует →
+  manifest (с `retainedAtLeastUntil`); иначе если `isReclaimedForConsumer` → `410 GONE` (ProblemDetail,
+  «re-resolve the current snapshot»); иначе `404` (без утечки существования чужому). Поле добавлено в
+  `SnapshotManifest`.
+- `tools/delivery-reference-consumer.mjs` — fail-closed start-window guard: `windowRemainingSeconds(manifest)`
+  из публичного `retainedAtLeastUntil`; если < `START_WINDOW_SECONDS` (900) — снимок НЕ начинается (ни
+  загрузки, ни изменения реплики/meta, ни ack), re-resolve current (иначе build fresh); env-переключатель
+  `DELIVERY_DISABLE_CHECKS=start-window` (по умолчанию ON) — как остальные именованные проверки, чтобы
+  mutation battery доказала load-bearing.
+- `contracts/openapi/mdm.v1.json` — `retainedAtLeastUntil` в `DeliverySnapshotManifest` (required + properties);
+  `node tools/render-contracts.mjs` → `frontend/src/generated/contracts.ts` без изменений (ни новых
+  операций, ни событий — manifest-поле не меняет генерируемые типы; contracts.ts не редактировался руками).
+- `database/migrations/checksums.json` — одна запись (V0030), только append.
+- `tools/proposed/full-gate.mjs`, `tools/proposed/quality-gate.mjs`, `tools/proposed/pre-tool.mjs`,
+  `tools/proposed/README.md`, `tools/proposed/verify-bundle.mjs` — S3a mandatory-проводка поверх
+  pending-бандла P3-I2-R8..R10 (staging-копии, НЕ установленные frozen-артефакты; состав и результат
+  проверки — в подразделе о bundle ниже).
+
+**Ключевые самостоятельные решения (обоснование — факт репозитория, не предположение):**
+1. **Пин при финализации через `CREATE OR REPLACE` finalize-guard, а не через правку frozen
+   `build_delivery_snapshot`.** Гарантия пиннится ровно в момент BUILDING→READY UPDATE, который делает
+   frozen build; так «позднее уменьшение targetFreshness не укорачивает уже опубликованную гарантию»
+   получается без единой правки замороженного строителя.
+2. **410 отвечает по exact-consumer, 404 — всем остальным.** `isReclaimedForConsumer` — обычный
+   `app_runtime SELECT` под RLS с JOIN на `delivery_subscription.consumer_id` (тот же паттерн, что уже
+   у `currentSnapshot`/`parts`), а не SECURITY DEFINER-обёртка: 410 виден только владельцу reclaimed-снимка;
+   чужой tenant/consumer получает 404 (RLS + ownership-предикат), без утечки существования. `current`
+   никогда не возвращает RECLAIMED (переход односторонний, а reclaim исключает current по recency-буферу).
+3. **Reclaim драйвится СУЩЕСТВУЮЩИМ тиком `PipelineWorker.poll()` — сделано; не введён только
+   scheduler общего назначения.** Проводка байт-в-байт повторяет идиому `expireOverrides`:
+   `reclaimSnapshots()` в том же 2-секундном тике сразу после `expireOverrides()`, bounded
+   `batchSize` (25) за тик, `DeliveryReadPort.reclaimEligibleSnapshots` → `workerDb`
+   (least-privilege app_worker, `FOR UPDATE SKIP LOCKED`), сбой sweep'а логируется и повторяется
+   следующим тиком. Никакого нового scheduler/cadence-конфига сверх существующего тика (общий
+   планировщик — OUT OF SCOPE, и он не нужен). Первая редакция этого решения ошибочно оставляла
+   функцию без продуктового вызывателя («ручной psql под app_worker») — исправлено координаторской
+   сверкой; живое доказательство — G11. Тестируемость — штатными retention-ручками (0 в тесте),
+   без «test mode».
+4. **Порядок tombstone→delete под SNAP-локом + child-guard делают READY-с-недостающей-частью
+   невозможным.** Родитель переводится в RECLAIMED ПЕРЕД удалением детей (child-guard пускает DELETE
+   только при RECLAIMED); всё в одной транзакции — краш откатывает generation целиком. SNAP-лок берётся
+   первым, IDEM никогда, GOLD не трогается — ABBA-цикла с build/set_projection нет.
+5. **Backfill legacy READY проходит сквозь immutability-guard отдельной NULL→value веткой.** Единственный
+   разрешённый переход `retained_at_least_until` из NULL в значение при неизменных прочих колонках;
+   выставленное значение больше не меняется (в reclaim-ветке оно `IS NOT DISTINCT`).
+6. **Физического DELETE родителя нет вообще.** DELETE-бан в finalize-guard безусловен, поэтому FK
+   `delivery_ack → delivery_snapshot` остаётся валидным, freshness по-прежнему берётся от сохранённого
+   `finalized_at`, а reclaim объясняется audit + outbox. Удаляется только derived item/part payload.
+
+**Доказательства (воспроизводимо, локально через Docker):**
+- `node tools/staging.mjs reset --yes && node tools/staging.mjs up` → чистая установка V0001..V0030 через
+  РЕАЛЬНЫЙ `docker-entrypoint-initdb.d` (reclaim-функция присутствует, config 24/2/2, БД пуста).
+- `node tools/delivery-s1-acceptance.mjs` → **23/23** на чистом стенде (подтверждает: два «провала» на
+  уже загрязнённом стенде — G7 «78 non-READY строк» = RECLAIMED-tombstone'ы от моих же S3a-прогонов,
+  которых не было при написании S1; G16 = tenant-2 consumer, зарегистрированный моим MB3/G6 — это
+  test-data pollution, НЕ регрессия V0030; на pristine БД обе зелёные).
+- `node tools/delivery-s2-acceptance.mjs` → **14/14** на свежем стенде.
+- После проводки reclaim в PipelineWorker стенд пересобран с нуля ещё раз (reset + up, чистая
+  V0001..V0030-инициализация, новый образ приложения) и вся линейка перегнана при ЖИВОМ
+  worker-sweep: S1 **23/23**, S2 **14/14**, S3a **11/11**, mutation battery **6/6** — воркер,
+  метущий каждые 2с, не задел ни один прежний инвариант.
+- `node tools/delivery-s3a-acceptance.mjs` → **11/11** (G9: build 202 + set-projection 202 + reclaim
+  raced БЕЗ deadlock и БЕЗ mixed state, bounded SNAP hold; G8 crash-atomicity; **G11 worker-driven:
+  РАБОТАЮЩИЙ PipelineWorker сам reclaim'нул eligible-генерацию за 1120ms (~1 poll-тик) БЕЗ единого
+  ручного janitor-вызова** — payload 0/0, audit+outbox 1/1, current уцелел READY, атрибуция
+  лог-строкой `PipelineWorker … reclaimed 1 delivery snapshot generations past their retention
+  guarantee`). Суита ужесточена под живой worker-sweep: `buildPastGuarantee` держит
+  `protected_generations=1 000 000` на время build (build не открывает глобальное окно для
+  преждевременного sweep), ассерты «стал RECLAIMED» — bounded fail-loud `awaitState` (ручной sweep
+  и воркер гоняются под `FOR UPDATE SKIP LOCKED`, коммит победителя может лечь миллисекундами
+  позже), G8 делает цель eligible ТОЛЬКО внутри падающей транзакции (незакоммиченный config-UPDATE
+  невидим воркеру — легитимный reclaim не может опровергнуть rollback-ассерт).
+- `node tools/delivery-s3a-mutation-battery.mjs` → **6/6** (каждый механизм load-bearing; та же
+  live-worker дисциплина: huge-protected build-окна + bounded-wait в MB3).
+- `node tools/delivery-v0030-upgrade.mjs` → **13/13** (clean install + populated upgrade + backfill +
+  byte-identity + end-to-end reclaim, throwaway-Postgres).
+- `node tools/quality-gate.mjs` → **14/14**.
+- `node tools/full-gate.mjs` → **ALL QUALITY GATES PASSED** (дважды: 172s до проводки reclaim,
+  **338s после проводки** — policy 14/14; backend build+tests BUILD SUCCESSFUL; frontend
+  typecheck+build, 0 vulnerabilities; чистая установка V0001..V0030; probes + probe-concurrency;
+  upgrade-probe; compose smoke; E2E PHASE 1 PASSED; HMAC-bound mandatory-stage receipts).
+
+**Как каждый Exit Evidence демонстрируется (и какая проба покраснела бы при поломке инварианта):**
+1. **Reclaim освобождает измеримое место; tombstone + ack/audit + freshness корректны; драйвится
+   продуктом.** S3a G2 (ручной sweep-оракул) + **G11 (worker-driven: сам РАБОТАЮЩИЙ процесс
+   reclaim'ит из существующего poll-тика, без ручного psql)** + upgrade-probe (`freedBytes`>0,
+   RECLAIMED-tombstone, 3 защищённых READY уцелели). Красная проба: любое ослабление
+   порядка/атомарности оставит частичный payload или потеряет tombstone; удаление проводки из
+   `poll()` покрасит G11 (bounded fail-loud 45s timeout).
+2. **Публичная гарантия = `finalized_at + max(24h, 2×freshness)`, пиннится при финализации, публикуется
+   в manifest, не укорачивается задним числом.** S3a G1 (поле `retainedAtLeastUntil` в manifest);
+   upgrade-backfill (`= finalized_at + 24h`); V0030 §4/§5 (пин в finalize-guard). Красная: сдвинутый
+   пин/формула немедленно разойдётся с ожидаемым значением backfill-пробы.
+3. **Protection: current / latest-INSTALLED / N=2 previous / within-guarantee не reclaim'ятся.** S3a G3
+   + mutation MB2a/MB2b/MB2c: реальная eligibility ИСКЛЮЧАЕТ защищённый снимок, а снятие каждого
+   предиката его ВКЛЮЧАЕТ (предикат load-bearing); реальный reclaim оставляет защищённый READY-с-payload.
+4. **410 владельцу reclaimed, 404 чужому tenant/consumer, current никогда не RECLAIMED.** S3a G6 (owner
+   410, foreign 404, same-sub/different-iss counterexample) + MB3 (ownership-предикат `s.consumer_id=?`
+   load-bearing — его снятие даёт 410-утечку чужому). Красная: 404-ветка вместо 410 владельцу, или
+   утечка существования чужому.
+5. **Start-window guard: ≥900с гарантии чтобы НАЧАТЬ, иначе fail-closed re-resolve/build.** S3a G5 +
+   MB1: с guard'ом < 900с-снимок НЕ устанавливается (guard уводит на current); с
+   `DELIVERY_DISABLE_CHECKS=start-window` — устанавливается (red-ит G5).
+6. **Безопасно начатые загрузки не ломаются: параллельная загрузка byte-identical во время sweep.** S3a
+   G4 (reference consumer INSTALLED byte-identical, пока идёт reclaim). Красная: любой mutating read-path
+   или гонка изменят байты.
+7. **Freshness корректна после reclaim (без NPE/500); tombstone хранит `finalized_at`.** S3a G7.
+   Красная: если бы reclaim удалял/менял `finalized_at` — status/freshness сломались бы.
+8. **Crash-safe: kill после материализации, но ДО commit → generation целиком retained; чистый sweep →
+   целиком reclaimed.** S3a G8 (kill сессии до commit) + одна транзакция в V0030. Красная: неатомарный
+   reclaim оставил бы RECLAIMED-родителя с уцелевшим payload или READY с недостающей частью.
+9. **Bounded, tenant-correct, deadlock-free janitor; SNAP-first lock order; audit+outbox на generation.**
+   S3a G9 (build+set-projection+reclaim без deadlock, bounded SNAP hold, замерено). Красная: IDEM-узел
+   или GOLD в reclaim дали бы ABBA/40P01.
+10. **Populated V0029→V0030 upgrade + clean install.** `delivery-v0030-upgrade.mjs` 13/13 + full-gate
+    stage 4 (clean apply V0001..V0030) + staging `docker-entrypoint-initdb.d`. Красная: backfill,
+    меняющий любую другую колонку, покраснит byte-identity-md5.
+11. **Mutation battery красит (RED):** reclaim current/latest-installed/floor-protected; 410 чужому
+    consumer; READY с удалённой частью; отключённый start-window guard. `delivery-s3a-mutation-battery.mjs`
+    6/6 — каждый mutation-класс реально red-ит свой механизм.
+12. **Физического DELETE нет: DELETE родителя (всегда) и ребёнка при READY-родителе — под app_runtime
+    И под DB-owner.** S3a G10 + MB4 (снятие child-guard в rolled-back txn создаёт READY-с-0-частей →
+    инвариант нарушается; с guard'ом — 55000). Красная: любое ослабление guard'а даст удаление части
+    READY-снимка.
+13. **Предложенный обязательный bundle подготовлен, но НЕ установлен; CI-правка задокументирована; git
+    commit не выполнялся; `git add` — только по директории.** См. подраздел ниже.
+
+**Предложенный обязательный bundle (ПОДГОТОВЛЕН в `tools/proposed/*` и проверен; НЕ установлен —
+установка человеком через verify-bundle + install-bundle):**
+
+Заморожены УСТАНОВЛЕННЫЕ копии гейтов; staging-копии в `tools/proposed/` — штатный канал подготовки
+их замены исполнителем (прецедент: так регистрировалась `upgrade-probe` в Аудите-8, см.
+`tools/proposed/README.md`). Правка выполнена ПОВЕРХ текущего pending-бандла P3-I2-R8..R10
+(NUMERIC_BOUNDARY/INSTALL_JOURNAL и пр.), который ещё НЕ установлен — установленные копии старше
+предложенных; пересинхронизация proposed→installed уничтожила бы pending-изменения и не выполнялась.
+
+Фактический состав S3a-проводки (раздел «P3-I3-S3a — что добавлено сверх R10» в
+`tools/proposed/README.md`):
+- `tools/proposed/full-gate.mjs` — новая обязательная стадия `stageDeliveryUpgrade()`
+  («5c/7 delivery-upgrade»): `runTracked(node tools/delivery-v0030-upgrade.mjs)` c run-scoped
+  `PROBE_CONTAINER_NAMESPACE` (проба чтит префикс — safe-sweep только своих контейнеров) и
+  HMAC-распиской `"delivery-upgrade"`, ровно по паттерну `stageUpgrade()` Аудита-8.
+- `tools/proposed/quality-gate.mjs` — `"delivery-upgrade"` в `MANDATORY_STAGE_NAMES`;
+  `tools/delivery-v0030-upgrade.mjs` в `requiredSpawnTargets`; оба новых frozen-файла — в
+  поведенческую deny-матрицу `gateHookIntegrity`.
+- `tools/proposed/pre-tool.mjs` — `tools/delivery-v0030-upgrade.mjs` (замороженный оракул стадии) и
+  `tools/delivery-reference-consumer.mjs` (fail-closed проверки — load-bearing доказательства, что
+  подтверждено mutation battery) добавлены в `PROTECTED_PATHS`/`PROTECTED_NAME_PATTERN`; их
+  канонические `node tools/<name>.mjs`-формы — в Bash-allowlist.
+- `tools/proposed/verify-bundle.mjs` — MANIFEST перегенерирован (4 изменённых хэша + self-hash);
+  `settings.json`/`e2e-phase1.mjs`/`install-bundle.mjs` НЕ менялись (хэши совпали со старым манифестом).
+- `tools/delivery-v0030-upgrade.mjs` — добавлена поддержка `PROBE_CONTAINER_NAMESPACE` (контракт
+  upgrade-probe); после правки перегнан: **13/13**, контейнеры с префиксом подчищены (0 остатков).
+
+Зафиксированные решения состава:
+- Staging-only суиты (`delivery-s3a-acceptance.mjs`, `delivery-s3a-mutation-battery.mjs`) в mandatory
+  НЕ проведены и НЕ заморожены: им нужен живой Keycloak, которого нет ни в CI, ни в full-gate —
+  прецедент S1/S2 acceptance.
+- `node tools/delivery-v0030-upgrade.mjs` НЕ добавлен в required-run-commands `gateAutomation`:
+  `.github/workflows/quality-gates.yml` заморожен и не входит в install-транзакцию — требование
+  сделало бы post-verify установки красным до ручной CI-правки → автоматический rollback. Прецедент:
+  `node tools/upgrade-probe.mjs` (Аудит-8) тоже не в этом списке; авторитетное принуждение — стадия
+  full-gate + HMAC-расписка. Рекомендованная ручная CI-правка: шаг `node tools/delivery-v0030-upgrade.mjs`
+  в job `probes` рядом с `node tools/upgrade-probe.mjs`.
+
+Проверка bundle (до коммита — всё, что возможно до него):
+- синтаксис: `node --check` всех правленых `.mjs` — OK;
+- поведенческая+структурная самосогласованность будущей установки — 33/33 (harness спавнит
+  ПРЕДЛОЖЕННЫЙ pre-tool живыми PreToolUse-payload'ами: deny Edit/Write/Bash-write/sed-i обоих новых
+  frozen-файлов, allow канонических exec-форм и benign-контролей, регрессия старых защит; каждый
+  `requiredSpawnTargets` проходит точный `spawnsAsSubprocess`-regex предложенного quality-gate по
+  предложенному full-gate; каждое имя `MANDATORY_STAGE_NAMES` имеет `appendReceipt("<имя>")`;
+  staging-only суиты остаются editable);
+- `node tools/proposed/verify-bundle.mjs <HEAD>` → манифест **8/8 [OK]**, reviewed-commit механика
+  PASS; единственный FAIL — git-clean (дерево намеренно грязное до коммита S3a) — **финальный verify
+  возможен только ПОСЛЕ коммита**. Точная последовательность для координатора после независимого
+  ревью (вне Claude Code): `node tools/proposed/verify-bundle.mjs <sha-проревьюированного-коммита>` →
+  `node tools/proposed/install-bundle.mjs <тот-же-sha>` → `node tools/full-gate.mjs` → закоммитить
+  установленные файлы (+ рекомендованная CI-правка).
+- Установленные frozen-копии (`tools/full-gate.mjs`, `tools/quality-gate.mjs`,
+  `.claude/hooks/pre-tool.mjs`, `.claude/settings.json`, `tools/e2e-phase1.mjs`) НЕ тронуты —
+  подтверждено `git status` (ни одной из них нет в изменённых) и sha256-сверкой.
+- Проводка reclaim в PipelineWorker (см. решение №3) bundle НЕ затрагивает: это продуктовый Java-код,
+  собираемый существующей стадией 2 full-gate; ни одной новой стадии/расписки/frozen-файла.
+  Манифест bundle повторно сверен после проводки — 8/8 [OK].
+
+**`git add` миграции — ТОЛЬКО по директории:** `git add database/migrations` (правило проекта —
+добавлять frozen-артефакты по директории). `design/` не индексируется; `.codex/config.toml` не трогался.
+
+Bundle не устанавливался; git add/commit не выполнялись (оставлено в рабочем дереве). Статус —
+**READY FOR REVIEW, не самопринято**: `commit`, финальный verify-bundle и установку bundle делает
+координатор/человек после независимых вердиктов Codd/Hoare; приёмка UX/безопасности/инвариантов —
+отдельным независимым проходом.
+
 ## Правило завершения итерации
 
 Итерация получает `DONE` только когда выполнен её exit gate и сохранены

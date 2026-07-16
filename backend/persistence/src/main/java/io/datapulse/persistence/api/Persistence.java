@@ -41,7 +41,8 @@ public final class Persistence implements AutoCloseable {
         this.masterData = new JdbcMasterDataReadPort(db);
         this.stewardship = new JdbcStewardshipReadPort(db);
         this.changes = new JdbcChangeReadPort(db);
-        this.delivery = new JdbcDeliveryReadPort(db);
+        // Delivery reads run on app_runtime; the bounded retention reclaim sweep alone uses app_worker.
+        this.delivery = new JdbcDeliveryReadPort(db, workerDb);
         this.models = new JdbcModelReadPort(db);
         this.ingestion = new JdbcIngestionReadPort(db);
         this.worker = new JdbcWorkerReadPort(db);
