@@ -89,8 +89,12 @@ public class DeliveryService {
                 subscriptionId, "delivery-snapshot.built.v1", idempotencyKey, 0, "build consumer snapshot", payload));
     }
 
-    public UUID acknowledgeSnapshot(CommandContext context, UUID idempotencyKey, UUID snapshotId, String outcome, String errorCode, String errorMessage) {
+    public UUID acknowledgeSnapshot(CommandContext context, UUID idempotencyKey, UUID consumerId, UUID snapshotId,
+                                    String outcome, String errorCode, String errorMessage) {
         var payload = new HashMap<String, Object>();
+        // The caller's CANONICAL consumer id (resolved by the controller from the verified iss+sub)
+        // is the authorization principal the DB checks against the snapshot's subscription owner.
+        payload.put("consumerId", consumerId);
         payload.put("snapshotId", snapshotId);
         payload.put("outcome", outcome);
         putIfPresent(payload, "errorCode", errorCode);

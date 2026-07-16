@@ -85,13 +85,17 @@ public interface DeliveryReadPort {
     }
 
     /**
-     * {@code state} is one of NEVER_INSTALLED / FRESH / STALE / FAILED. FRESH/STALE is derived
-     * from {@code snapshotFinalizedAt} (the currently-installed snapshot's own cut/finalize time)
-     * against {@code targetFreshnessSeconds}; FAILED overrides that headline whenever the MOST
-     * RECENT acknowledgement of any kind is a FAILED one (a failure more recent than the last
-     * successful install). {@code lastInstalledGeneration} is the highest snapshot generation ever
-     * successfully acknowledged (never regressed by a later, lower-generation ack — see
-     * V0028 {@code mdm_api.record_delivery_ack}), independent of {@code lastAckAt}.
+     * {@code state} is one of NEVER_INSTALLED / FRESH / STALE / FAILED, and it always refers to the
+     * EFFECTIVE acknowledgement: the ack with the highest {@code snapshot_generation} (ties broken
+     * deterministically by {@code acknowledged_at} then a stable tie-breaker). No ack at all is
+     * NEVER_INSTALLED; an effective FAILED ack is FAILED; an effective INSTALLED ack is FRESH/STALE,
+     * derived from that snapshot's own {@code snapshotFinalizedAt} against {@code targetFreshnessSeconds}.
+     * A FAILED ack of a generation LOWER than an already-installed higher generation is history only
+     * and never moves the headline to FAILED; a later INSTALLED of the same-or-newer generation
+     * clears the FAILED headline. {@code lastError*} (including {@code lastErrorGeneration}) is
+     * populated ONLY when the effective ack is FAILED, so {@code state} and {@code lastError} always
+     * refer to the SAME effective generation. {@code lastInstalledGeneration} is the highest
+     * generation ever successfully INSTALLED and never regresses, independent of the headline.
      */
     record DeliveryStatusView(
             UUID subscriptionId,
@@ -107,6 +111,7 @@ public interface DeliveryReadPort {
             Instant lastAckAt,
             String lastErrorCode,
             String lastErrorMessage,
+            Long lastErrorGeneration,
             Instant lastErrorAt
     ) {
     }

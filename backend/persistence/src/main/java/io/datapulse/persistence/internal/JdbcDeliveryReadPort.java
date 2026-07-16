@@ -168,37 +168,47 @@ public final class JdbcDeliveryReadPort implements DeliveryReadPort {
     @Override
     public Optional<DeliveryStatusView> deliveryStatus(TenantId tenantId, UUID subscriptionId) {
         return db.inTransaction(tenantId, connection -> {
+            // Generation-aware status. Two independent laterals:
+            //   li  = the highest-generation INSTALLED ack (last successful install; never regresses).
+            //   eff = the EFFECTIVE ack = the highest snapshot_generation over ALL acks, ties broken
+            //         deterministically by acknowledged_at then a stable id tie-breaker. The headline
+            //         state and the surfaced error BOTH derive from eff, so they always refer to the
+            //         SAME effective generation: a late FAILED of an OLDER generation cannot flip a
+            //         newer INSTALLED to FAILED, and a later INSTALLED of the same-or-newer generation
+            //         clears a prior FAILED. la = most recent ack by wall clock (informational
+            //         "last contact" only; it does NOT drive state).
             var sql = """
                     SELECT s.id, s.consumer_id, s.entity_type, s.target_freshness_seconds,
                            li.snapshot_id AS last_installed_snapshot_id,
                            li.snapshot_generation AS last_installed_generation,
                            li.acknowledged_at AS last_installed_at,
-                           sn.finalized_at AS snapshot_finalized_at,
+                           lisn.finalized_at AS snapshot_finalized_at,
                            la.acknowledged_at AS last_ack_at,
-                           la.outcome AS last_ack_outcome,
-                           fe.error_code AS last_error_code,
-                           fe.error_message AS last_error_message,
-                           fe.acknowledged_at AS last_error_at
+                           eff.outcome AS effective_outcome,
+                           eff.snapshot_generation AS effective_generation,
+                           eff.error_code AS last_error_code,
+                           eff.error_message AS last_error_message,
+                           eff.acknowledged_at AS last_error_at
                       FROM mdm_delivery.delivery_subscription s
                       LEFT JOIN LATERAL (
                             SELECT a.snapshot_id, a.snapshot_generation, a.acknowledged_at
                               FROM mdm_delivery.delivery_ack a
                              WHERE a.subscription_id = s.id AND a.outcome = 'INSTALLED'
-                             ORDER BY a.snapshot_generation DESC LIMIT 1
+                             ORDER BY a.snapshot_generation DESC, a.acknowledged_at DESC, a.id DESC LIMIT 1
                       ) li ON true
-                      LEFT JOIN mdm_delivery.delivery_snapshot sn ON sn.id = li.snapshot_id
+                      LEFT JOIN mdm_delivery.delivery_snapshot lisn ON lisn.id = li.snapshot_id
                       LEFT JOIN LATERAL (
-                            SELECT a.acknowledged_at, a.outcome
+                            SELECT a.outcome, a.snapshot_generation, a.error_code, a.error_message, a.acknowledged_at
                               FROM mdm_delivery.delivery_ack a
                              WHERE a.subscription_id = s.id
-                             ORDER BY a.acknowledged_at DESC LIMIT 1
-                      ) la ON true
+                             ORDER BY a.snapshot_generation DESC, a.acknowledged_at DESC, a.id DESC LIMIT 1
+                      ) eff ON true
                       LEFT JOIN LATERAL (
-                            SELECT a.error_code, a.error_message, a.acknowledged_at
+                            SELECT a.acknowledged_at
                               FROM mdm_delivery.delivery_ack a
-                             WHERE a.subscription_id = s.id AND a.outcome = 'FAILED'
-                             ORDER BY a.acknowledged_at DESC LIMIT 1
-                      ) fe ON true
+                             WHERE a.subscription_id = s.id
+                             ORDER BY a.acknowledged_at DESC, a.id DESC LIMIT 1
+                      ) la ON true
                      WHERE s.id = ?
                     """;
             try (var statement = connection.prepareStatement(sql)) {
@@ -305,40 +315,57 @@ public final class JdbcDeliveryReadPort implements DeliveryReadPort {
                 finalizedAt == null ? null : finalizedAt.toInstant());
     }
 
-    // never-installed / fresh / stale / failed. FAILED overrides the freshness headline whenever
-    // the MOST RECENT ack of any kind (la) is a FAILED one; lastInstalledGeneration/At (li) is
-    // instead the highest-generation INSTALLED ack ever recorded, which a later, lower-generation
-    // ack (arriving out of order) can never regress — see V0028 record_delivery_ack.
+    // Generation-aware state machine. state ALWAYS refers to the EFFECTIVE ack (eff = highest
+    // snapshot_generation, ties by acknowledged_at then id): no ack -> NEVER_INSTALLED; an effective
+    // FAILED -> FAILED; an effective INSTALLED -> FRESH/STALE by that snapshot's finalizedAt vs
+    // target. A late FAILED of an OLDER generation stays history (eff is still the newer INSTALLED),
+    // and a later INSTALLED of the same-or-newer generation clears a prior FAILED. lastError* is
+    // surfaced ONLY when eff is FAILED, so state and lastError share ONE effective generation;
+    // lastInstalledGeneration (li) is the highest INSTALLED generation and never regresses.
     private static DeliveryStatusView readStatus(ResultSet rs) throws SQLException {
         var subscriptionId = rs.getObject("id", UUID.class);
         var consumerId = rs.getObject("consumer_id", UUID.class);
         var entityType = rs.getString("entity_type");
         var targetFreshnessSeconds = rs.getInt("target_freshness_seconds");
         var lastInstalledSnapshotId = rs.getObject("last_installed_snapshot_id", UUID.class);
-        var lastInstalledGenerationRaw = rs.getObject("last_installed_generation");
-        Long lastInstalledGeneration = lastInstalledGenerationRaw == null
-                ? null : ((Number) lastInstalledGenerationRaw).longValue();
+        Long lastInstalledGeneration = toLong(rs, "last_installed_generation");
         var lastInstalledAt = toInstant(rs, "last_installed_at");
         var snapshotFinalizedAt = toInstant(rs, "snapshot_finalized_at");
         var lastAckAt = toInstant(rs, "last_ack_at");
-        var lastAckOutcome = rs.getString("last_ack_outcome");
-        var lastErrorCode = rs.getString("last_error_code");
-        var lastErrorMessage = rs.getString("last_error_message");
-        var lastErrorAt = toInstant(rs, "last_error_at");
+        var effectiveOutcome = rs.getString("effective_outcome");
+        Long effectiveGeneration = toLong(rs, "effective_generation");
 
         String state;
         Long ageSeconds = null;
-        if (lastInstalledSnapshotId == null) {
+        String lastErrorCode = null;
+        String lastErrorMessage = null;
+        Long lastErrorGeneration = null;
+        Instant lastErrorAt = null;
+        if (effectiveOutcome == null) {
+            // No acknowledgement of ANY outcome has ever been recorded.
             state = "NEVER_INSTALLED";
-        } else if ("FAILED".equals(lastAckOutcome)) {
+        } else if ("FAILED".equals(effectiveOutcome)) {
+            // The effective (highest-generation) ack is a failure: headline FAILED, error bound to
+            // that SAME effective generation.
             state = "FAILED";
+            lastErrorCode = rs.getString("last_error_code");
+            lastErrorMessage = rs.getString("last_error_message");
+            lastErrorGeneration = effectiveGeneration;
+            lastErrorAt = toInstant(rs, "last_error_at");
         } else {
+            // The effective ack is a successful install (== the highest INSTALLED generation, li):
+            // freshness from that snapshot's own finalizedAt; any prior FAILED is history, not active.
             ageSeconds = Duration.between(snapshotFinalizedAt, Instant.now()).getSeconds();
             state = ageSeconds <= targetFreshnessSeconds ? "FRESH" : "STALE";
         }
         return new DeliveryStatusView(subscriptionId, consumerId, entityType, targetFreshnessSeconds, state,
                 lastInstalledSnapshotId, lastInstalledGeneration, lastInstalledAt, snapshotFinalizedAt, ageSeconds,
-                lastAckAt, lastErrorCode, lastErrorMessage, lastErrorAt);
+                lastAckAt, lastErrorCode, lastErrorMessage, lastErrorGeneration, lastErrorAt);
+    }
+
+    private static Long toLong(ResultSet rs, String column) throws SQLException {
+        var raw = rs.getObject(column);
+        return raw == null ? null : ((Number) raw).longValue();
     }
 
     private static Instant toInstant(ResultSet rs, String column) throws SQLException {
