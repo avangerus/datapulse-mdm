@@ -75,6 +75,17 @@
 //    turns this red. gateHookIntegrity additionally requires the pre-tool.mjs
 //    protection markers for the corpus and its vectors.
 //
+// P3-I3-S3a adds on top of R10:
+//  - "delivery-upgrade" joins MANDATORY_STAGE_NAMES (HMAC runtime receipt) and
+//    tools/delivery-v0030-upgrade.mjs joins requiredSpawnTargets (structural
+//    tripwire) — the delivery retention/reclaim populated-upgrade oracle run by
+//    full-gate's stageDeliveryUpgrade().
+//  - gateHookIntegrity's behavioural deny-matrix additionally requires the
+//    installed pre-tool to refuse Bash writes of tools/delivery-v0030-upgrade.mjs
+//    (the new frozen oracle) and tools/delivery-reference-consumer.mjs (the
+//    reference consumer whose fail-closed verification checks are load-bearing
+//    delivery evidence — proven by the S3a mutation battery).
+//
 // The proposed files are a SINGLE install unit: settings.json (absolute hook
 // commands), pre-tool.mjs (extended protection set), full-gate.mjs (serialize-only
 // lock + probes stage + E2E stage + runtime receipts) and this quality-gate.mjs
@@ -407,6 +418,7 @@ function gateHookIntegrity() {
   const bashProtected = [
     "tools/quality-gate.mjs", "tools/full-gate.mjs", "tools/render-contracts.mjs", "tools/migration-checksum.mjs",
     "tools/e2e-phase1.mjs", "tools/probe-runner.mjs", "tools/probe-concurrency.mjs", "tools/upgrade-probe.mjs",
+    "tools/delivery-v0030-upgrade.mjs", "tools/delivery-reference-consumer.mjs",
     "tools/numeric-boundary-corpus.mjs", "tools/numeric-golden-vectors.json",
     "tools/probes-v14.sql", "tools/probes-v15.sql", "tools/probes-v16.sql",
     "database/verify-invariants.sql", ".github/workflows/quality-gates.yml",
@@ -471,7 +483,11 @@ function spawnsAsSubprocess(source, filename) {
 // independently verifies the numeric corpus HMAC completion receipt (proof the full MANDATORY_IDS run genuinely
 // executed, and the vector oracle was intact), so requiring it here makes a stubbed/commented/if(false) corpus
 // call fail the runtime-receipt check even though the "e2e" stage itself completed.
-const MANDATORY_STAGE_NAMES = ["probes", "probe-concurrency", "upgrade", "e2e", "numeric-corpus"];
+// P3-I3-S3a: "delivery-upgrade" joins the mandatory stages — the delivery retention/reclaim populated-upgrade
+// probe (tools/delivery-v0030-upgrade.mjs; clean V0001..V0030 install + populated V0029 -> V0030 upgrade with
+// backfill byte-identity, end-to-end reclaim tombstone and child-delete guard), recorded by full-gate's
+// stageDeliveryUpgrade() with the same HMAC receipt discipline as "upgrade".
+const MANDATORY_STAGE_NAMES = ["probes", "probe-concurrency", "upgrade", "delivery-upgrade", "e2e", "numeric-corpus"];
 const receiptsPathForRun = (runId) => join(tmpdir(), `datapulse-full-gate-receipts-${runId}.json`);
 
 function gateMandatoryStagesPresent() {
@@ -485,7 +501,7 @@ function gateMandatoryStagesPresent() {
   // only to the numeric-corpus wiring and the pre-tool protection markers (gateNumericBoundaryWired /
   // gateHookIntegrity), where a commented mention would otherwise be a genuine false PASS.
   const fullGate = read("tools/full-gate.mjs");
-  const requiredSpawnTargets = ["tools/e2e-phase1.mjs", "tools/probe-runner.mjs", "tools/probe-concurrency.mjs", "tools/upgrade-probe.mjs"];
+  const requiredSpawnTargets = ["tools/e2e-phase1.mjs", "tools/probe-runner.mjs", "tools/probe-concurrency.mjs", "tools/upgrade-probe.mjs", "tools/delivery-v0030-upgrade.mjs"];
   for (const target of requiredSpawnTargets) {
     const filename = target.split("/").pop();
     if (!spawnsAsSubprocess(fullGate, filename)) {

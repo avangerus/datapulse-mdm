@@ -211,9 +211,20 @@ public class DeliveryController {
     public SnapshotManifest getSnapshot(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID snapshotId) {
         var tenant = requestContexts.tenantOf(jwt);
         var consumerId = resolveConsumer(jwt, tenant);
-        var view = reads.snapshot(tenant, consumerId, snapshotId)
-                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Snapshot not found"));
-        return manifest(tenant, consumerId, view);
+        var view = reads.snapshot(tenant, consumerId, snapshotId);
+        if (view.isPresent()) {
+            return manifest(tenant, consumerId, view.get());
+        }
+        // A snapshot whose payload has been reclaimed (retention GC) answers its OWN consumer
+        // 410 Gone, inviting a re-resolve of current. The reclaimed check uses the SAME
+        // ownership predicate, so a foreign tenant/consumer still gets the 404 below (no
+        // existence leak). current never returns a RECLAIMED snapshot, so this path is only
+        // reachable by asking for a specific reclaimed id.
+        if (reads.isReclaimedForConsumer(tenant, consumerId, snapshotId)) {
+            throw new ResponseStatusException(HttpStatus.GONE,
+                    "Snapshot payload has been reclaimed; re-resolve the current snapshot for this subscription");
+        }
+        throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Snapshot not found");
     }
 
     @GetMapping("/snapshots/{snapshotId}/parts/{partNumber}")
@@ -307,7 +318,7 @@ public class DeliveryController {
         return new SnapshotManifest(view.snapshotId(), view.subscriptionId(), view.state(), view.generation(),
                 view.cutAt(), view.itemCount(), view.partCount(), view.byteCount(), view.streamSha256(),
                 view.projectionRevision(), view.contractRevision(), view.entityType(), view.mediaType(),
-                view.finalizedAt(), parts);
+                view.finalizedAt(), view.retainedAtLeastUntil(), parts);
     }
 
     private static ConsumerResponse toConsumer(DeliveryReadPort.ConsumerView v) {
@@ -398,7 +409,7 @@ public class DeliveryController {
             UUID snapshotId, UUID subscriptionId, String state, long generation, Instant cutAt,
             long itemCount, int partCount, long byteCount, String streamSha256,
             int projectionRevision, int contractRevision, String entityType, String mediaType,
-            Instant finalizedAt, List<PartInfo> parts
+            Instant finalizedAt, Instant retainedAtLeastUntil, List<PartInfo> parts
     ) {
     }
 

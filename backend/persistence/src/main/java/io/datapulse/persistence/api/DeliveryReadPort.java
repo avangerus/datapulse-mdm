@@ -26,6 +26,14 @@ public interface DeliveryReadPort {
 
     Optional<SnapshotView> snapshot(TenantId tenantId, UUID consumerId, UUID snapshotId);
 
+    /**
+     * True iff a snapshot with this id exists, belongs to the caller's exact consumer
+     * (same ownership predicate as {@link #snapshot}), and has been reclaimed (state
+     * RECLAIMED). Used to answer a reclaimed snapshot to its OWNER with 410 Gone while a
+     * foreign tenant/consumer keeps the existing 404 (no existence leak). Side-effect-free.
+     */
+    boolean isReclaimedForConsumer(TenantId tenantId, UUID consumerId, UUID snapshotId);
+
     List<PartView> parts(TenantId tenantId, UUID consumerId, UUID snapshotId);
 
     Optional<PartBytes> partBytes(TenantId tenantId, UUID consumerId, UUID snapshotId, int partNumber);
@@ -45,6 +53,17 @@ public interface DeliveryReadPort {
      * Side-effect-free.
      */
     List<QuarantineEntryView> listQuarantine(TenantId tenantId, String actorId);
+
+    /**
+     * Bounded retention garbage collection (P3-I3-S3a): tombstones up to {@code limit} snapshot
+     * generations that are past their published retention guarantee and not protected
+     * (current, the N most recent previous generations, the latest-INSTALLED snapshot), deleting
+     * only their derived item/part payload. Global and cross-tenant like
+     * {@link OverrideReadPort#expireOverdueOverrides}: runs {@code mdm_api.reclaim_delivery_snapshots}
+     * under the least-privilege app_worker pool (app_runtime has no EXECUTE on it). Returns the
+     * number of generations reclaimed in this sweep.
+     */
+    int reclaimEligibleSnapshots(int limit);
 
     record ConsumerView(UUID consumerId, String iss, String sub, String displayName, boolean active) {
     }
@@ -74,7 +93,8 @@ public interface DeliveryReadPort {
             int contractRevision,
             String entityType,
             String mediaType,
-            Instant finalizedAt
+            Instant finalizedAt,
+            Instant retainedAtLeastUntil
     ) {
     }
 

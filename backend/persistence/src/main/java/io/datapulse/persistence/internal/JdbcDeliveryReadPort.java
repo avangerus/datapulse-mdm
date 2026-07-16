@@ -16,9 +16,27 @@ import java.util.UUID;
 public final class JdbcDeliveryReadPort implements DeliveryReadPort {
 
     private final Db db;
+    private final Db workerDb;
 
-    public JdbcDeliveryReadPort(Db db) {
+    public JdbcDeliveryReadPort(Db db, Db workerDb) {
         this.db = db;
+        this.workerDb = workerDb;
+    }
+
+    @Override
+    public int reclaimEligibleSnapshots(int limit) {
+        // Global, cross-tenant maintenance runs under the least-privilege app_worker pool;
+        // app_runtime has no EXECUTE on reclaim_delivery_snapshots (V0030) — the exact
+        // expire_manual_overrides idiom (JdbcOverrideReadPort.expireOverdueOverrides).
+        return workerDb.inTransaction(null, connection -> {
+            try (var statement = connection.prepareStatement("SELECT mdm_api.reclaim_delivery_snapshots(?)")) {
+                statement.setInt(1, limit);
+                try (var resultSet = statement.executeQuery()) {
+                    resultSet.next();
+                    return resultSet.getInt(1);
+                }
+            }
+        });
     }
 
     @Override
@@ -102,6 +120,29 @@ public final class JdbcDeliveryReadPort implements DeliveryReadPort {
                 statement.setObject(2, consumerId);
                 try (var rs = statement.executeQuery()) {
                     return rs.next() ? Optional.of(readSnapshot(rs)) : Optional.<SnapshotView>empty();
+                }
+            }
+        });
+    }
+
+    @Override
+    public boolean isReclaimedForConsumer(TenantId tenantId, UUID consumerId, UUID snapshotId) {
+        return db.inTransaction(tenantId, connection -> {
+            // Same ownership predicate as snapshot() (s.consumer_id = ?), but selecting the
+            // RECLAIMED tombstone the READY-only reads skip. A foreign tenant is filtered by RLS
+            // and a foreign consumer by the predicate, so neither can distinguish "reclaimed"
+            // from "never existed" — only the exact owner sees the 410 signal.
+            var sql = """
+                    SELECT 1
+                      FROM mdm_delivery.delivery_snapshot sn
+                      JOIN mdm_delivery.delivery_subscription s ON s.id = sn.subscription_id
+                     WHERE sn.id = ? AND s.consumer_id = ? AND sn.state = 'RECLAIMED'
+                    """;
+            try (var statement = connection.prepareStatement(sql)) {
+                statement.setObject(1, snapshotId);
+                statement.setObject(2, consumerId);
+                try (var rs = statement.executeQuery()) {
+                    return rs.next();
                 }
             }
         });
@@ -267,7 +308,8 @@ public final class JdbcDeliveryReadPort implements DeliveryReadPort {
         return """
                 SELECT sn.id, sn.subscription_id, sn.state, sn.generation, sn.cut_at, sn.item_count,
                        sn.part_count, sn.byte_count, sn.stream_sha256, sn.projection_revision,
-                       sn.contract_revision, sn.entity_type, sn.media_type, sn.finalized_at
+                       sn.contract_revision, sn.entity_type, sn.media_type, sn.finalized_at,
+                       sn.retained_at_least_until
                   FROM mdm_delivery.delivery_snapshot sn
                   JOIN mdm_delivery.delivery_subscription s ON s.id = sn.subscription_id
                   JOIN mdm_delivery.delivery_projection pj
@@ -298,6 +340,7 @@ public final class JdbcDeliveryReadPort implements DeliveryReadPort {
 
     private static SnapshotView readSnapshot(ResultSet rs) throws SQLException {
         var finalizedAt = rs.getObject("finalized_at", OffsetDateTime.class);
+        var retainedAtLeastUntil = rs.getObject("retained_at_least_until", OffsetDateTime.class);
         return new SnapshotView(
                 rs.getObject("id", UUID.class),
                 rs.getObject("subscription_id", UUID.class),
@@ -312,7 +355,8 @@ public final class JdbcDeliveryReadPort implements DeliveryReadPort {
                 rs.getInt("contract_revision"),
                 rs.getString("entity_type"),
                 rs.getString("media_type"),
-                finalizedAt == null ? null : finalizedAt.toInstant());
+                finalizedAt == null ? null : finalizedAt.toInstant(),
+                retainedAtLeastUntil == null ? null : retainedAtLeastUntil.toInstant());
     }
 
     // Generation-aware state machine. state ALWAYS refers to the EFFECTIVE ack (eff = highest
