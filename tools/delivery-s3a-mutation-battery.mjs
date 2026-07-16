@@ -1,27 +1,34 @@
-// P3-I3-S3a — MUTATION BATTERY for snapshot retention & garbage collection. For every safety
-// mechanism the acceptance relies on, it runs a control (mechanism present -> safe outcome) and a
-// mutation (mechanism removed/bypassed -> the forbidden outcome the acceptance forbids), proving
-// each mechanism is genuinely load-bearing rather than decorative:
+// P3-I3-S3a(-C1) — MUTATION BATTERY for snapshot retention & garbage collection. For every safety
+// mechanism the acceptance relies on, it pairs a CONTROL (mechanism in force -> safe outcome) with a
+// MUTATION (the observable INPUT the mechanism keys on is changed -> the forbidden outcome), proving
+// each mechanism is genuinely load-bearing rather than decorative. Crucially, no case reconstructs
+// the production reclaim predicate in the test: eligibility is decided ONLY by the real
+// mdm_api.reclaim_delivery_snapshots, and each case flips exactly ONE observable snapshot attribute
+// (recency rank / latest-installed / guarantee window) and observes the real function's decision.
 //
-//   MB1  start-window guard          disable it -> a < 900s-window snapshot is DOWNLOADED and
-//                                    INSTALLED instead of skipped (reddens acceptance G5)
-//   MB2a reclaim current-protection  drop `count(newer) > N` -> the eligibility set now includes
-//                                    the CURRENT snapshot the real function excludes
-//   MB2b reclaim installed-protection drop `id <> latest-installed` -> the set now includes the
-//                                    latest-INSTALLED snapshot the real function excludes
-//   MB2c reclaim floor-protection    drop `clock >= retained_at_least_until` -> the set now
-//                                    includes a within-guarantee snapshot the real function excludes
-//   MB3  410 ownership predicate     drop `s.consumer_id = ?` -> a reclaimed row is now visible to a
-//                                    FOREIGN consumer (would answer 410 to a non-owner: an existence
-//                                    leak the real predicate prevents)
-//   MB4  child-delete guard          drop the guard (in a ROLLED-BACK txn) -> a part is DELETEd
-//                                    while its parent is READY, producing a READY-with-missing-part
-//                                    (the invariant "READY with missing parts impossible" is violated)
+//   MB1  start-window guard          disable it (env switch) -> a <900s-window snapshot is DOWNLOADED
+//                                    and INSTALLED instead of skipped (reddens acceptance G5)
+//   MB2a reclaim recency-protection  the ONLY difference between a survivor and a reclaimed snapshot
+//                                    is recency RANK (rank <= current+2previous survives; rank beyond
+//                                    is reclaimed) — the real reclaim decides, observed
+//   MB2b reclaim installed-protection two snapshots BOTH beyond the recency buffer: the INSTALLED one
+//                                    survives, the non-installed one is reclaimed (install is the only
+//                                    difference) — the real reclaim decides, observed
+//   MB2c reclaim floor-protection    two snapshots BOTH beyond the recency buffer: the still-within-
+//                                    guarantee one survives, the lapsed one is reclaimed (the guarantee
+//                                    window is the only difference) — the real reclaim decides
+//   MB3  410 ownership binding       a reclaimed id answers its OWNER 410 and a FOREIGN consumer 404
+//                                    over the real HTTP surface (no existence leak) — observed, not a
+//                                    reconstructed SQL predicate
+//   MB4  child-delete guard          drop the REAL guard trigger (in a ROLLED-BACK txn) -> a part is
+//                                    DELETEd while its parent is READY, producing a READY-with-missing-
+//                                    part (the invariant "READY with missing parts impossible" broken)
 //
-// In every MB2 case the REAL reclaim is also run and the protected snapshot is confirmed to survive
-// READY-with-payload, tying the mutant eligibility set to the real function's behaviour. Nothing here
-// touches product/migration/contract/deploy code; the only env switch (start-window) is OFF in every
-// normal run. Runs against the same running staging stack as the S3a acceptance.
+// Test-time eligibility is created ONLY by the makeLapsed fixture (backdating one snapshot's pinned
+// deadline via a superuser trigger bypass); the global retention config is NEVER weakened below the
+// V0031 floor (24/2/2) — protected_generations is only ever RAISED to shield the live 2s worker
+// during setup and lowered to the minimum 2 around each reclaim. Runs against the same running
+// staging stack as the S3a acceptance.
 //
 // Usage: node tools/delivery-s3a-mutation-battery.mjs
 import { randomUUID } from "node:crypto";
@@ -33,6 +40,11 @@ import {
 } from "./delivery-s2-acceptance.mjs";
 
 const T1 = STAGING.tenant1;
+// V0031: the floor knobs (min_hours/multiplier) can only strengthen the guarantee, so eligibility is
+// NEVER created by lowering them. protected_generations may still be RAISED — SHIELD pins it huge so
+// the live worker cannot reclaim any lapsed snapshot mid-setup; a case lowers it to the minimum 2
+// only around its own reclaim, then re-SHIELDs.
+const SHIELD = "24,2,1000000";
 const getRetention = () => dbQuery("SELECT retention_min_hours||','||retention_freshness_multiplier||','||retention_protected_generations FROM mdm_delivery.delivery_config LIMIT 1;");
 const setRetention = (h, m, g) => dbQuery(`UPDATE mdm_delivery.delivery_config SET retention_min_hours=${h}, retention_freshness_multiplier=${m}, retention_protected_generations=${g};`);
 const restoreRetention = (s) => { const [h, m, g] = s.split(","); setRetention(h, m, g); };
@@ -42,17 +54,15 @@ const reclaim = (limit = 1000) => Number(dbQuery(`SELECT mdm_api.reclaim_deliver
 
 const asleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// Floor knobs at zero pin a past-guarantee window on the NEW build; protected_generations stays
-// at 1,000,000 during the build so the LIVE application worker (which sweeps reclaim on its own
-// 2s poll tick) cannot prematurely reclaim earlier generations while setup is still running.
-async function buildPast(sub, token) {
-  const saved = getRetention();
-  setRetention(0, 0, 1_000_000);
-  try { return await buildAndFetch(sub, token); } finally { restoreRetention(saved); }
-}
+// Controlled fixture: backdate ONLY this snapshot's pinned guarantee into the past so it is genuinely
+// past its guarantee, WITHOUT weakening the global config. The immutability trigger is bypassed for
+// this single fixture UPDATE (superuser session_replication_role), never in production; finalized_at
+// is untouched.
+const makeLapsed = (id) => dbQuery(`SET session_replication_role = replica; UPDATE mdm_delivery.delivery_snapshot SET retained_at_least_until = now() - interval '1 hour' WHERE tenant_id='${T1}' AND id='${id}'; SET session_replication_role = DEFAULT;`);
+async function buildLapsed(sub, token) { const m = await buildAndFetch(sub, token); makeLapsed(m.snapshotId); return m; }
 
-// Bounded fail-loud wait: a manual sweep races the live worker under FOR UPDATE SKIP LOCKED, so
-// the winner's commit may land milliseconds after the loser returned.
+// Bounded fail-loud wait: a manual sweep races the live worker under FOR UPDATE SKIP LOCKED, so the
+// winner's commit may land milliseconds after the loser returned.
 async function awaitReclaimed(id, deadlineMs = 15_000) {
   const t0 = Date.now();
   while (snapState(id) !== "RECLAIMED") {
@@ -60,15 +70,10 @@ async function awaitReclaimed(id, deadlineMs = 15_000) {
     await asleep(250);
   }
 }
-
-// The reclaim eligibility WHERE clause, scoped to one subscription, with individual protection
-// predicates optionally dropped (the mutation). N mirrors retention_protected_generations.
-function eligibleIds(subId, { dropCurrent = false, dropInstalled = false, dropFloor = false, N = 0 } = {}) {
-  const floorPred = dropFloor ? "TRUE" : "(s.retained_at_least_until IS NOT NULL AND clock_timestamp() >= s.retained_at_least_until)";
-  const currentPred = dropCurrent ? "TRUE" : `((SELECT count(*) FROM mdm_delivery.delivery_snapshot s2 WHERE s2.tenant_id=s.tenant_id AND s2.subscription_id=s.subscription_id AND s2.generation>s.generation) > ${N})`;
-  const installedPred = dropInstalled ? "TRUE" : `(s.id <> coalesce((SELECT a.snapshot_id FROM mdm_delivery.delivery_ack a WHERE a.tenant_id=s.tenant_id AND a.subscription_id=s.subscription_id AND a.outcome='INSTALLED' ORDER BY a.snapshot_generation DESC, a.acknowledged_at DESC, a.id DESC LIMIT 1), '00000000-0000-0000-0000-000000000000'::uuid))`;
-  const out = dbQuery(`SELECT coalesce(string_agg(s.id::text, ','), '') FROM mdm_delivery.delivery_snapshot s WHERE s.tenant_id='${T1}' AND s.subscription_id='${subId}' AND s.state='READY' AND ${floorPred} AND ${currentPred} AND ${installedPred};`);
-  return new Set((out ?? "").split(",").filter(Boolean));
+// Run the real reclaim at the minimum protection (N=2), racing/joining the live worker, then re-shield.
+async function reclaimAtMinProtection(waitId) {
+  setRetention(24, 2, 2);
+  try { reclaim(); if (waitId) await awaitReclaimed(waitId); } finally { restoreRetention(SHIELD); }
 }
 
 const results = [];
@@ -80,6 +85,7 @@ function record(name, ok, detail) {
 async function main() {
   process.stdout.write(`[s3a-mutation-battery] tenant1=${T1}\n`);
   const savedRetention = getRetention();
+  restoreRetention(SHIELD); // shield the whole setup from the live worker
   const tokens = {};
   tokens.reviewer = await passwordToken("reviewer-user", dotenv.REVIEWER_USER_PASSWORD);
   tokens.executor = await passwordToken("executor-user", dotenv.EXECUTOR_USER_PASSWORD);
@@ -103,92 +109,84 @@ async function main() {
     // ---------------- MB1: start-window guard (env switch) ----------------
     {
       const subW = await newSub();
-      const short = await buildPast(subW, tokens.consumerA);           // ~0s window
-      const current = await buildAndFetch(subW, tokens.consumerA);     // 24h window, becomes current
+      const short = await buildLapsed(subW, tokens.consumerA);          // < 900s window (lapsed)
+      const current = await buildAndFetch(subW, tokens.consumerA);      // 24h window, becomes current
       // The mutation (guard OFF) is run FIRST so the SHORT snapshot installs into the fresh replica;
-      // running the control (which redirects to the newer current) first would leave the replica at a
-      // higher generation and the mutation would then be refused by the replica monotonicity guard
-      // (a generation regression) rather than reaching the start-window decision under test.
+      // running the control first would leave the replica at a higher generation and the mutation
+      // would then be refused by the replica monotonicity guard rather than reaching the guard.
       const disabled = runReferenceConsumer(STAGING.consumerAClientId, dotenv.CONSUMER_A_CLIENT_SECRET, subW, cn, { snapshot: short.snapshotId, noAck: true, disableChecks: "start-window" });
       const enabled = runReferenceConsumer(STAGING.consumerAClientId, dotenv.CONSUMER_A_CLIENT_SECRET, subW, cn, { snapshot: short.snapshotId, noAck: true });
-      // Load-bearing property: WITH the guard, the < 900s-window snapshot is NOT started/installed —
-      // the guard redirects to a sufficiently-windowed target (re-resolved current OR a freshly built
-      // one; both valid). WITHOUT it, the short-window snapshot IS installed.
       const controlOk = enabled.outcome === "INSTALLED" && enabled.snapshotId !== short.snapshotId;
       const mutationOk = disabled.outcome === "INSTALLED" && disabled.snapshotId === short.snapshotId;
       record("MB1 start-window guard", controlOk && mutationOk,
         `enabled -> ${enabled.outcome} ${enabled.snapshotId} (redirected away from short ${short.snapshotId}, current=${current.snapshotId}); disabled -> ${disabled.outcome} the SHORT-window ${disabled.snapshotId} (reddens G5)`);
     }
 
-    // ---------------- MB2a: reclaim current-protection ----------------
+    // ---------------- MB2a: reclaim recency-protection (rank is the only difference) ----------------
     {
-      const subC = await newSub();
-      const c1 = await buildPast(subC, tokens.consumerA);
-      const c2 = await buildPast(subC, tokens.consumerA);
-      const cur = await buildPast(subC, tokens.consumerA); // current (highest generation)
-      const real = eligibleIds(subC, { N: 0 });
-      const mutant = eligibleIds(subC, { dropCurrent: true, N: 0 });
-      setRetention(0, 0, 0);
-      try { reclaim(); } finally { restoreRetention(savedRetention); }
-      const survived = snapState(cur.snapshotId) === "READY" && partCount(cur.snapshotId) >= 1;
-      const ok = !real.has(cur.snapshotId) && mutant.has(cur.snapshotId) && survived;
-      record("MB2a reclaim current-protection", ok,
-        `real eligibility EXCLUDES current ${cur.snapshotId}; dropping count(newer)>N INCLUDES it; real reclaim left current READY-with-payload (survived=${survived}) [others c1/c2 eligible]`);
+      const sub = await newSub();
+      const s1 = await buildLapsed(sub, tokens.consumerA); // oldest -> rank 4
+      await buildLapsed(sub, tokens.consumerA);
+      const s3 = await buildLapsed(sub, tokens.consumerA); // rank 2 -> recency-protected
+      await buildLapsed(sub, tokens.consumerA);            // current
+      await reclaimAtMinProtection(s1.snapshotId);
+      // Both s1 and s3 are lapsed and not installed; the ONLY difference is recency rank (4 vs 2).
+      const eligibleReclaimed = snapState(s1.snapshotId) === "RECLAIMED";
+      const protectedSurvived = snapState(s3.snapshotId) === "READY" && partCount(s3.snapshotId) >= 1;
+      record("MB2a reclaim recency-protection", eligibleReclaimed && protectedSurvived,
+        `both lapsed+uninstalled; the ONLY difference is recency rank: the real reclaim RECLAIMED the beyond-buffer s1 (${snapState(s1.snapshotId)}) and RETAINED the within-buffer s3 READY-with-payload (survived=${protectedSurvived})`);
     }
 
-    // ---------------- MB2b: reclaim latest-installed protection ----------------
+    // ---------------- MB2b: reclaim latest-installed protection (install is the only difference) ----------------
     {
-      const subI = await newSub();
-      const i1 = await buildPast(subI, tokens.consumerA);
-      await buildPast(subI, tokens.consumerA);
-      await buildPast(subI, tokens.consumerA);
-      // install i1 (NOT current) -> protected ONLY by the installed predicate, not by recency
-      await api("POST", `/delivery/snapshots/${i1.snapshotId}/ack`, tokens.consumerA, { outcome: "INSTALLED" }, 202);
-      const real = eligibleIds(subI, { N: 0 });
-      const mutant = eligibleIds(subI, { dropInstalled: true, N: 0 });
-      setRetention(0, 0, 0);
-      try { reclaim(); } finally { restoreRetention(savedRetention); }
-      const survived = snapState(i1.snapshotId) === "READY" && partCount(i1.snapshotId) >= 1;
-      const ok = !real.has(i1.snapshotId) && mutant.has(i1.snapshotId) && survived;
-      record("MB2b reclaim latest-installed protection", ok,
-        `real eligibility EXCLUDES latest-installed ${i1.snapshotId} (recency-eligible: 2 newer); dropping id<>latest-installed INCLUDES it; real reclaim left it READY-with-payload (survived=${survived})`);
+      const sub = await newSub();
+      const i1 = await buildLapsed(sub, tokens.consumerA); // rank 5 -> beyond buffer, NOT installed
+      const i2 = await buildLapsed(sub, tokens.consumerA); // rank 4 -> beyond buffer, INSTALLED
+      await buildLapsed(sub, tokens.consumerA);
+      await buildLapsed(sub, tokens.consumerA);
+      await buildLapsed(sub, tokens.consumerA);            // current
+      await api("POST", `/delivery/snapshots/${i2.snapshotId}/ack`, tokens.consumerA, { outcome: "INSTALLED" }, 202);
+      await reclaimAtMinProtection(i1.snapshotId);
+      // i1 and i2 are BOTH lapsed and beyond the recency buffer; the ONLY difference is that i2 is the
+      // latest-INSTALLED snapshot.
+      const nonInstalledReclaimed = snapState(i1.snapshotId) === "RECLAIMED";
+      const installedSurvived = snapState(i2.snapshotId) === "READY" && partCount(i2.snapshotId) >= 1;
+      record("MB2b reclaim latest-installed protection", nonInstalledReclaimed && installedSurvived,
+        `both lapsed & beyond the recency buffer; the ONLY difference is the install: the real reclaim RECLAIMED the non-installed i1 (${snapState(i1.snapshotId)}) and RETAINED the latest-INSTALLED i2 READY-with-payload (survived=${installedSurvived})`);
     }
 
-    // ---------------- MB2c: reclaim floor (within-guarantee) protection ----------------
+    // ---------------- MB2c: reclaim within-guarantee (floor) protection (the window is the only difference) ----------------
     {
-      const subF = await newSub();
-      const f1 = await buildAndFetch(subF, tokens.consumerA); // 24h window (within guarantee)
-      await buildAndFetch(subF, tokens.consumerA);
-      await buildAndFetch(subF, tokens.consumerA);
-      const real = eligibleIds(subF, { N: 0 });
-      const mutant = eligibleIds(subF, { dropFloor: true, N: 0 });
-      setRetention(0, 0, 0);
-      try { reclaim(); } finally { restoreRetention(savedRetention); }
-      const survived = snapState(f1.snapshotId) === "READY" && partCount(f1.snapshotId) >= 1;
-      const ok = !real.has(f1.snapshotId) && mutant.has(f1.snapshotId) && survived;
-      record("MB2c reclaim within-guarantee (floor) protection", ok,
-        `real eligibility EXCLUDES within-guarantee ${f1.snapshotId} (recency-eligible: 2 newer, not installed); dropping clock>=retained INCLUDES it; real reclaim left it READY-with-payload (survived=${survived})`);
+      const sub = await newSub();
+      const f1 = await buildLapsed(sub, tokens.consumerA);   // rank 5 -> beyond buffer, LAPSED
+      const f2 = await buildAndFetch(sub, tokens.consumerA); // rank 4 -> beyond buffer, still WITHIN 24h guarantee
+      await buildLapsed(sub, tokens.consumerA);
+      await buildLapsed(sub, tokens.consumerA);
+      await buildLapsed(sub, tokens.consumerA);              // current
+      await reclaimAtMinProtection(f1.snapshotId);
+      // f1 and f2 are BOTH beyond the recency buffer and neither is installed; the ONLY difference is
+      // that f2 is still inside its published guarantee.
+      const lapsedReclaimed = snapState(f1.snapshotId) === "RECLAIMED";
+      const withinGuaranteeSurvived = snapState(f2.snapshotId) === "READY" && partCount(f2.snapshotId) >= 1;
+      record("MB2c reclaim within-guarantee (floor) protection", lapsedReclaimed && withinGuaranteeSurvived,
+        `both beyond the recency buffer & uninstalled; the ONLY difference is the guarantee window: the real reclaim RECLAIMED the lapsed f1 (${snapState(f1.snapshotId)}) and RETAINED the within-guarantee f2 READY-with-payload (survived=${withinGuaranteeSurvived})`);
     }
 
-    // ---------------- MB3: 410 ownership predicate ----------------
+    // ---------------- MB3: 410 ownership binding (real HTTP surface, no reconstruction) ----------------
     {
       const subX = await newSub();
-      const x1 = await buildPast(subX, tokens.consumerA);
-      await buildPast(subX, tokens.consumerA);
-      await buildPast(subX, tokens.consumerA);
-      setRetention(0, 0, 0);
-      try {
-        reclaim();
-        await awaitReclaimed(x1.snapshotId); // the live worker may be the committing winner
-      } finally { restoreRetention(savedRetention); }
-      // real predicate (JdbcDeliveryReadPort.isReclaimedForConsumer): owner sees 1, foreign sees 0
-      const ownerReal = dbQuery(`SELECT count(*) FROM mdm_delivery.delivery_snapshot sn JOIN mdm_delivery.delivery_subscription s ON s.id=sn.subscription_id WHERE sn.tenant_id='${T1}' AND sn.id='${x1.snapshotId}' AND s.consumer_id='${consumerAId}' AND sn.state='RECLAIMED';`);
-      const foreignReal = dbQuery(`SELECT count(*) FROM mdm_delivery.delivery_snapshot sn JOIN mdm_delivery.delivery_subscription s ON s.id=sn.subscription_id WHERE sn.tenant_id='${T1}' AND sn.id='${x1.snapshotId}' AND s.consumer_id='${consumerBId}' AND sn.state='RECLAIMED';`);
-      // mutation: drop the ownership predicate -> a foreign consumer now sees the reclaimed row (410 leak)
-      const foreignMutant = dbQuery(`SELECT count(*) FROM mdm_delivery.delivery_snapshot sn JOIN mdm_delivery.delivery_subscription s ON s.id=sn.subscription_id WHERE sn.tenant_id='${T1}' AND sn.id='${x1.snapshotId}' AND sn.state='RECLAIMED';`);
-      const ok = ownerReal === "1" && foreignReal === "0" && foreignMutant === "1";
-      record("MB3 410 ownership predicate", ok,
-        `real: owner sees ${ownerReal}, foreign sees ${foreignReal}; dropping s.consumer_id=? makes the foreign query see ${foreignMutant} (would 410-leak to a non-owner)`);
+      const x1 = await buildLapsed(subX, tokens.consumerA); // rank 4 -> eligible
+      await buildLapsed(subX, tokens.consumerA);
+      await buildLapsed(subX, tokens.consumerA);
+      await buildLapsed(subX, tokens.consumerA);            // current
+      await reclaimAtMinProtection(x1.snapshotId);
+      // Observed over the real controller: the exact OWNER gets 410 Gone; a FOREIGN registered
+      // consumer gets 404 (no existence leak). The ownership binding is what separates the two.
+      const owner = await api("GET", `/delivery/snapshots/${x1.snapshotId}`, tokens.consumerA);
+      const foreign = await api("GET", `/delivery/snapshots/${x1.snapshotId}`, tokens.consumerB);
+      const ok = owner.status === 410 && foreign.status === 404;
+      record("MB3 410 ownership binding", ok,
+        `reclaimed ${x1.snapshotId}: owner (consumerA) -> HTTP ${owner.status} (Gone), foreign (consumerB) -> HTTP ${foreign.status} (no existence leak); the (tenant, consumer) binding separates 410 from 404`);
     }
 
     // ---------------- MB4: child-delete guard (rolled-back txn) ----------------
@@ -200,14 +198,13 @@ async function main() {
       let controlRefused = false;
       try { dbQuery(`DELETE FROM mdm_delivery.delivery_snapshot_part WHERE tenant_id='${T1}' AND snapshot_id='${d1.snapshotId}';`); }
       catch (e) { controlRefused = /55000|RECLAIMED|reclaimed/i.test(e.message); }
-      // mutation: drop the guard INSIDE a transaction, delete a part on the READY parent, observe a
-      // READY-with-missing-part, then ROLLBACK (DDL is transactional) so nothing persists.
+      // mutation: drop the REAL guard trigger INSIDE a transaction, delete a part on the READY parent,
+      // observe a READY-with-missing-part, then ROLLBACK (DDL is transactional) so nothing persists.
       const mut = dbQuery(`BEGIN; DROP TRIGGER immutable_delivery_snapshot_part ON mdm_delivery.delivery_snapshot_part; DELETE FROM mdm_delivery.delivery_snapshot_part WHERE tenant_id='${T1}' AND snapshot_id='${d1.snapshotId}'; SELECT (SELECT state FROM mdm_delivery.delivery_snapshot WHERE id='${d1.snapshotId}')||':'||(SELECT count(*) FROM mdm_delivery.delivery_snapshot_part WHERE snapshot_id='${d1.snapshotId}'); ROLLBACK;`);
       const mutantLine = mut.split(/\r?\n/).map((l) => l.trim()).find((l) => /^READY:\d+$/.test(l)) ?? "";
       const mutantBroke = mutantLine === "READY:0"; // parent still READY but every part gone
       const stillIntact = snapState(d1.snapshotId) === "READY" && partCount(d1.snapshotId) >= 1;
-      const ok = controlRefused && mutantBroke && stillIntact;
-      record("MB4 child-delete guard", ok,
+      record("MB4 child-delete guard", controlRefused && mutantBroke && stillIntact,
         `with the guard: part DELETE on a READY parent REFUSED (${controlRefused}); without it (rolled-back txn): the DELETE succeeds -> ${mutantLine} (READY-with-missing-part, invariant violated); ROLLBACK left d1 intact=${stillIntact}`);
     }
   } finally {
@@ -218,7 +215,7 @@ async function main() {
   const failed = results.filter((r) => !r.ok);
   process.stdout.write(`\n=== S3a MUTATION BATTERY SUMMARY ===\n`);
   for (const r of results) process.stdout.write(`${r.ok ? "PASS" : "FAIL"}  ${r.name}\n`);
-  process.stdout.write(`\n${results.length - failed.length}/${results.length} mutations reddened their mechanism; every safety check is load-bearing\n`);
+  process.stdout.write(`\n${results.length - failed.length}/${results.length} mechanisms proven load-bearing (observable contract, no production-predicate reconstruction)\n`);
   if (failed.length) process.exit(1);
 }
 

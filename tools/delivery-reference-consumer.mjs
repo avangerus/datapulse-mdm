@@ -63,6 +63,7 @@
 // in the JSON result, not the exit code) and non-zero ONLY for a genuine unexpected internal error.
 import { randomUUID, createHash } from "node:crypto";
 import { spawnSync, spawn } from "node:child_process";
+import { pathToFileURL } from "node:url";
 
 const API_BASE = process.env.DELIVERY_API_BASE || "http://localhost:8080/api/v1";
 const TOKEN_URL = process.env.DELIVERY_TOKEN_URL || "http://localhost:8081/realms/datapulse/protocol/openid-connect/token";
@@ -86,16 +87,55 @@ const FAULT_ALT_SNAPSHOT = process.env.DELIVERY_FAULT_ALT_SNAPSHOT || "";
 const DISABLED_CHECKS = new Set((process.env.DELIVERY_DISABLE_CHECKS || "").split(",").map((s) => s.trim()).filter(Boolean));
 const checkOn = (id) => !DISABLED_CHECKS.has(id);
 
+// TEST-ONLY, env-gated (default off). Deterministically forces the retention deadline the
+// start-window guard evaluates, so a probe can prove the exact boundary (899/900/901s) and the
+// missing/invalid fail-closed cases without depending on sub-second wall-clock timing:
+//   a number N  -> retainedAtLeastUntil := now + N seconds (evaluated AT the guard)
+//   "missing"   -> retainedAtLeastUntil removed from the manifest
+//   "invalid"   -> retainedAtLeastUntil := an unparseable string
+// Unset by default: the real published deadline is used verbatim.
+const FAULT_RETENTION = process.env.DELIVERY_FAULT_RETENTION;
+// TEST-ONLY, env-gated (default off). Simulate the acknowledgement HTTP outcome AFTER a successful
+// local commit, to prove the consumer does NOT mask a non-202/failed ack as a normal INSTALLED:
+//   "transport" -> the ack call throws (network failure; the server is never told)
+//   "422" / "500" -> the ack short-circuits to that status WITHOUT contacting the server
+// Unset by default: the real acknowledgement is sent.
+const FAULT_ACK = process.env.DELIVERY_FAULT_ACK || "";
+function applyRetentionFault(manifest) {
+  if (FAULT_RETENTION === undefined) return manifest;
+  if (FAULT_RETENTION === "missing") { const { retainedAtLeastUntil, ...rest } = manifest; return rest; }
+  if (FAULT_RETENTION === "invalid") return { ...manifest, retainedAtLeastUntil: "not-a-timestamp" };
+  const n = Number(FAULT_RETENTION);
+  if (Number.isFinite(n)) return { ...manifest, retainedAtLeastUntil: new Date(Date.now() + n * 1000).toISOString() };
+  return manifest;
+}
+
 // Start-window guard (P3-I3-S3a). A snapshot is retained at least until its published
 // manifest.retainedAtLeastUntil; a single min-age floor cannot protect a download STARTED a
-// second before that deadline. So BEFORE downloading, the consumer requires at least
-// START_WINDOW_SECONDS of guaranteed window to remain; short of it, it starts NOTHING (no
-// download, no replica/meta change, no ack) and re-resolves (or builds) current instead. The
-// value tracks the approved envelope (a full install completes well within 15 minutes). The
-// "start-window" id is one more env-gated DELIVERY_DISABLE_CHECKS switch (default ON), so a
-// mutation battery can prove the guard is load-bearing (disable it -> a short-window snapshot
-// is downloaded and installed instead of being skipped).
-const START_WINDOW_SECONDS = Number(process.env.DELIVERY_START_WINDOW_SECONDS || 900);
+// second before that deadline. So BEFORE downloading, the consumer requires STRICTLY MORE than
+// START_WINDOW_SECONDS of guaranteed window to remain; short of that (or when the deadline is
+// absent/unparseable) it starts NOTHING (no download, no replica/meta change, no ack) and
+// re-resolves (or builds) current instead. The value tracks the approved envelope (a full
+// install completes well within 15 minutes). The "start-window" id is one more env-gated
+// DELIVERY_DISABLE_CHECKS switch (default ON), so a mutation battery can prove the guard is
+// load-bearing (disable it -> a short-window snapshot is downloaded and installed).
+//
+// The env override DELIVERY_START_WINDOW_SECONDS may only RAISE the threshold: the hard floor
+// of 900s is never lowered by it (a smaller, non-numeric or missing value is pinned to 900), so
+// no environment can weaken the guarantee the guard enforces.
+const START_WINDOW_FLOOR_SECONDS = 900;
+function effectiveStartWindow(raw) {
+  const n = Number(raw);
+  return Number.isFinite(n) && n > START_WINDOW_FLOOR_SECONDS ? n : START_WINDOW_FLOOR_SECONDS;
+}
+const START_WINDOW_SECONDS = effectiveStartWindow(process.env.DELIVERY_START_WINDOW_SECONDS);
+
+// The guard proceeds with a snapshot ONLY when a valid deadline leaves STRICTLY MORE than the
+// threshold: a missing/unparseable deadline (remaining === null) or remaining <= threshold both
+// fail the guard. This makes 900s (==threshold) and 899s NOT start, while 901s starts.
+function startWindowSatisfied(remaining, threshold = START_WINDOW_SECONDS) {
+  return remaining !== null && remaining > threshold;
+}
 
 const KNOWN_FAULTS = new Set([
   "", "tamper-byte", "truncate-part", "reorder-parts", "drop-part", "duplicate-part",
@@ -222,29 +262,35 @@ function manifestBindingError(args, manifest) {
   return null;
 }
 
-// Seconds of the published retention guarantee still remaining (null when the manifest
-// carries no guarantee, e.g. a pre-retention server — then the guard is a no-op).
+// Seconds of the published retention guarantee still remaining. Returns null — which the guard
+// treats as fail-closed — when the manifest carries NO usable deadline: an absent
+// retainedAtLeastUntil or an unparseable one. A retention-aware server always publishes it; a
+// consumer must not START an install it cannot bound, so "no valid deadline" is a refusal, not
+// a no-op.
 function windowRemainingSeconds(manifest) {
-  if (!manifest || !manifest.retainedAtLeastUntil) return null;
+  if (!manifest || manifest.retainedAtLeastUntil === undefined || manifest.retainedAtLeastUntil === null
+      || manifest.retainedAtLeastUntil === "") return null;
   const until = Date.parse(manifest.retainedAtLeastUntil);
   if (Number.isNaN(until)) return null;
   return (until - Date.now()) / 1000;
 }
 
-// Fail-closed start-window guard: if the requested snapshot has < START_WINDOW_SECONDS of
-// guaranteed window left, abandon it WITHOUT any download/replica/meta change/ack and
-// re-resolve current; if current is also short, build a fresh one. Returns { manifest } to
-// proceed with (possibly switched to current), or { insufficient: true } when even a fresh
-// current cannot offer a sufficient window.
+// Fail-closed start-window guard: proceed with the requested snapshot ONLY when a VALID deadline
+// leaves STRICTLY MORE than START_WINDOW_SECONDS. A missing/unparseable deadline, or a remaining
+// window <= the threshold, abandons it WITHOUT any download/replica/meta change/ack and
+// re-resolves current (then builds a fresh one) — each of which must itself clear the same
+// strict threshold. Returns { manifest } to proceed with (possibly switched to current), or
+// { insufficient } when nothing offers a sufficient, validly-bounded window.
 async function ensureStartWindow(args, manifest, token) {
   if (!checkOn("start-window")) return { manifest };
   const remaining = windowRemainingSeconds(manifest);
-  if (remaining === null || remaining >= START_WINDOW_SECONDS) return { manifest };
-  log(`start-window guard: only ${Math.round(remaining)}s of retention guarantee remains (< ${START_WINDOW_SECONDS}s) for snapshot ${manifest.snapshotId}; NOT starting it (no download, no replica/meta change, no ack). Re-resolving current...`);
+  if (startWindowSatisfied(remaining)) return { manifest };
+  const why = remaining === null ? "no valid retainedAtLeastUntil deadline" : `only ${Math.round(remaining)}s remains (<= ${START_WINDOW_SECONDS}s)`;
+  log(`start-window guard: ${why} for snapshot ${manifest.snapshotId}; NOT starting it (no download, no replica/meta change, no ack). Re-resolving current...`);
   const cur = await api("GET", `/delivery/subscriptions/${args.subscription}/snapshots/current`, token);
   if (cur.status === 200) {
     const curRemaining = windowRemainingSeconds(cur.body);
-    if (curRemaining !== null && curRemaining >= START_WINDOW_SECONDS) {
+    if (startWindowSatisfied(curRemaining)) {
       log(`re-resolved current snapshot ${cur.body.snapshotId} (${Math.round(curRemaining)}s window) — installing it instead`);
       return { manifest: cur.body, switched: true };
     }
@@ -253,7 +299,7 @@ async function ensureStartWindow(args, manifest, token) {
   if (built.status === 202) {
     const fresh = await pollManifestReady(built.body.commandId, token);
     const freshRemaining = windowRemainingSeconds(fresh);
-    if (freshRemaining !== null && freshRemaining >= START_WINDOW_SECONDS) {
+    if (startWindowSatisfied(freshRemaining)) {
       log(`built a fresh current snapshot ${fresh.snapshotId} (${Math.round(freshRemaining)}s window) — installing it instead`);
       return { manifest: fresh, switched: true };
     }
@@ -262,6 +308,8 @@ async function ensureStartWindow(args, manifest, token) {
 }
 
 async function acknowledge(snapshotId, token, outcome, errorCode, errorMessage) {
+  if (FAULT_ACK === "transport") throw new Error("injected ack transport failure (DELIVERY_FAULT_ACK=transport)");
+  if (FAULT_ACK === "422" || FAULT_ACK === "500") return { status: Number(FAULT_ACK), body: { injected: true } };
   const body = { outcome };
   if (errorCode !== undefined) body.errorCode = errorCode;
   if (errorMessage !== undefined) body.errorMessage = errorMessage;
@@ -648,6 +696,7 @@ async function main() {
   // Start-window guard: BEFORE any download or local write, ensure enough of the published
   // retention guarantee remains to safely complete the install; otherwise re-resolve/build
   // current. The bound snapshot is only abandoned for a same-subscription current.
+  rawManifest = applyRetentionFault(rawManifest);
   const guarded = await ensureStartWindow(args, rawManifest, token);
   if (guarded.insufficient) {
     log(`REJECTED at start-window guard (fail-closed): no snapshot with >= ${START_WINDOW_SECONDS}s of guaranteed window is available; nothing downloaded, replica/meta unchanged, no ack`);
@@ -711,19 +760,41 @@ async function main() {
   }
 
   log(`local atomic replace committed: ${items.length} row(s) now in delivery_replica`);
-  let ackResult = { attempted: false };
-  if (!args.noAck) {
-    const res = await acknowledge(rawManifest.snapshotId, token, "INSTALLED");
-    ackResult = { attempted: true, status: res.status, outcome: "INSTALLED" };
-    log(`sent INSTALLED acknowledgement -> HTTP ${res.status}`);
-  } else {
+  const installed = {
+    snapshotId: rawManifest.snapshotId, subscriptionId: rawManifest.subscriptionId, generation: rawManifest.generation,
+    itemCount: items.length, entityIds: items.map((item) => item.entityId),
+  };
+
+  if (args.noAck) {
     log("NO acknowledgement sent (--no-ack)");
+    emit({ ok: true, outcome: "INSTALLED", ...installed, ack: { attempted: false } });
+    return;
   }
 
+  // The local commit is DONE and the new replica is NEVER rolled back from here. Only an HTTP 202
+  // is a normal acknowledged INSTALLED. A non-202 response, or a transport failure, AFTER the
+  // local commit must NOT be masked as ordinary success: it becomes the machine-distinguishable
+  // INSTALLED_UNACKNOWLEDGED outcome (ok:false, fail-loud on stderr), so an operator/orchestrator
+  // sees the replica is installed but the server was not told, and can safely idempotently retry
+  // the acknowledgement (same snapshot + outcome => the DB ack is idempotent).
+  let ackStatus = null;
+  let ackError = null;
+  try {
+    const res = await acknowledge(rawManifest.snapshotId, token, "INSTALLED");
+    ackStatus = res.status;
+  } catch (error) {
+    ackError = error.message;
+  }
+  if (ackStatus === 202) {
+    log(`sent INSTALLED acknowledgement -> HTTP 202`);
+    emit({ ok: true, outcome: "INSTALLED", ...installed, ack: { attempted: true, status: 202, outcome: "INSTALLED" } });
+    return;
+  }
+  const detail = ackError ? `transport failure: ${ackError}` : `non-202 HTTP ${ackStatus}`;
+  log(`FAIL-LOUD: local install COMMITTED but acknowledgement was NOT confirmed (${detail}); replica retained, outcome=INSTALLED_UNACKNOWLEDGED (safe to idempotently retry the ack)`);
   emit({
-    ok: true, outcome: "INSTALLED",
-    snapshotId: rawManifest.snapshotId, subscriptionId: rawManifest.subscriptionId, generation: rawManifest.generation,
-    itemCount: items.length, entityIds: items.map((item) => item.entityId), ack: ackResult,
+    ok: false, outcome: "INSTALLED_UNACKNOWLEDGED", installedLocally: true, ...installed,
+    ack: { attempted: true, status: ackStatus, error: ackError, outcome: "UNACKNOWLEDGED" },
   });
 }
 
@@ -731,8 +802,15 @@ function emit(result) {
   process.stdout.write(`${JSON.stringify(result)}\n`);
 }
 
-main().catch((error) => {
-  log(`FATAL: ${error.stack ?? error.message}`);
-  emit({ ok: false, outcome: "ERROR", reason: error.message });
-  process.exit(1);
-});
+// Run as a script; stay import-safe so the pure start-window guard functions can be unit-proven
+// (899/900/901 boundary, env floor, missing/invalid) without executing an install.
+const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+if (isMain) {
+  main().catch((error) => {
+    log(`FATAL: ${error.stack ?? error.message}`);
+    emit({ ok: false, outcome: "ERROR", reason: error.message });
+    process.exit(1);
+  });
+}
+
+export { effectiveStartWindow, windowRemainingSeconds, startWindowSatisfied, START_WINDOW_SECONDS, START_WINDOW_FLOOR_SECONDS };

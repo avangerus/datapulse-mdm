@@ -1,36 +1,36 @@
-// P3-I3-S3a — populated migration-upgrade oracle for the V0029 -> V0030 retention & reclaim change.
+// P3-I3-S3a(-C1) — populated migration-upgrade oracle for the delivery retention & reclaim
+// schema (V0029 -> V0030, and the V0030 -> V0031 correction).
 //
-// Two throwaway-postgres phases (style of tools/delivery-v0029-upgrade.mjs):
+// Throwaway-postgres phases (style of tools/delivery-v0029-upgrade.mjs):
 //
-//   PHASE 1 — CLEAN INSTALL. Apply V0001..V0030 from scratch (no seeds) and confirm the new surface
-//     exists and is least-privilege: the three retention knobs on delivery_config default 24/2/2;
+//   PHASE 1 — CLEAN INSTALL. Apply V0001..V0031 from scratch (no seeds) and confirm the surface
+//     exists and is least-privilege: the three retention knobs on delivery_config default 24/2/2 AND
+//     can no longer be weakened (a 0/0/0 config UPDATE is REJECTED by the V0031 CHECKs);
 //     delivery_snapshot has retained_at_least_until; the state CHECK admits RECLAIMED (and nothing
 //     beyond BUILDING/READY/FAILED/RECLAIMED); mdm_api.reclaim_delivery_snapshots(integer) is
 //     executable ONLY by app_worker (never app_runtime); the item/part immutability triggers route to
-//     guard_snapshot_child_mutation.
+//     guard_snapshot_child_mutation; the canonical current definition
+//     (mdm_delivery.current_snapshot_id / ranked_ready_snapshots) exists and is app_runtime-readable.
 //
-//   PHASE 2 — POPULATED UPGRADE. Apply V0001..V0029, then SEED pre-existing state exactly as the old
-//     V0029 path would have left it: one subscription with FOUR READY snapshots (generations 100..103)
-//     finalized two days ago, each carrying one delivery_snapshot_item and one delivery_snapshot_part.
-//     Apply V0030 and prove:
-//       (a) BACKFILL — every pre-existing READY snapshot gets retained_at_least_until PINNED to
-//           finalized_at + 24h (= max(24h, 2 x 900s freshness)); it was NULL before.
-//       (b) BYTE-IDENTITY — each snapshot row is byte-identical modulo the single backfilled column,
-//           and every seeded item/part row is fully byte-identical (V0030 touches only that column /
-//           the reclaim path, never existing payload).
-//       (c) END-TO-END RECLAIM — reclaim_delivery_snapshots reclaims EXACTLY the oldest generation
-//           (3 newer > 2 protected): its payload is deleted, it is a RECLAIMED metadata tombstone
-//           (row still present, generation/finalized_at intact), a delivery-snapshot.reclaimed
-//           audit_event and a delivery-snapshot.reclaimed.v1 outbox_event are written with freedBytes,
-//           while the protected newer generations keep their READY payload.
-//       (d) CHILD-DELETE GUARD survives the upgrade — a direct part DELETE on a still-READY snapshot
-//           is refused (55000).
+//   PHASE 2 — POPULATED V0029 -> V0030 UPGRADE. Apply V0001..V0029, then SEED pre-existing state
+//     exactly as the old V0029 path would have left it: one subscription with FOUR READY snapshots
+//     (generations 100..103) finalized two days ago, each carrying one item and one part. Apply V0030
+//     and prove: (a) BACKFILL to finalized_at + 24h; (b) BYTE-IDENTITY modulo that column;
+//     (c) END-TO-END RECLAIM of exactly the oldest generation; (d) CHILD-DELETE GUARD survives.
+//
+//   PHASE 3 — POPULATED V0030 -> V0031 SLA CORRECTION. Apply V0001..V0030, then SEED a READY snapshot
+//     whose pinned guarantee is too SHORT (the V0030 short-pin bug) and one whose pin is much LONGER
+//     than the floor. Apply V0031 and prove: the too-short promise is fixed UP to the server floor
+//     (finalized_at + 24h), the longer promise is left byte-identical (no guarantee is ever
+//     shortened), and the retention knobs can no longer be weakened (a 0/0/0 config UPDATE is now
+//     REJECTED, whereas V0030 accepted it).
 //
 // Exit 0 iff all checks pass. Usage: node tools/delivery-v0030-upgrade.mjs
-import { readFileSync, readdirSync } from "node:fs";
+import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash, createHmac } from "node:crypto";
+import { pathToFileURL } from "node:url";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const MIG = join(ROOT, "database", "migrations");
@@ -39,6 +39,102 @@ const IMG = `postgres:${versions.postgres}-alpine${versions.alpine}`;
 const TENANT = "11111111-1111-1111-1111-111111111111";
 const ALL = readdirSync(MIG).filter((f) => /^V\d{4}__.*\.sql$/.test(f)).sort();
 const UP_TO_V0029 = ALL.filter((f) => /^V00(0\d|1\d|2\d)__/.test(f)); // V0001..V0029
+const UP_TO_V0030 = ALL.filter((f) => /^V00(0\d|1\d|2\d|30)__/.test(f)); // V0001..V0030
+
+// =====================================================================
+// Runtime-proof completion receipt (mirrors tools/numeric-boundary-corpus.mjs). This probe is a
+// MANDATORY full-gate stage; a false green (the stage's subprocess deleted/stubbed while a comment
+// keeps the structural grep satisfied) is prevented by having the CHILD write an HMAC receipt the
+// parent independently verifies BEFORE recording its stage receipt. The receipt binds: a per-run
+// challenge + secret (freshness/authenticity), the migration-oracle digest (a coordinated tamper of
+// V0029/V0030/V0031 changes it), and the EXACT set of mandatory checks executed (fewer checks / a
+// gutted probe cannot produce the mandatory set). It is written ONLY after every mandatory check
+// passed, so a commented/if(false)/stubbed stage produces no readable receipt and the parent reddens.
+// =====================================================================
+const RECEIPT_PROTOCOL = "datapulse-delivery-upgrade/1";
+
+// sha256 over the EXACT bytes of the three migrations whose upgrade behaviour this probe certifies.
+// Re-bound into every receipt AND pinned (frozen) in tools/quality-gate.mjs, so a self-consistent
+// tamper of any of them turns the gate red.
+export function deliveryUpgradeOracleDigest(root) {
+  const dir = join(root, "database", "migrations");
+  const files = readdirSync(dir).filter((f) => /^V00(29|30|31)__.*\.sql$/u.test(f)).sort();
+  const h = createHash("sha256");
+  for (const f of files) h.update(readFileSync(join(dir, f)));
+  return h.digest("hex");
+}
+
+// The COMPLETE set of check names this probe MUST execute and pass — exactly this set, no more, no
+// fewer. Removing/renaming a check makes the executed set differ from this frozen list; the file
+// itself is pre-tool-protected and its sha256 is pinned in quality-gate, so this list cannot be
+// silently shrunk alongside a removed check.
+const MANDATORY_CHECK_NAMES = [
+  "clean install V0001..V0031: delivery_config retention knobs default 24/2/2",
+  "clean install: delivery_snapshot.retained_at_least_until present",
+  "clean install: state CHECK admits RECLAIMED and nothing else new",
+  "clean install: reclaim_delivery_snapshots executable by app_worker ONLY",
+  "clean install: item/part immutability routes to guard_snapshot_child_mutation",
+  "clean install (V0031): config cannot be weakened — 0/0/0 UPDATE rejected",
+  "clean install (V0031): canonical current_snapshot_id/ranked_ready_snapshots exist, app_runtime-executable",
+  "upgrade backfill: all 4 pre-existing READY snapshots pinned to finalized_at + 24h",
+  "upgrade byte-identity: snapshot rows identical modulo retained_at_least_until",
+  "upgrade byte-identity: seeded item + part rows fully byte-identical",
+  "reclaim: exactly the oldest generation (3 newer > 2 protected) is reclaimed",
+  "reclaim: oldest is a RECLAIMED metadata tombstone with payload deleted, generation/finalized_at intact",
+  "reclaim: the 3 protected newer generations keep READY payload",
+  "reclaim: one audit_event with freedBytes>0 and one outbox_event explain the reclaim",
+  "child-delete guard survives upgrade: part DELETE on a READY snapshot refused (55000)",
+  "V0031 upgrade: too-short READY promise fixed UP to the server floor (finalized_at + 24h)",
+  "V0031 upgrade: the longer promise is left byte-identical (no guarantee shortened)",
+  "V0031 upgrade: config can no longer be weakened — 0/0/0 UPDATE rejected",
+];
+
+function upgradeReceiptMessage({ challenge, oracleDigest, executedNames, count }) {
+  return [RECEIPT_PROTOCOL, challenge, oracleDigest, executedNames.join(""), String(count)].join("\n");
+}
+
+// Caller-side verification. The caller passes the SAME challenge + secret it handed the child via env,
+// plus the root (to recompute the oracle digest). A missing/forged/stale receipt, a digest that no
+// longer matches the on-disk migrations, an executed set that is not exactly the mandatory set, or an
+// HMAC that does not verify under the caller's secret all return ok:false.
+export function verifyDeliveryUpgradeReceipt({ root, receiptPath, challenge, secret }) {
+  let receipt;
+  try { receipt = JSON.parse(readFileSync(receiptPath, "utf8")); }
+  catch (error) { return { ok: false, reason: `receipt unreadable at ${receiptPath} (${error.message}) — upgrade probe did not run to completion` }; }
+  if (receipt.protocol !== RECEIPT_PROTOCOL) return { ok: false, reason: `receipt protocol mismatch (${receipt.protocol})` };
+  if (receipt.challenge !== challenge) return { ok: false, reason: "receipt challenge does not match this run's challenge" };
+  const oracleDigest = deliveryUpgradeOracleDigest(root);
+  if (receipt.oracleDigest !== oracleDigest) return { ok: false, reason: "receipt migration-oracle digest does not match the on-disk V0029/V0030/V0031" };
+  const executed = Array.isArray(receipt.executedNames) ? [...receipt.executedNames].sort() : [];
+  const mandatory = [...MANDATORY_CHECK_NAMES].sort();
+  if (executed.length !== mandatory.length || executed.some((n, i) => n !== mandatory[i])) {
+    return { ok: false, reason: "receipt executed-check set is not exactly the mandatory set" };
+  }
+  if (receipt.count !== executed.length) return { ok: false, reason: "receipt count does not match its executed set" };
+  const expected = createHmac("sha256", secret)
+    .update(upgradeReceiptMessage({ challenge, oracleDigest, executedNames: executed, count: receipt.count }))
+    .digest("hex");
+  if (typeof receipt.hmac !== "string" || receipt.hmac.length !== expected.length) return { ok: false, reason: "receipt hmac missing or malformed" };
+  let diff = 0;
+  for (let i = 0; i < expected.length; i++) diff |= expected.charCodeAt(i) ^ receipt.hmac.charCodeAt(i);
+  if (diff !== 0) return { ok: false, reason: "receipt hmac does not verify under this run's secret" };
+  return { ok: true, reason: "ok" };
+}
+
+// Write the completion receipt iff EVERY mandatory check passed (executed set == mandatory set) and
+// the child was handed a receipt path/challenge/secret via env. Returns the path, or null.
+function writeUpgradeReceipt(checks) {
+  const passed = new Set(checks.filter((c) => c.pass).map((c) => c.name));
+  const executedNames = [...MANDATORY_CHECK_NAMES].filter((n) => passed.has(n)).sort();
+  const allPassed = checks.every((c) => c.pass) && executedNames.length === MANDATORY_CHECK_NAMES.length;
+  const rp = process.env.DELIVERY_UPGRADE_RECEIPT_PATH, rc = process.env.DELIVERY_UPGRADE_RECEIPT_CHALLENGE, rs = process.env.DELIVERY_UPGRADE_RECEIPT_SECRET;
+  if (!allPassed || !rp || !rc || !rs) return null;
+  const oracleDigest = deliveryUpgradeOracleDigest(ROOT);
+  const count = executedNames.length;
+  const hmac = createHmac("sha256", rs).update(upgradeReceiptMessage({ challenge: rc, oracleDigest, executedNames, count })).digest("hex");
+  writeFileSync(rp, JSON.stringify({ protocol: RECEIPT_PROTOCOL, challenge: rc, oracleDigest, executedNames, count, hmac }));
+  return rp;
+}
 
 function sh(args, opts = {}) { return spawnSync(args[0], args.slice(1), { encoding: "utf8", ...opts }); }
 function sleep(ms) { const b = new SharedArrayBuffer(4); Atomics.wait(new Int32Array(b), 0, 0, ms); }
@@ -105,19 +201,47 @@ function seed(cn, { generations }) {
   return { consumer, sub, snaps };
 }
 
+// Seed (on a V0030 db) one subscription with a too-SHORT-pinned READY snapshot and a LONG-pinned
+// one, by finalizing each under the config that yields its pin (V0030 permitted weak config). The
+// SHORT one is finalized under 0/0/0 (guard pins finalized_at + 0h); the LONG one under 720h/2/2
+// (guard pins finalized_at + 30 days). Config is restored to the default afterwards.
+function seedShortLong(cn) {
+  const consumer = randomUUID(), sub = randomUUID(), proj = randomUUID();
+  const short = randomUUID(), long = randomUUID();
+  const one = (snap, gen) => `
+    INSERT INTO mdm_delivery.delivery_snapshot(id,tenant_id,subscription_id,projection_id,projection_revision,contract_revision,entity_type,state,generation,cut_at,media_type,item_count,part_count,byte_count,created_at,created_by)
+      VALUES ('${snap}','${TENANT}','${sub}','${proj}',1,1,'supplier','BUILDING',${gen}, now()-interval '2 days','application/x-ndjson',0,0,0, now()-interval '2 days','seed');
+    INSERT INTO mdm_delivery.delivery_snapshot_item(id,tenant_id,snapshot_id,master_entity_id,golden_record_version_id,golden_version,schema_version,published_at,projected_data)
+      VALUES ('${randomUUID()}','${TENANT}','${snap}','${randomUUID()}','${randomUUID()}',1,1, now()-interval '2 days', jsonb_build_object('legalName','SL ${gen}'));
+    INSERT INTO mdm_delivery.delivery_snapshot_part(id,tenant_id,snapshot_id,part_number,item_count,byte_count,sha256,content,created_at)
+      VALUES ('${randomUUID()}','${TENANT}','${snap}',1,1, octet_length(convert_to('sl-${gen}','UTF8')), encode(sha256(convert_to('sl-${gen}','UTF8')),'hex'), convert_to('sl-${gen}','UTF8'), now()-interval '2 days');
+    UPDATE mdm_delivery.delivery_snapshot SET state='READY', item_count=1, part_count=1, byte_count=octet_length(convert_to('sl-${gen}','UTF8')), stream_sha256=encode(sha256(convert_to('sl-${gen}','UTF8')),'hex'), finalized_at= now()-interval '2 days' WHERE id='${snap}';`;
+  psql(cn, `SET datapulse.tenant_id='${TENANT}'; SET datapulse.actor_id='sl-seed';
+    INSERT INTO mdm_delivery.delivery_consumer(id,tenant_id,iss,sub,display_name,active,created_at,created_by) VALUES ('${consumer}','${TENANT}','iss-sl','sub-sl','SL',true,now(),'seed');
+    INSERT INTO mdm_delivery.delivery_subscription(id,tenant_id,consumer_id,entity_type,active,target_freshness_seconds,created_at,created_by) VALUES ('${sub}','${TENANT}','${consumer}','supplier',true,900,now(),'seed');
+    INSERT INTO mdm_delivery.delivery_projection(id,tenant_id,subscription_id,revision,contract_revision,field_allowlist,validated_model_version,created_at,created_by) VALUES ('${proj}','${TENANT}','${sub}',1,1,'[]'::jsonb,1,now(),'seed');
+    UPDATE mdm_delivery.delivery_config SET retention_min_hours=0, retention_freshness_multiplier=0, retention_protected_generations=0;
+    ${one(short, 200)}
+    UPDATE mdm_delivery.delivery_config SET retention_min_hours=720, retention_freshness_multiplier=2, retention_protected_generations=2;
+    ${one(long, 201)}
+    UPDATE mdm_delivery.delivery_config SET retention_min_hours=24, retention_freshness_multiplier=2, retention_protected_generations=2;`);
+  return { consumer, sub, snaps: { short, long } };
+}
+
 // md5 of a snapshot row EXCLUDING the (post-upgrade only) retained_at_least_until column: before
 // V0030 the key is absent so the removal is a no-op; after V0030 it strips exactly the backfilled
 // column — equal md5 <=> every other column byte-identical.
 const snapCoreMd5 = (cn, id) => psql(cn, `SELECT md5((to_jsonb(s) - 'retained_at_least_until')::text) FROM mdm_delivery.delivery_snapshot s WHERE id='${id}';`);
 const rowMd5 = (cn, table, col, id) => psql(cn, `SELECT md5(to_jsonb(t)::text) FROM mdm_delivery.${table} t WHERE ${col}='${id}';`);
 
-let cleanCn; let upgCn;
+async function runUpgradeProbe() {
+let cleanCn; let upgCn; let upg31Cn;
 try {
   // ---------------------------------------------------------------- PHASE 1: clean install
   cleanCn = startDb();
   for (const f of ALL) apply(cleanCn, f);
   const cfg = psql(cleanCn, `SELECT retention_min_hours||'/'||retention_freshness_multiplier||'/'||retention_protected_generations FROM mdm_delivery.delivery_config;`);
-  ok("clean install V0001..V0030: delivery_config retention knobs default 24/2/2", cfg === "24/2/2", `config=${cfg}`);
+  ok("clean install V0001..V0031: delivery_config retention knobs default 24/2/2", cfg === "24/2/2", `config=${cfg}`);
   const hasCol = psql(cleanCn, `SELECT count(*) FROM information_schema.columns WHERE table_schema='mdm_delivery' AND table_name='delivery_snapshot' AND column_name='retained_at_least_until';`);
   ok("clean install: delivery_snapshot.retained_at_least_until present", hasCol === "1", `columns=${hasCol}`);
   const stateDef = psql(cleanCn, `SELECT pg_get_constraintdef(c.oid) FROM pg_constraint c WHERE c.conrelid='mdm_delivery.delivery_snapshot'::regclass AND c.conname='delivery_snapshot_state_check';`);
@@ -127,6 +251,14 @@ try {
   ok("clean install: reclaim_delivery_snapshots executable by app_worker ONLY", workerGrant === "t" && runtimeGrant === "f", `worker=${workerGrant} runtime=${runtimeGrant}`);
   const childGuards = psql(cleanCn, `SELECT string_agg(t.tgname||'->'||p.proname, ',' ORDER BY t.tgname) FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid WHERE t.tgrelid IN ('mdm_delivery.delivery_snapshot_item'::regclass,'mdm_delivery.delivery_snapshot_part'::regclass) AND NOT t.tgisinternal;`);
   ok("clean install: item/part immutability routes to guard_snapshot_child_mutation", (childGuards.match(/guard_snapshot_child_mutation/g) || []).length === 2, `triggers=${childGuards}`);
+  // V0031: the retention knobs may only STRENGTHEN the guarantee — a 0/0/0 UPDATE is REJECTED.
+  const weaken = psql(cleanCn, `UPDATE mdm_delivery.delivery_config SET retention_min_hours=0, retention_freshness_multiplier=0, retention_protected_generations=0;`, { expectFail: true });
+  ok("clean install (V0031): config cannot be weakened — 0/0/0 UPDATE rejected", /23514|check constraint|floor/i.test(weaken), `cause: ${weaken.split("\n").find((l) => /ERROR/.test(l))?.slice(0, 90)}`);
+  // V0031: the canonical current definition exists and is app_runtime-readable (single source shared
+  // by the runtime read and the janitor's protection).
+  const curFns = psql(cleanCn, `SELECT string_agg(p.proname, ',' ORDER BY p.proname) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='mdm_delivery' AND p.proname IN ('current_snapshot_id','ranked_ready_snapshots');`);
+  const curGrant = psql(cleanCn, `SELECT has_function_privilege('app_runtime','mdm_delivery.current_snapshot_id(uuid,uuid)','EXECUTE');`);
+  ok("clean install (V0031): canonical current_snapshot_id/ranked_ready_snapshots exist, app_runtime-executable", curFns === "current_snapshot_id,ranked_ready_snapshots" && curGrant === "t", `fns=${curFns} runtimeExec=${curGrant}`);
   process.stdout.write(`[phase1] clean install of ${ALL.length} migrations verified\n\n`);
 
   // ---------------------------------------------------------------- PHASE 2: populated upgrade
@@ -174,14 +306,60 @@ try {
   // (d) child-delete guard survives the upgrade: direct part DELETE on a still-READY snapshot refused.
   const refusal = psql(upgCn, `DELETE FROM mdm_delivery.delivery_snapshot_part WHERE snapshot_id='${protectedNewer[0].snap}';`, { expectFail: true });
   ok("child-delete guard survives upgrade: part DELETE on a READY snapshot refused (55000)", /55000|RECLAIMED/.test(refusal), `cause: ${refusal.split("\n").find((l) => /ERROR/.test(l))?.slice(0, 90)}`);
+  process.stdout.write("[phase2] V0029 -> V0030 populated upgrade verified\n\n");
+
+  // ---------------------------------------------------------------- PHASE 3: populated V0030 -> V0031 SLA correction
+  upg31Cn = startDb();
+  for (const f of UP_TO_V0030) apply(upg31Cn, f);
+  // Seed two READY snapshots finalized 2 days ago (freshness 900 => V0031 server floor = finalized_at
+  // + 24h). Under V0030 the pin is whatever the config yields AT finalization (V0030 allowed weak
+  // config), so this reproduces the two real states:
+  //   short  — finalized while config was 0/0/0 (which V0030 ACCEPTED), so the guard pinned only
+  //            finalized_at + 0h: a too-short promise below the guarantee.
+  //   longpr — finalized while config was 720h/2/2, so the guard pinned finalized_at + 30 days: a
+  //            legitimately LONGER promise that must never be shortened.
+  const { sub: sub31, snaps: snaps31 } = seedShortLong(upg31Cn);
+  const short = snaps31.short, longpr = snaps31.long;
+  const shortBefore = psql(upg31Cn, `SELECT (retained_at_least_until - finalized_at)::text FROM mdm_delivery.delivery_snapshot WHERE id='${short}';`);
+  const longBeforeMd5 = snapCoreMd5(upg31Cn, longpr);
+  const longBeforeRet = psql(upg31Cn, `SELECT retained_at_least_until::text FROM mdm_delivery.delivery_snapshot WHERE id='${longpr}';`);
+  process.stdout.write(`[phase3] seeded short(pin=${shortBefore}) + long promise on V0030; sub=${sub31}\n`);
+
+  apply(upg31Cn, ALL.find((f) => /^V0031__/.test(f)));
+  process.stdout.write("[phase3] applied V0031\n");
+
+  // (a) too-short promise fixed UP to the server floor (finalized_at + 24h); byte otherwise unchanged.
+  const shortAfter = psql(upg31Cn, `SELECT (retained_at_least_until = finalized_at + interval '24 hours') FROM mdm_delivery.delivery_snapshot WHERE id='${short}';`);
+  ok("V0031 upgrade: too-short READY promise fixed UP to the server floor (finalized_at + 24h)", shortAfter === "t", `short pinned-to-floor=${shortAfter} (was ${shortBefore})`);
+  // (b) the longer promise is NEVER shortened and stays byte-identical.
+  const longAfterRet = psql(upg31Cn, `SELECT retained_at_least_until::text FROM mdm_delivery.delivery_snapshot WHERE id='${longpr}';`);
+  ok("V0031 upgrade: the longer promise is left byte-identical (no guarantee shortened)", longAfterRet === longBeforeRet && snapCoreMd5(upg31Cn, longpr) === longBeforeMd5, `long retained ${longBeforeRet} -> ${longAfterRet}`);
+  // (c) the knobs can no longer be weakened after the upgrade.
+  const weaken31 = psql(upg31Cn, `UPDATE mdm_delivery.delivery_config SET retention_min_hours=0, retention_freshness_multiplier=0, retention_protected_generations=0;`, { expectFail: true });
+  ok("V0031 upgrade: config can no longer be weakened — 0/0/0 UPDATE rejected", /23514|check constraint|floor/i.test(weaken31), `cause: ${weaken31.split("\n").find((l) => /ERROR/.test(l))?.slice(0, 90)}`);
+  process.stdout.write("[phase3] V0030 -> V0031 SLA correction verified\n\n");
 
   const failed = checks.filter((c) => !c.pass);
   process.stdout.write(`\n${checks.length - failed.length}/${checks.length} upgrade checks passed\n`);
-  if (failed.length) process.exitCode = 1;
+  if (failed.length) {
+    process.exitCode = 1;
+  } else {
+    // Every mandatory check passed: write the HMAC completion receipt the full-gate parent verifies
+    // BEFORE recording its own stage receipt (no-op when not driven by full-gate, i.e. no env receipt).
+    const rp = writeUpgradeReceipt(checks);
+    if (rp) process.stdout.write(`[receipt] wrote delivery-upgrade completion receipt (${MANDATORY_CHECK_NAMES.length} mandatory checks) to ${rp}\n`);
+  }
 } catch (e) {
   process.stdout.write(`\nFATAL: ${e.message}\n`);
   process.exitCode = 1;
 } finally {
   if (cleanCn) sh(["docker", "rm", "-f", cleanCn]);
   if (upgCn) sh(["docker", "rm", "-f", upgCn]);
+  if (upg31Cn) sh(["docker", "rm", "-f", upg31Cn]);
 }
+}
+
+// Run as a script; stay import-safe so full-gate can import verifyDeliveryUpgradeReceipt /
+// deliveryUpgradeOracleDigest without spinning throwaway databases.
+const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+if (isMain) runUpgradeProbe();

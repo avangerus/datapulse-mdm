@@ -59,6 +59,15 @@ const asleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const T1 = STAGING.tenant1;
 
 // ------------------------------------------------------------------ retention config (global singleton)
+// V0031: the floor knobs can ONLY strengthen the guarantee (retention_min_hours>=24,
+// retention_freshness_multiplier>=2, retention_protected_generations>=2). Test-time eligibility is
+// therefore NOT created by lowering the floor (forbidden) — it is created by the makeLapsed fixture
+// (backdating one snapshot's pinned deadline). retention_protected_generations, however, may still
+// be RAISED: SHIELD pins it huge so the live 2s worker cannot reclaim ANY lapsed snapshot mid-setup;
+// a group then lowers it to its test N (>=2) only around its own reclaim, then re-SHIELDs. The floor
+// stays at the default 24/2 throughout — it is never weakened.
+const SHIELD_RETENTION = "24,2,1000000";
+const RECLAIM_N2 = "24,2,2"; // current + 2 previous protected — the minimum allowed protection
 function getRetention() {
   return dbQuery("SELECT retention_min_hours||','||retention_freshness_multiplier||','||retention_protected_generations FROM mdm_delivery.delivery_config LIMIT 1;");
 }
@@ -129,21 +138,25 @@ function openStagingDbSession() {
   };
 }
 
-// Build a snapshot for `sub` under an explicit retention config so its pinned window is small
-// (past its guarantee at finalization). Returns the READY manifest.
-// protectedGen defaults to 1,000,000 (not 0): the floor knobs only shape the PIN this build gets,
-// while protected_generations is a LIVE eligibility knob — with the application worker sweeping
-// every 2s, a zero here would open a committed window in which the worker could legitimately
-// reclaim earlier generations mid-setup and make every group flaky. Groups that want an eligible
-// sweep set their own explicit window afterwards.
-async function buildPastGuarantee(sub, token, { minHours = 0, multiplier = 0, protectedGen = 1_000_000 } = {}) {
-  const saved = getRetention();
-  setRetention(minHours, multiplier, protectedGen);
-  try {
-    return await buildAndFetch(sub, token);
-  } finally {
-    restoreRetention(saved);
-  }
+// Controlled test fixture: backdate ONLY this ONE snapshot's pinned retention guarantee into the
+// past, so it is genuinely past its published guarantee — WITHOUT lowering the global production
+// retention config (which V0031 forbids below 24/2/2) and WITHOUT reconstructing the reclaim
+// predicate. The immutability trigger is bypassed for this single fixture UPDATE only (superuser
+// session_replication_role), never in production; finalized_at is left intact so freshness/status
+// keep deriving from the real build time. This is the ONLY way test-time eligibility is created —
+// there is no production test-backdoor and no config weakening.
+function makeLapsed(snapshotId, { agoSeconds = 3600 } = {}) {
+  dbQuery(`SET session_replication_role = replica; UPDATE mdm_delivery.delivery_snapshot SET retained_at_least_until = now() - interval '${agoSeconds} seconds' WHERE tenant_id='${T1}' AND id='${snapshotId}'; SET session_replication_role = DEFAULT;`);
+}
+
+// Build a snapshot the real way, then make it a genuinely past-guarantee ("lapsed") snapshot via
+// the fixture above. With the default protected_generations=2, a snapshot is reclaim-eligible only
+// once it is the 4th-newest-or-older READY generation (rank > current + 2 previous), so a group
+// wanting a reclaim builds >= 4 generations and lapses the ones it expects reclaimed.
+async function buildPastGuarantee(sub, token) {
+  const m = await buildAndFetch(sub, token);
+  makeLapsed(m.snapshotId);
+  return m;
 }
 
 // Bounded fail-loud wait for a snapshot to reach `want`: the manual owner-sweep and the live
@@ -161,7 +174,7 @@ async function awaitState(id, want, deadlineMs = 15_000) {
 }
 
 // ------------------------------------------------------------------ group runner
-const TOTAL = 11;
+const TOTAL = 12;
 const results = {};
 async function group(number, name, fn) {
   try {
@@ -176,8 +189,11 @@ async function group(number, name, fn) {
 
 async function main() {
   process.stdout.write(`[delivery-s3a] tenant1=${T1}\n`);
-  const RUN_BUDGET_MS = Number(process.env.DELIVERY_S3A_BUDGET_MS ?? 10 * 60 * 1000);
+  const RUN_BUDGET_MS = Number(process.env.DELIVERY_S3A_BUDGET_MS ?? 12 * 60 * 1000);
   const savedRetention = getRetention();
+  // Shield the whole setup: with protected_generations pinned huge, the live worker cannot reclaim
+  // any lapsed snapshot until a group deliberately lowers it to its test N around its own reclaim.
+  restoreRetention(SHIELD_RETENTION);
   const openDbs = new Set();
   const watchdog = setTimeout(() => {
     process.stderr.write(`\nBOUNDED TIMEOUT: run exceeded ${RUN_BUDGET_MS}ms — cleaning up and aborting\n`);
@@ -230,22 +246,25 @@ async function main() {
 
   // ---------------------------------------------------------------- G2 (EE1)
   await group(2, "eligible snapshot reclaims: payload storage measurably drops; tombstone + ack/audit history + freshness stay correct", async () => {
-    // Three past-guarantee snapshots; install the 2nd (its ack must survive); protectedGen=0.
+    // Four lapsed generations (protection N=2 => the oldest is the only reclaim-eligible one);
+    // install the 2nd (its ack must survive). Eligibility comes from the makeLapsed fixture, not
+    // from any config weakening.
     const s1 = await buildPastGuarantee(subA, tokens.consumerA);
     const s2 = await buildPastGuarantee(subA, tokens.consumerA);
     const s3 = await buildPastGuarantee(subA, tokens.consumerA);
+    const s4 = await buildPastGuarantee(subA, tokens.consumerA);
     await api("POST", `/delivery/snapshots/${s2.snapshotId}/ack`, tokens.consumerA, { outcome: "INSTALLED" }, 202);
     const ackBefore = ackCount(s2.snapshotId);
     const bytesBefore = partBytes(s1.snapshotId);
     const metaBefore = snapMeta(s1.snapshotId);
     if (bytesBefore <= 0) throw new Error(`precondition: s1 has no payload bytes (${bytesBefore})`);
 
-    setRetention(0, 0, 0);
+    setRetention(24, 2, 2);
     let reclaimed;
     try {
       reclaimed = reclaim(50);
       await awaitState(s1.snapshotId, "RECLAIMED"); // the live worker may be the committing winner
-    } finally { restoreRetention(savedRetention); }
+    } finally { restoreRetention(SHIELD_RETENTION); }
     if (partCount(s1.snapshotId) !== 0 || itemCount(s1.snapshotId) !== 0) throw new Error(`s1 payload not freed (parts=${partCount(s1.snapshotId)}, items=${itemCount(s1.snapshotId)})`);
     if (partBytes(s1.snapshotId) !== 0) throw new Error(`s1 still reports payload bytes`);
     if (snapMeta(s1.snapshotId) !== metaBefore) throw new Error(`tombstone metadata changed:\n  before=${metaBefore}\n  after =${snapMeta(s1.snapshotId)}`);
@@ -273,11 +292,11 @@ async function main() {
     // A within-guarantee current (24h) on top.
     const p5 = await buildAndFetch(subP, tokens.consumerA);
 
-    setRetention(0, 0, 2); // N=2: current + 2 previous protected
+    setRetention(24, 2, 2); // N=2: current + 2 previous protected
     try {
       reclaim(50);
       await awaitState(p1.snapshotId, "RECLAIMED"); // eligible oldest — worker/manual race winner commits
-    } finally { restoreRetention(savedRetention); }
+    } finally { restoreRetention(SHIELD_RETENTION); }
 
     const state = (id) => snapState(id);
     // p5 = current (within guarantee too) protected; p4,p3 = 2 previous protected; p2 = latest-installed protected.
@@ -298,8 +317,9 @@ async function main() {
     await buildPastGuarantee(subP, tokens.consumerA);
     await buildPastGuarantee(subP, tokens.consumerA);
     await buildPastGuarantee(subP, tokens.consumerA);
+    await buildPastGuarantee(subP, tokens.consumerA); // 4th so the concurrent sweep has a genuinely eligible target
     const target = await buildAndFetch(subA, tokens.consumerA); // 24h window
-    setRetention(0, 0, 0);
+    setRetention(24, 2, 2);
     let installResult;
     try {
       // Run the real reference consumer (byte-level verification) and a reclaim sweep concurrently.
@@ -308,7 +328,7 @@ async function main() {
         reclaimAsync(50),
       ]);
       installResult = result;
-    } finally { restoreRetention(savedRetention); }
+    } finally { restoreRetention(SHIELD_RETENTION); }
     if (installResult.outcome !== "INSTALLED") throw new Error(`sufficient-window install failed during concurrent GC: ${JSON.stringify(installResult)}`);
     if (installResult.snapshotId !== target.snapshotId) throw new Error(`install target drifted: ${installResult.snapshotId} != ${target.snapshotId}`);
     if (snapState(target.snapshotId) !== "READY") throw new Error(`within-guarantee target was reclaimed by the concurrent sweep (state=${snapState(target.snapshotId)})`);
@@ -343,13 +363,14 @@ async function main() {
     const x1 = await buildPastGuarantee(subX, tokens.consumerA);
     await buildPastGuarantee(subX, tokens.consumerA); // newer, so x1 is not current
     await buildPastGuarantee(subX, tokens.consumerA);
+    await buildPastGuarantee(subX, tokens.consumerA); // 4th: x1 is the oldest of 4 -> reclaim-eligible at N=2
     // Before reclaim, x1 manifest is a normal 200.
     await api("GET", `/delivery/snapshots/${x1.snapshotId}`, tokens.consumerA, undefined, 200);
-    setRetention(0, 0, 0);
+    setRetention(24, 2, 2);
     try {
       reclaim(50);
       await awaitState(x1.snapshotId, "RECLAIMED");
-    } finally { restoreRetention(savedRetention); }
+    } finally { restoreRetention(SHIELD_RETENTION); }
 
     // Owner -> 410 with a ProblemDetail.
     const owner = await api("GET", `/delivery/snapshots/${x1.snapshotId}`, tokens.consumerA);
@@ -386,13 +407,14 @@ async function main() {
     await api("POST", `/delivery/snapshots/${fa.snapshotId}/ack`, tokens.consumerA, { outcome: "INSTALLED" }, 202); // older install
     const fb = await buildPastGuarantee(subF, tokens.consumerA);
     await api("POST", `/delivery/snapshots/${fb.snapshotId}/ack`, tokens.consumerA, { outcome: "INSTALLED" }, 202); // newer install (latest-installed)
-    await buildPastGuarantee(subF, tokens.consumerA); // current
+    await buildPastGuarantee(subF, tokens.consumerA); // fc
+    await buildPastGuarantee(subF, tokens.consumerA); // current — so the older install fa is the 4th-newest (rank>3, not latest-installed) => eligible
 
-    setRetention(0, 0, 0);
+    setRetention(24, 2, 2);
     try {
       reclaim(50);
       await awaitState(fa.snapshotId, "RECLAIMED");
-    } finally { restoreRetention(savedRetention); }
+    } finally { restoreRetention(SHIELD_RETENTION); }
     if (snapState(fb.snapshotId) !== "READY") throw new Error(`latest-installed fb must be protected (state=${snapState(fb.snapshotId)})`);
     // fa tombstone retains finalized_at
     const faFinalized = dbQuery(`SELECT finalized_at FROM mdm_delivery.delivery_snapshot WHERE tenant_id='${T1}' AND id='${fa.snapshotId}';`);
@@ -409,25 +431,28 @@ async function main() {
   await group(8, "crash safety: a kill after the reclaim materialised but BEFORE commit leaves the generation fully retained; a clean sweep then fully reclaims it", async () => {
     const subK = (await api("POST", `/delivery/consumers/${consumerAId}/subscriptions`, tokens.admin,
       { entityType: "supplier", targetFreshnessSeconds: 900, fieldAllowlist: ["/legalName"] }, 202)).body.commandId;
-    // Build k1,k2,k3; with protectedGen=1, k1 (2 newer, not installed) is eligible. reclaim is
-    // GLOBAL, so it may also sweep other subscriptions' eligible generations in the same txn — the
-    // crash rolls ALL of them back, so we assert atomicity on OUR target k1 specifically (not a
-    // global count).
-    const k1 = await buildPastGuarantee(subK, tokens.consumerA);
-    await buildPastGuarantee(subK, tokens.consumerA);
-    await buildPastGuarantee(subK, tokens.consumerA);
+    // Build 4 FRESH generations (retained_at_least_until in the future, so the committed state never
+    // makes any of them reclaim-eligible; the live 2s worker never touches them). k1 is the oldest
+    // (rank 4). reclaim is GLOBAL, so it may also sweep other subscriptions' eligible generations in
+    // the same txn — the crash rolls ALL of them back, so we assert atomicity on OUR target k1.
+    const k1 = await buildAndFetch(subK, tokens.consumerA);
+    await buildAndFetch(subK, tokens.consumerA);
+    await buildAndFetch(subK, tokens.consumerA);
+    await buildAndFetch(subK, tokens.consumerA);
     const partsBefore = partCount(k1.snapshotId);
     if (partsBefore < 1) throw new Error(`precondition: k1 has no parts`);
 
-    // k1 becomes eligible ONLY inside the crashing transaction: the retention-config change below
-    // is UNCOMMITTED, so every other transaction — including the application worker's own 2s
-    // reclaim sweep — keeps seeing the committed config, under which k1 (2 newer, not installed)
-    // is recency-protected. The kill therefore rolls back BOTH the sweep and the config change,
-    // and no concurrent legitimate reclaim can touch k1 while the rollback is being asserted.
+    // k1 becomes eligible ONLY inside the crashing transaction: both the recency knob (lowered to N=2)
+    // and k1's backdated guarantee are UNCOMMITTED (the latter via session_replication_role, a
+    // fixture-only trigger bypass), so every other transaction — including the application worker's
+    // own 2s reclaim sweep — keeps seeing the committed SHIELD config AND k1's committed future
+    // deadline, under which k1 is doubly protected. The kill rolls back BOTH, so no concurrent
+    // legitimate reclaim can touch k1 while the rollback is being asserted.
     const session = openStagingDbSession();
     try {
       await session.exec("BEGIN;");
-      await session.exec("UPDATE mdm_delivery.delivery_config SET retention_min_hours=0, retention_freshness_multiplier=0, retention_protected_generations=1;");
+      await session.exec("UPDATE mdm_delivery.delivery_config SET retention_protected_generations=2;");
+      await session.exec(`SET session_replication_role = replica; UPDATE mdm_delivery.delivery_snapshot SET retained_at_least_until = now() - interval '1 hour' WHERE tenant_id='${T1}' AND id='${k1.snapshotId}'; SET session_replication_role = DEFAULT;`);
       const n = await session.exec("SELECT mdm_api.reclaim_delivery_snapshots(1000);");
       if (!(Number(n.trim()) >= 1)) throw new Error(`reclaim swept nothing inside the txn (returned ${n}); k1 was expected eligible`);
       // k1 materialised INSIDE the open transaction (visible in this session), NOT yet committed
@@ -442,14 +467,15 @@ async function main() {
     if (snapState(k1.snapshotId) !== "READY") throw new Error(`after crash-before-commit, k1 is not READY (state=${snapState(k1.snapshotId)}) — atomicity violated`);
     if (partCount(k1.snapshotId) !== partsBefore) throw new Error(`after crash-before-commit, k1 has ${partCount(k1.snapshotId)} parts, expected ${partsBefore} (READY with missing parts!)`);
 
-    // A clean sweep now fully reclaims it (converges) — this time via a COMMITTED window, so the
+    // A clean sweep now fully reclaims it (converges): a COMMITTED lapse (fixture) + N=2, so the
     // manual sweep and the live worker legitimately race; state convergence is the oracle.
-    setRetention(0, 0, 1);
+    makeLapsed(k1.snapshotId);
+    setRetention(24, 2, 2);
     let n2;
     try {
       n2 = reclaim(1000);
       await awaitState(k1.snapshotId, "RECLAIMED");
-    } finally { restoreRetention(savedRetention); }
+    } finally { restoreRetention(SHIELD_RETENTION); }
     if (partCount(k1.snapshotId) !== 0) throw new Error(`clean sweep did not converge (state=${snapState(k1.snapshotId)}, parts=${partCount(k1.snapshotId)})`);
     return `kill after materialisation before commit -> k1 rolled back fully RETAINED (READY + ${partsBefore} parts, never READY-with-missing-parts); clean sweep then fully reclaimed it (manual sweep returned ${n2}, racing the live worker)`;
   });
@@ -464,7 +490,7 @@ async function main() {
     await buildPastGuarantee(subC, tokens.consumerA);
     await buildPastGuarantee(subC, tokens.consumerA);
 
-    setRetention(0, 0, 0);
+    setRetention(24, 2, 2);
     let hold, buildRes, projRes, reclaimRes;
     try {
       const t0 = Date.now();
@@ -475,7 +501,7 @@ async function main() {
       ]);
       hold = Date.now() - t0;
       [buildRes, projRes, reclaimRes] = settled;
-    } finally { restoreRetention(savedRetention); }
+    } finally { restoreRetention(SHIELD_RETENTION); }
 
     for (const [name, r] of [["build", buildRes], ["set-projection", projRes], ["reclaim", reclaimRes]]) {
       if (r.status === "rejected") {
@@ -527,21 +553,24 @@ async function main() {
   await group(11, "the RUNNING application worker itself reclaims an eligible generation from its existing poll tick — no manual janitor call", async () => {
     const subV = (await api("POST", `/delivery/consumers/${consumerAId}/subscriptions`, tokens.admin,
       { entityType: "supplier", targetFreshnessSeconds: 900, fieldAllowlist: ["/legalName"] }, 202)).body.commandId;
-    const w1 = await buildPastGuarantee(subV, tokens.consumerA); // pinned floor in the past
-    const w2 = await buildPastGuarantee(subV, tokens.consumerA); // current
+    const w1 = await buildPastGuarantee(subV, tokens.consumerA); // oldest lapsed -> the eligible one
+    await buildPastGuarantee(subV, tokens.consumerA);
+    const w2 = await buildPastGuarantee(subV, tokens.consumerA); // stays protected (recency)
+    await buildPastGuarantee(subV, tokens.consumerA); // current — so w1 is the 4th-newest (rank>3) => eligible at N=2
     if (snapState(w1.snapshotId) !== "READY" || partCount(w1.snapshotId) < 1) throw new Error(`precondition: w1 not READY-with-payload`);
     const logsSince = new Date().toISOString();
 
-    // Commit a permissive window (protectedGen=0) and DO NOT call the janitor: from here on the
-    // ONLY caller of mdm_api.reclaim_delivery_snapshots is the application's PipelineWorker.poll()
-    // (the same existing 2s tick that expires manual overrides; app_worker is the only grantee and
-    // this probe issues no psql sweep). w1 (1 newer, not installed, past floor) must therefore be
-    // reclaimed BY THE PRODUCT within a bounded number of ticks — fail-loud at 45s (>20 ticks).
-    setRetention(0, 0, 0);
+    // Commit a permissive window (protectedGen=2, the minimum) and DO NOT call the janitor: from here
+    // on the ONLY caller of mdm_api.reclaim_delivery_snapshots is the application's
+    // PipelineWorker.poll() (the same existing 2s tick that expires manual overrides; app_worker is
+    // the only grantee and this probe issues no psql sweep). w1 (oldest of 4, not installed, past
+    // guarantee) must therefore be reclaimed BY THE PRODUCT within a bounded number of ticks —
+    // fail-loud at 45s (>20 ticks).
+    setRetention(24, 2, 2);
     let elapsed;
     try {
       elapsed = await awaitState(w1.snapshotId, "RECLAIMED", 45_000);
-    } finally { restoreRetention(savedRetention); }
+    } finally { restoreRetention(SHIELD_RETENTION); }
 
     if (partCount(w1.snapshotId) !== 0 || itemCount(w1.snapshotId) !== 0) throw new Error(`worker reclaim left payload behind (parts=${partCount(w1.snapshotId)}, items=${itemCount(w1.snapshotId)})`);
     if (reclaimedAuditCount(w1.snapshotId) !== 1 || reclaimedOutboxCount(w1.snapshotId) !== 1) throw new Error(`worker reclaim evidence wrong (audit=${reclaimedAuditCount(w1.snapshotId)}, outbox=${reclaimedOutboxCount(w1.snapshotId)})`);
@@ -552,6 +581,52 @@ async function main() {
     const logLine = (((logs.stdout ?? "") + (logs.stderr ?? "")).split("\n")
       .filter((line) => line.includes("reclaimed") && line.includes("delivery snapshot generations")).pop() ?? "").trim();
     return `PipelineWorker reclaimed w1 ${w1.snapshotId} in ${elapsed}ms (~${Math.max(1, Math.ceil(elapsed / 2000))} poll tick(s)) with NO manual janitor call; payload 0/0, audit+outbox 1/1, current w2 survived READY; app log: ${logLine ? logLine.slice(-150) : "(line not captured in window)"}`;
+  });
+
+  // ---------------------------------------------------------------- G12 (EE2, exact-current counterexample)
+  await group(12, "exact-current counterexample: the true current READY (NOT the max generation) is protected while FAILED generations sit above it; a genuinely-eligible older READY is reclaimed", async () => {
+    // Fresh subscription. Build 4 lapsed READY generations (g1<g2<g3<g4) — g4 is the TRUE current
+    // (highest READY). Then insert 3 FAILED snapshots with STRICTLY HIGHER generations above g4, so
+    // the max generation of the subscription is a FAILED one, not the current. The buggy V0030
+    // predicate (count of strictly-newer generations across ALL states > N) would treat g4 as
+    // reclaim-eligible (3 FAILED newer > 2); the corrected V0031 ranks only READY, so g4 is rank 1
+    // (current) and protected, while g1 (rank 4) is the only eligible one.
+    const subCE = (await api("POST", `/delivery/consumers/${consumerAId}/subscriptions`, tokens.admin,
+      { entityType: "supplier", targetFreshnessSeconds: 900, fieldAllowlist: ["/legalName"] }, 202)).body.commandId;
+    const g1 = await buildPastGuarantee(subCE, tokens.consumerA);
+    const g2 = await buildPastGuarantee(subCE, tokens.consumerA);
+    const g3 = await buildPastGuarantee(subCE, tokens.consumerA);
+    const g4 = await buildPastGuarantee(subCE, tokens.consumerA); // the TRUE current (highest READY)
+    // Three FAILED generations ABOVE the current (higher generation, no payload) via a controlled
+    // fixture (delivery_snapshot has no INSERT guard; generations come from the real sequence so they
+    // are strictly greater than g4's).
+    dbQuery(`SET datapulse.tenant_id='${T1}';
+      INSERT INTO mdm_delivery.delivery_snapshot(id,tenant_id,subscription_id,projection_id,projection_revision,contract_revision,entity_type,state,generation,cut_at,media_type,item_count,part_count,byte_count,failure_reason,created_at,created_by)
+      SELECT gen_random_uuid(),'${T1}','${subCE}', pj.id, 1,1,'supplier','FAILED', nextval('mdm_delivery.delivery_snapshot_generation_seq'), now(),'application/x-ndjson',0,0,0,'seeded failure', now(),'s3a-ce'
+        FROM mdm_delivery.delivery_projection pj, generate_series(1,3) g
+       WHERE pj.tenant_id='${T1}' AND pj.subscription_id='${subCE}' AND pj.revision=(SELECT max(revision) FROM mdm_delivery.delivery_projection WHERE tenant_id='${T1}' AND subscription_id='${subCE}');`);
+    const maxGen = dbQuery(`SELECT max(generation)||'|'||max(generation) FILTER (WHERE state='READY') FROM mdm_delivery.delivery_snapshot WHERE tenant_id='${T1}' AND subscription_id='${subCE}';`);
+    const [absMax, readyMax] = maxGen.split("|");
+    if (!(Number(absMax) > Number(readyMax))) throw new Error(`precondition: the max generation (${absMax}) must be a FAILED one above the current READY (${readyMax})`);
+    const currentId = dbQuery(`SELECT mdm_delivery.current_snapshot_id('${T1}','${subCE}');`);
+    if (currentId !== g4.snapshotId) throw new Error(`canonical current_snapshot_id=${currentId} != the highest READY g4=${g4.snapshotId}`);
+    const g4MetaBefore = snapMeta(g4.snapshotId);
+
+    setRetention(24, 2, 2);
+    try {
+      reclaim(50);
+      await awaitState(g1.snapshotId, "RECLAIMED"); // the genuinely-eligible oldest — proves the sweep ran
+    } finally { restoreRetention(SHIELD_RETENTION); }
+
+    // The TRUE current g4 survives READY with byte-identical payload despite 3 FAILED generations above it.
+    if (snapState(g4.snapshotId) !== "READY") throw new Error(`the TRUE current g4 was wrongly reclaimed (state=${snapState(g4.snapshotId)}) — defect A regression`);
+    if (partCount(g4.snapshotId) < 1) throw new Error(`current g4 lost its payload while protected`);
+    if (snapMeta(g4.snapshotId) !== g4MetaBefore) throw new Error(`current g4 metadata changed: before=${g4MetaBefore} after=${snapMeta(g4.snapshotId)}`);
+    // g2, g3 (the 2 previous READY) also protected; g1 (oldest READY) was the only reclaim.
+    for (const [nm, id] of [["prev g3", g3.snapshotId], ["prev g2", g2.snapshotId]]) {
+      if (snapState(id) !== "READY") throw new Error(`${nm} (protected previous) was wrongly reclaimed (state=${snapState(id)})`);
+    }
+    return `current g4 (gen ${g4.generation}, READY) protected & byte-identical with ${absMax - readyMax} FAILED generation(s) above it (max gen ${absMax} is FAILED); previous g3,g2 protected; only the genuinely-eligible oldest g1 reclaimed`;
   });
 
   if (cn) { teardownConsumerDb(cn); openDbs.delete(cn); }

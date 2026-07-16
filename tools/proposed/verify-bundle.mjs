@@ -46,14 +46,14 @@ const SELF_NAME = "verify-bundle.mjs";
 // there is no separate generator script; the values below were computed with
 // the same sha256Of/selfHash functions this file uses to verify them.
 const MANIFEST = {
-  "full-gate.mjs": "37d7ba287cf48c1a674c2a9c16b4e2030d034d4fe8f230df4197b92771b2a0da",
-  "quality-gate.mjs": "45bda6f5c6574b1a556e29755199b28b6301ebf7a9ec3d53fabc3b1359792ed6",
+  "full-gate.mjs": "53d11c51d3b367be07d8ab80db3fd77a3923886d6462f4411cfa81a5d7f54b83",
+  "quality-gate.mjs": "5c2467790a70f5ef4f02cf3ccd4c51ed66b54d13c126f114d3dd2b8fcb135928",
   "pre-tool.mjs": "eff34c5fbfa6c4c56ffcb985730f04d963c950c3fc2eebe8b76c574867fc39ec",
   "settings.json": "b5e65b7cb8c4231d00324bfac35200fbc5f85ef7d6a255ab96381c5248d6f183",
-  "README.md": "da6de7a3e588bb3c96cfd3074bd68f7d94b67f0c2be324238dba0e13cd421f09",
+  "README.md": "f0d52827165f5a518de4649e3c6dcdedd610c5b0de0117fb52c8a7f28e36ea6c",
   "e2e-phase1.mjs": "fcb07d95e5212999cf36371e1fcf088a9b302985a3a25554357d42c6beab90e9",
   "install-bundle.mjs": "18d154718715a6a8d384598c372e7acf769e1fc982ba61058ea01515cc6e0d7b",
-  [SELF_NAME]: "7006221288d5586374615c6d0c41014fcccde2449d326ceb7e43785a1328de15",
+  [SELF_NAME]: "e90cdb053062f2eb54929580108c483dbb84396d48b3f6e0633bd0ba181eea3d",
 };
 
 function sha256Of(path) {

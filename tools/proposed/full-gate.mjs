@@ -137,6 +137,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { verifyNumericReceipt } from "./numeric-boundary-corpus.mjs";
+import { verifyDeliveryUpgradeReceipt } from "./delivery-v0030-upgrade.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 const versions = JSON.parse(readFileSync(join(root, "versions.json"), "utf8"));
@@ -168,6 +169,20 @@ const runSecret = randomBytes(32).toString("hex");
 // receipt, so this verification fails and the gate goes red even though e2e "ran".
 const numericReceipt = {
   path: join(tmpdir(), `datapulse-numeric-receipt-${runId}.json`),
+  challenge: randomBytes(24).toString("hex"),
+  secret: randomBytes(32).toString("hex"),
+};
+
+// P3-I3-S3a-C1 (same Sol constraint applied to the delivery-upgrade stage): the delivery retention
+// upgrade probe writes an HMAC completion receipt only after a genuine full mandatory-check run,
+// bound to the migration-oracle digest. full-gate generates its OWN receipt path/challenge/secret
+// here, hands them to the delivery-upgrade child via env, and — after the child exits 0 —
+// independently verifies that receipt with this secret BEFORE recording the mandatory
+// "delivery-upgrade" stage receipt. A stubbed / commented / if(false) child call, a gutted probe
+// (fewer checks), or a self-consistent migration tamper leaves no valid receipt, so this
+// verification fails and the gate goes red even though the child "ran".
+const deliveryUpgradeReceipt = {
+  path: join(tmpdir(), `datapulse-delivery-upgrade-receipt-${runId}.json`),
   challenge: randomBytes(24).toString("hex"),
   secret: randomBytes(32).toString("hex"),
 };
@@ -592,12 +607,25 @@ async function stageUpgrade() {
 // same prefix contract as tools/upgrade-probe.mjs) and appends an HMAC-bound
 // "delivery-upgrade" receipt on completion.
 async function stageDeliveryUpgrade() {
-  log("5c/7 delivery-upgrade", "delivery retention upgrade probe (tools/delivery-v0030-upgrade.mjs): clean V0001..V0030 install + a populated V0029 database upgrades through V0030");
+  log("5c/7 delivery-upgrade", "delivery retention upgrade probe (tools/delivery-v0030-upgrade.mjs): clean V0001..V0031 install + populated V0029->V0030 and V0030->V0031 upgrades");
   const deliveryUpgradeNamespace = `delivery-upgrade-${runId}-`;
-  const deliveryUpgradeEnv = { ...process.env, PROBE_CONTAINER_NAMESPACE: deliveryUpgradeNamespace };
+  const { path: duPath, challenge: duChallenge, secret: duSecret } = deliveryUpgradeReceipt;
+  const deliveryUpgradeEnv = {
+    ...process.env,
+    PROBE_CONTAINER_NAMESPACE: deliveryUpgradeNamespace,
+    DELIVERY_UPGRADE_RECEIPT_PATH: duPath,
+    DELIVERY_UPGRADE_RECEIPT_CHALLENGE: duChallenge,
+    DELIVERY_UPGRADE_RECEIPT_SECRET: duSecret,
+  };
   activeResources.dbContainerNamePrefixes = [...activeResources.dbContainerNamePrefixes, deliveryUpgradeNamespace];
   try {
     await runTracked(process.execPath, [join(root, "tools", "delivery-v0030-upgrade.mjs")], { env: deliveryUpgradeEnv });
+    // A call is not proof of execution: independently verify the CHILD-produced completion receipt
+    // (HMAC-bound to this run's challenge/secret, the migration-oracle digest and the exact mandatory
+    // check set) BEFORE recording the stage receipt. A stubbed/commented/gutted child or a migration
+    // tamper leaves no valid receipt and this throws, reddening the gate.
+    const verdict = verifyDeliveryUpgradeReceipt({ root, receiptPath: duPath, challenge: duChallenge, secret: duSecret });
+    if (!verdict.ok) throw new Error(`delivery-upgrade completion receipt did not verify: ${verdict.reason}`);
     appendReceipt("delivery-upgrade");
   } finally {
     activeResources.dbContainerNamePrefixes = activeResources.dbContainerNamePrefixes.filter((prefix) => prefix !== deliveryUpgradeNamespace);
