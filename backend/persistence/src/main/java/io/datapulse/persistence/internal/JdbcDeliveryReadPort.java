@@ -221,12 +221,23 @@ public final class JdbcDeliveryReadPort implements DeliveryReadPort {
             //         newer INSTALLED to FAILED, and a later INSTALLED of the same-or-newer generation
             //         clears a prior FAILED. la = most recent ack by wall clock (informational
             //         "last contact" only; it does NOT drive state).
+            //
+            //   DELIVERABILITY (P3-I3-S3a-C2): every ack lateral joins its snapshot AND requires the
+            //   snapshot's projection to carry validation evidence (validated_model_version IS NOT
+            //   NULL) — the SAME immutable visibility invariant manifest/parts enforce. A pre-existing
+            //   unsafe legacy ack (of a hidden/quarantined snapshot the consumer can never read) is
+            //   thus excluded from installed/effective/last-contact status: it never counts as an
+            //   install, and li.finalized_at (the freshness source) comes from that same validated-
+            //   visible snapshot, so it can never be NULL for an included INSTALLED ack (no NPE/500).
+            //   If a subscription has ONLY unsafe legacy acks, every lateral is empty -> NEVER_INSTALLED.
+            //   A validated RECLAIMED tombstone stays visible (RLS filters by evidence, not state) so a
+            //   late tombstone ack still yields FRESH/STALE from the retained finalized_at.
             var sql = """
                     SELECT s.id, s.consumer_id, s.entity_type, s.target_freshness_seconds,
                            li.snapshot_id AS last_installed_snapshot_id,
                            li.snapshot_generation AS last_installed_generation,
                            li.acknowledged_at AS last_installed_at,
-                           lisn.finalized_at AS snapshot_finalized_at,
+                           li.finalized_at AS snapshot_finalized_at,
                            la.acknowledged_at AS last_ack_at,
                            eff.outcome AS effective_outcome,
                            eff.snapshot_generation AS effective_generation,
@@ -235,21 +246,32 @@ public final class JdbcDeliveryReadPort implements DeliveryReadPort {
                            eff.acknowledged_at AS last_error_at
                       FROM mdm_delivery.delivery_subscription s
                       LEFT JOIN LATERAL (
-                            SELECT a.snapshot_id, a.snapshot_generation, a.acknowledged_at
+                            SELECT a.snapshot_id, a.snapshot_generation, a.acknowledged_at, sn.finalized_at
                               FROM mdm_delivery.delivery_ack a
+                              JOIN mdm_delivery.delivery_snapshot sn ON sn.tenant_id = a.tenant_id AND sn.id = a.snapshot_id
+                              JOIN mdm_delivery.delivery_projection pj
+                                   ON pj.tenant_id = sn.tenant_id AND pj.id = sn.projection_id
+                                  AND pj.validated_model_version IS NOT NULL
                              WHERE a.subscription_id = s.id AND a.outcome = 'INSTALLED'
                              ORDER BY a.snapshot_generation DESC, a.acknowledged_at DESC, a.id DESC LIMIT 1
                       ) li ON true
-                      LEFT JOIN mdm_delivery.delivery_snapshot lisn ON lisn.id = li.snapshot_id
                       LEFT JOIN LATERAL (
                             SELECT a.outcome, a.snapshot_generation, a.error_code, a.error_message, a.acknowledged_at
                               FROM mdm_delivery.delivery_ack a
+                              JOIN mdm_delivery.delivery_snapshot sn ON sn.tenant_id = a.tenant_id AND sn.id = a.snapshot_id
+                              JOIN mdm_delivery.delivery_projection pj
+                                   ON pj.tenant_id = sn.tenant_id AND pj.id = sn.projection_id
+                                  AND pj.validated_model_version IS NOT NULL
                              WHERE a.subscription_id = s.id
                              ORDER BY a.snapshot_generation DESC, a.acknowledged_at DESC, a.id DESC LIMIT 1
                       ) eff ON true
                       LEFT JOIN LATERAL (
                             SELECT a.acknowledged_at
                               FROM mdm_delivery.delivery_ack a
+                              JOIN mdm_delivery.delivery_snapshot sn ON sn.tenant_id = a.tenant_id AND sn.id = a.snapshot_id
+                              JOIN mdm_delivery.delivery_projection pj
+                                   ON pj.tenant_id = sn.tenant_id AND pj.id = sn.projection_id
+                                  AND pj.validated_model_version IS NOT NULL
                              WHERE a.subscription_id = s.id
                              ORDER BY a.acknowledged_at DESC, a.id DESC LIMIT 1
                       ) la ON true
@@ -389,7 +411,13 @@ public final class JdbcDeliveryReadPort implements DeliveryReadPort {
         Long lastErrorGeneration = null;
         Instant lastErrorAt = null;
         if (effectiveOutcome == null) {
-            // No acknowledgement of ANY outcome has ever been recorded.
+            // No acknowledgement of ANY DELIVERABLE-snapshot outcome has ever been recorded (an unsafe
+            // legacy ack of a hidden/quarantined snapshot is excluded by the laterals above).
+            state = "NEVER_INSTALLED";
+        } else if ("INSTALLED".equals(effectiveOutcome) && snapshotFinalizedAt == null) {
+            // Defensive (must be unreachable after the deliverability join): an effective INSTALLED ack
+            // whose validated-visible snapshot yielded no finalized_at cannot have its freshness computed,
+            // so treat it as not-installed rather than NPE into an HTTP 500. Fail safe, never fail loud-500.
             state = "NEVER_INSTALLED";
         } else if ("FAILED".equals(effectiveOutcome)) {
             // The effective (highest-generation) ack is a failure: headline FAILED, error bound to

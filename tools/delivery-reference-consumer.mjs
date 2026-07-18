@@ -96,9 +96,13 @@ const checkOn = (id) => !DISABLED_CHECKS.has(id);
 // Unset by default: the real published deadline is used verbatim.
 const FAULT_RETENTION = process.env.DELIVERY_FAULT_RETENTION;
 // TEST-ONLY, env-gated (default off). Simulate the acknowledgement HTTP outcome AFTER a successful
-// local commit, to prove the consumer does NOT mask a non-202/failed ack as a normal INSTALLED:
-//   "transport" -> the ack call throws (network failure; the server is never told)
-//   "422" / "500" -> the ack short-circuits to that status WITHOUT contacting the server
+// local commit, to prove the consumer does NOT mask a non-202/failed ack as a normal INSTALLED and
+// that the DURABLE-KEY recovery converges instead of duplicating:
+//   "transport"         -> the ack call throws BEFORE the server is contacted (server records nothing)
+//   "422" / "500"       -> the ack short-circuits to that status WITHOUT contacting the server
+//   "lost-after-commit" -> the ack REALLY reaches the server (it records exactly one ack), then the
+//                          client treats the response as lost (throws). A durable-key retry from a NEW
+//                          process must converge on that SAME server ack (no duplicate).
 // Unset by default: the real acknowledgement is sent.
 const FAULT_ACK = process.env.DELIVERY_FAULT_ACK || "";
 function applyRetentionFault(manifest) {
@@ -307,13 +311,29 @@ async function ensureStartWindow(args, manifest, token) {
   return { insufficient: true };
 }
 
-async function acknowledge(snapshotId, token, outcome, errorCode, errorMessage) {
-  if (FAULT_ACK === "transport") throw new Error("injected ack transport failure (DELIVERY_FAULT_ACK=transport)");
-  if (FAULT_ACK === "422" || FAULT_ACK === "500") return { status: Number(FAULT_ACK), body: { injected: true } };
+// The EXACT acknowledgement request body for an outcome — persisted verbatim into the durable pending
+// row so a recovery retry re-sends byte-identical body under the SAME Idempotency-Key (the DB ack is
+// idempotent on key + body: same key + same body converges; same key + different body 409-conflicts).
+function ackBody(outcome, errorCode, errorMessage) {
   const body = { outcome };
-  if (errorCode !== undefined) body.errorCode = errorCode;
-  if (errorMessage !== undefined) body.errorMessage = errorMessage;
-  return api("POST", `/delivery/snapshots/${snapshotId}/ack`, token, body);
+  if (errorCode !== undefined && errorCode !== null) body.errorCode = errorCode;
+  if (errorMessage !== undefined && errorMessage !== null) body.errorMessage = errorMessage;
+  return body;
+}
+
+// Send an acknowledgement under a DURABLE, caller-supplied Idempotency-Key (never a fresh random one),
+// so a retry after a lost response re-uses the exact same key and the server converges on one ack.
+async function acknowledge(snapshotId, token, body, idempotencyKey) {
+  const headers = idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {};
+  if (FAULT_ACK === "transport") throw new Error("injected ack transport failure before server contact (DELIVERY_FAULT_ACK=transport)");
+  if (FAULT_ACK === "422" || FAULT_ACK === "500") return { status: Number(FAULT_ACK), body: { injected: true } };
+  if (FAULT_ACK === "lost-after-commit") {
+    // The ack REALLY reaches the server (recorded there), but the client then treats the response as
+    // lost — proving a durable-key retry converges on that SAME server ack, never a duplicate.
+    await api("POST", `/delivery/snapshots/${snapshotId}/ack`, token, body, headers);
+    throw new Error("injected: acknowledgement committed on the server but the response was lost (DELIVERY_FAULT_ACK=lost-after-commit)");
+  }
+  return api("POST", `/delivery/snapshots/${snapshotId}/ack`, token, body, headers);
 }
 
 // ------------------------------------------------------------------ fault injection (client-side)
@@ -552,7 +572,40 @@ function ensureReplicaSchema() {
       installed_at timestamptz
     );
     INSERT INTO delivery_replica_meta(singleton) VALUES (true) ON CONFLICT (singleton) DO NOTHING;
+    -- Durable acknowledgement-recovery identity (at most ONE unresolved pending ack). The
+    -- Idempotency-Key and the EXACT ack body are written ATOMICALLY inside the install transaction,
+    -- so a crash / lost response after the local replace leaves a durable record a NEW process can
+    -- replay under the SAME key. Cleared only after a confirmed HTTP 202.
+    CREATE TABLE IF NOT EXISTS delivery_replica_pending_ack (
+      singleton boolean PRIMARY KEY DEFAULT true,
+      idempotency_key uuid NOT NULL,
+      snapshot_id uuid NOT NULL,
+      subscription_id uuid NOT NULL,
+      body jsonb NOT NULL,
+      created_at timestamptz NOT NULL DEFAULT now()
+    );
   `);
+}
+
+// The pending-ack INSERT that is folded into the install transaction so the durable recovery identity
+// commits ATOMICALLY with the new local replica (never separately, never after). singleton => at most
+// one unresolved pending ack; an ON CONFLICT replace is safe because a prior pending ack of THIS
+// replica can only exist if a previous install of the same replica was never acknowledged.
+function pendingAckInsertStatement({ idempotencyKey, snapshotId, subscriptionId, body }) {
+  return `INSERT INTO delivery_replica_pending_ack(singleton, idempotency_key, snapshot_id, subscription_id, body, created_at)
+    VALUES (true, ${sqlLiteral(idempotencyKey)}::uuid, ${sqlLiteral(snapshotId)}::uuid, ${sqlLiteral(subscriptionId)}::uuid, ${sqlLiteral(JSON.stringify(body))}::jsonb, now())
+    ON CONFLICT (singleton) DO UPDATE SET idempotency_key=EXCLUDED.idempotency_key, snapshot_id=EXCLUDED.snapshot_id, subscription_id=EXCLUDED.subscription_id, body=EXCLUDED.body, created_at=EXCLUDED.created_at;`;
+}
+
+function readPendingAck() {
+  ensureReplicaSchema();
+  const out = oneShotPsql("SELECT coalesce((SELECT json_build_object('key', idempotency_key, 'snapshotId', snapshot_id, 'subscriptionId', subscription_id, 'body', body)::text FROM delivery_replica_pending_ack WHERE singleton), '');").out.trim();
+  if (!out) return null;
+  try { return JSON.parse(out); } catch { return null; }
+}
+
+function clearPendingAck() {
+  oneShotPsql("DELETE FROM delivery_replica_pending_ack WHERE singleton;");
 }
 
 function replicaRowValues(item) {
@@ -613,7 +666,7 @@ function guardRefusal(out) {
   return /replica-guard:/.test(out) ? (out.split("\n").find((l) => /replica-guard:/.test(l)) ?? out).trim() : null;
 }
 
-async function installAtomically(manifest, items, fault) {
+async function installAtomically(manifest, items, fault, pendingStatement) {
   ensureReplicaSchema();
   const guard = guardStatement(manifest);
   const statements = stagingAndReplaceStatements(manifest, items);
@@ -650,7 +703,10 @@ async function installAtomically(manifest, items, fault) {
     return { committed: false, failed: true, reason: `local SQL error mid-install: ${result.out.split("\n").find((l) => /ERROR/i.test(l)) ?? result.out}` };
   }
 
-  const script = ["BEGIN;", guard, ...statements, "COMMIT;"].join("\n");
+  // The durable pending-ack row (if any) is written INSIDE this same transaction, so the recovery
+  // identity commits atomically with the replace: there is no window where the replica is installed
+  // but the durable key is missing (nor vice-versa).
+  const script = ["BEGIN;", guard, ...statements, ...(pendingStatement ? [pendingStatement] : []), "COMMIT;"].join("\n");
   const result = oneShotPsql(script, { allowFail: true });
   if (result.status === 0) return { committed: true };
   const refusal = guardRefusal(result.out);
@@ -671,6 +727,36 @@ async function main() {
 
   log(`subscription=${args.subscription} snapshot=${args.snapshot ?? "(current)"} build=${args.build} fault=${FAULT || "(none)"}`);
   const token = await getToken();
+
+  // DURABLE ACK RECOVERY (runs BEFORE any new install). An unresolved pending acknowledgement from a
+  // prior run (its response lost, or a crash after the local commit) is replayed under its SAME durable
+  // Idempotency-Key + exact body. The DB ack is idempotent on key+body, so the server converges on the
+  // one already-recorded (or now-recorded) ack — never a duplicate. A new snapshot is NEVER silently
+  // installed over an unresolved pending ack: this invocation resolves the pending ack and returns; the
+  // orchestrator re-invokes to do the next install once the slate is clean.
+  const pending = readPendingAck();
+  if (pending) {
+    log(`durable pending acknowledgement found (key ${pending.key}, snapshot ${pending.snapshotId}); replaying under the SAME key/body before any new install`);
+    let recStatus = null;
+    let recError = null;
+    try {
+      const res = await acknowledge(pending.snapshotId, token, pending.body, pending.key);
+      recStatus = res.status;
+    } catch (error) {
+      recError = error.message;
+    }
+    if (recStatus === 202) {
+      clearPendingAck();
+      log(`pending acknowledgement recovered -> HTTP 202; the server converged on the same acknowledgement (no duplicate). Pending cleared.`);
+      emit({ ok: true, outcome: "ACK_RECOVERED", snapshotId: pending.snapshotId, subscriptionId: pending.subscriptionId, idempotencyKey: pending.key, ack: { attempted: true, status: 202, outcome: pending.body.outcome } });
+      return;
+    }
+    const detail = recError ? `transport failure: ${recError}` : `non-202 HTTP ${recStatus}`;
+    log(`FAIL-LOUD: pending acknowledgement still unconfirmed (${detail}); replica retained, pending kept, NOT installing a new snapshot over it; outcome=INSTALLED_UNACKNOWLEDGED`);
+    process.exitCode = 1;
+    emit({ ok: false, outcome: "INSTALLED_UNACKNOWLEDGED", installedLocally: true, unresolvedPending: true, snapshotId: pending.snapshotId, subscriptionId: pending.subscriptionId, idempotencyKey: pending.key, ack: { attempted: true, status: recStatus, error: recError, outcome: "UNACKNOWLEDGED" } });
+    return;
+  }
 
   let rawManifest = await resolveManifest(args, token);
   log(`manifest snapshot=${rawManifest.snapshotId} generation=${rawManifest.generation} parts=${rawManifest.partCount} items=${rawManifest.itemCount}`);
@@ -735,13 +821,24 @@ async function main() {
   }
   log(`byte-level + structural verification passed: ${items.length} item(s)`);
 
-  const install = await installAtomically(rawManifest, items, FAULT);
+  // Durable acknowledgement identity — generated BEFORE the install so the Idempotency-Key and the
+  // exact body commit ATOMICALLY inside the install transaction (see installAtomically). A --no-ack
+  // run writes no pending row and sends no ack; the FAILED path (a rolled-back install) has no durable
+  // pending because there is no committed local install to tie it to.
+  const ackPlan = args.noAck ? null : {
+    idempotencyKey: randomUUID(), snapshotId: rawManifest.snapshotId,
+    subscriptionId: rawManifest.subscriptionId, body: ackBody("INSTALLED"),
+  };
+  const pendingStatement = ackPlan ? pendingAckInsertStatement(ackPlan) : null;
+  const install = await installAtomically(rawManifest, items, FAULT, pendingStatement);
 
   if (!install.committed) {
     log(`local install did NOT commit: ${install.reason}`);
     let ackResult = { attempted: false };
     if (install.failed && !args.noAck) {
-      const res = await acknowledge(rawManifest.snapshotId, token, "FAILED", "LOCAL_INSTALL_SQL_ERROR", install.reason.slice(0, 1900));
+      // The install rolled back (no committed replica), so the FAILED ack has no durable pending row;
+      // it is a best-effort report under a fresh key. A lost FAILED ack simply re-runs the whole install.
+      const res = await acknowledge(rawManifest.snapshotId, token, ackBody("FAILED", "LOCAL_INSTALL_SQL_ERROR", install.reason.slice(0, 1900)), randomUUID());
       ackResult = { attempted: true, status: res.status, outcome: "FAILED" };
       log(`sent FAILED acknowledgement -> HTTP ${res.status}`);
     } else {
@@ -771,29 +868,32 @@ async function main() {
     return;
   }
 
-  // The local commit is DONE and the new replica is NEVER rolled back from here. Only an HTTP 202
-  // is a normal acknowledged INSTALLED. A non-202 response, or a transport failure, AFTER the
-  // local commit must NOT be masked as ordinary success: it becomes the machine-distinguishable
-  // INSTALLED_UNACKNOWLEDGED outcome (ok:false, fail-loud on stderr), so an operator/orchestrator
-  // sees the replica is installed but the server was not told, and can safely idempotently retry
-  // the acknowledgement (same snapshot + outcome => the DB ack is idempotent).
+  // The local commit is DONE (replica AND the durable pending-ack row committed atomically) and is
+  // NEVER rolled back from here. The ack is sent under the DURABLE key. Only an HTTP 202 clears the
+  // pending row. A non-202 / transport failure keeps the durable pending row and becomes the
+  // machine-distinguishable INSTALLED_UNACKNOWLEDGED outcome (ok:false, CLI exits NON-ZERO): the
+  // replica is installed but the server was not confirmed, and a NEW process will replay the ack
+  // under the SAME key/body (the DB ack is idempotent on key+body) without ever duplicating it.
   let ackStatus = null;
   let ackError = null;
   try {
-    const res = await acknowledge(rawManifest.snapshotId, token, "INSTALLED");
+    const res = await acknowledge(rawManifest.snapshotId, token, ackPlan.body, ackPlan.idempotencyKey);
     ackStatus = res.status;
   } catch (error) {
     ackError = error.message;
   }
   if (ackStatus === 202) {
-    log(`sent INSTALLED acknowledgement -> HTTP 202`);
-    emit({ ok: true, outcome: "INSTALLED", ...installed, ack: { attempted: true, status: 202, outcome: "INSTALLED" } });
+    clearPendingAck();
+    log(`sent INSTALLED acknowledgement -> HTTP 202 (durable key ${ackPlan.idempotencyKey}); pending cleared`);
+    emit({ ok: true, outcome: "INSTALLED", ...installed, idempotencyKey: ackPlan.idempotencyKey, ack: { attempted: true, status: 202, outcome: "INSTALLED" } });
     return;
   }
   const detail = ackError ? `transport failure: ${ackError}` : `non-202 HTTP ${ackStatus}`;
-  log(`FAIL-LOUD: local install COMMITTED but acknowledgement was NOT confirmed (${detail}); replica retained, outcome=INSTALLED_UNACKNOWLEDGED (safe to idempotently retry the ack)`);
+  log(`FAIL-LOUD: local install COMMITTED but acknowledgement was NOT confirmed (${detail}); replica retained, DURABLE pending ack kept (key ${ackPlan.idempotencyKey}) for a safe same-key retry; outcome=INSTALLED_UNACKNOWLEDGED`);
+  process.exitCode = 1;
   emit({
     ok: false, outcome: "INSTALLED_UNACKNOWLEDGED", installedLocally: true, ...installed,
+    idempotencyKey: ackPlan.idempotencyKey,
     ack: { attempted: true, status: ackStatus, error: ackError, outcome: "UNACKNOWLEDGED" },
   });
 }

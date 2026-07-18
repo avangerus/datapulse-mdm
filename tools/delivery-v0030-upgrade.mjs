@@ -58,7 +58,7 @@ const RECEIPT_PROTOCOL = "datapulse-delivery-upgrade/1";
 // tamper of any of them turns the gate red.
 export function deliveryUpgradeOracleDigest(root) {
   const dir = join(root, "database", "migrations");
-  const files = readdirSync(dir).filter((f) => /^V00(29|30|31)__.*\.sql$/u.test(f)).sort();
+  const files = readdirSync(dir).filter((f) => /^V00(29|30|31|32)__.*\.sql$/u.test(f)).sort();
   const h = createHash("sha256");
   for (const f of files) h.update(readFileSync(join(dir, f)));
   return h.digest("hex");
@@ -87,6 +87,11 @@ const MANDATORY_CHECK_NAMES = [
   "V0031 upgrade: too-short READY promise fixed UP to the server floor (finalized_at + 24h)",
   "V0031 upgrade: the longer promise is left byte-identical (no guarantee shortened)",
   "V0031 upgrade: config can no longer be weakened — 0/0/0 UPDATE rejected",
+  "V0032: max-int retention_protected_generations accepted; janitor no longer overflows (returns 0, no 22003)",
+  "V0032: after returning config to N, a genuinely-eligible generation is still reclaimed (non-vacuous)",
+  "V0032: a hidden legacy READY snapshot ack is rejected with zero receipt/ack/audit/outbox side effects",
+  "V0032: a hidden legacy RECLAIMED snapshot ack is rejected with zero side effects",
+  "V0032: a validated READY snapshot ack is still accepted (deliverability gate does not over-reject)",
 ];
 
 function upgradeReceiptMessage({ challenge, oracleDigest, executedNames, count }) {
@@ -104,7 +109,7 @@ export function verifyDeliveryUpgradeReceipt({ root, receiptPath, challenge, sec
   if (receipt.protocol !== RECEIPT_PROTOCOL) return { ok: false, reason: `receipt protocol mismatch (${receipt.protocol})` };
   if (receipt.challenge !== challenge) return { ok: false, reason: "receipt challenge does not match this run's challenge" };
   const oracleDigest = deliveryUpgradeOracleDigest(root);
-  if (receipt.oracleDigest !== oracleDigest) return { ok: false, reason: "receipt migration-oracle digest does not match the on-disk V0029/V0030/V0031" };
+  if (receipt.oracleDigest !== oracleDigest) return { ok: false, reason: "receipt migration-oracle digest does not match the on-disk V0029/V0030/V0031/V0032" };
   const executed = Array.isArray(receipt.executedNames) ? [...receipt.executedNames].sort() : [];
   const mandatory = [...MANDATORY_CHECK_NAMES].sort();
   if (executed.length !== mandatory.length || executed.some((n, i) => n !== mandatory[i])) {
@@ -118,7 +123,11 @@ export function verifyDeliveryUpgradeReceipt({ root, receiptPath, challenge, sec
   let diff = 0;
   for (let i = 0; i < expected.length; i++) diff |= expected.charCodeAt(i) ^ receipt.hmac.charCodeAt(i);
   if (diff !== 0) return { ok: false, reason: "receipt hmac does not verify under this run's secret" };
-  return { ok: true, reason: "ok" };
+  // P3-I3-S3a-C2: return the verified child receipt's HMAC as the PROOF TOKEN. full-gate binds the
+  // "delivery-upgrade" stage receipt to exactly this token (see appendReceipt/verifyChildProofStage),
+  // and quality-gate re-derives it here, so a parent that skips the child (if(false)/stub/early-return)
+  // has no valid proof to bind and reddens the gate.
+  return { ok: true, reason: "ok", proof: receipt.hmac };
 }
 
 // Write the completion receipt iff EVERY mandatory check passed (executed set == mandatory set) and
@@ -228,6 +237,43 @@ function seedShortLong(cn) {
   return { consumer, sub, snaps: { short, long } };
 }
 
+// PHASE 4 fixture: one consumer/subscription with a VALIDATED projection and a LEGACY (validated_
+// model_version NULL) projection, plus a hidden legacy READY snapshot, a hidden legacy RECLAIMED
+// tombstone, and a validated READY snapshot. Trigger-bypassed superuser fixture (never production).
+function seedV32Ack(cn) {
+  const consumer = randomUUID(), sub = randomUUID(), pValid = randomUUID(), pLegacy = randomUUID();
+  const sValid = randomUUID(), sHiddenReady = randomUUID(), sHiddenReclaimed = randomUUID();
+  const actor = "sub-v32";
+  const mk = (snap, proj, state, withPayload) => {
+    let s = `INSERT INTO mdm_delivery.delivery_snapshot(id,tenant_id,subscription_id,projection_id,projection_revision,contract_revision,entity_type,state,generation,cut_at,media_type,item_count,part_count,byte_count,stream_sha256,finalized_at,retained_at_least_until,created_at,created_by)
+      VALUES ('${snap}','${TENANT}','${sub}','${proj}',1,1,'supplier','${state}', nextval('mdm_delivery.delivery_snapshot_generation_seq'), now()-interval '2 days','application/x-ndjson',${withPayload ? 1 : 0},${withPayload ? 1 : 0},${withPayload ? 5 : 0}, encode(sha256(convert_to('x-${snap}','UTF8')),'hex'), now()-interval '2 days', now()+interval '30 days', now()-interval '2 days','seed');`;
+    if (withPayload) s += `INSERT INTO mdm_delivery.delivery_snapshot_part(id,tenant_id,snapshot_id,part_number,item_count,byte_count,sha256,content,created_at) VALUES ('${randomUUID()}','${TENANT}','${snap}',1,1,5,encode(sha256(convert_to('x-${snap}','UTF8')),'hex'),convert_to('x-${snap}','UTF8'),now()-interval '2 days');`;
+    return s;
+  };
+  psql(cn, `SET datapulse.tenant_id='${TENANT}'; SET datapulse.actor_id='seed'; SET session_replication_role = replica;
+    INSERT INTO mdm_delivery.delivery_consumer(id,tenant_id,iss,sub,display_name,active,created_at,created_by) VALUES ('${consumer}','${TENANT}','iss-v32','${actor}','V32',true,now(),'seed');
+    INSERT INTO mdm_delivery.delivery_subscription(id,tenant_id,consumer_id,entity_type,active,target_freshness_seconds,created_at,created_by) VALUES ('${sub}','${TENANT}','${consumer}','supplier',true,900,now(),'seed');
+    INSERT INTO mdm_delivery.delivery_projection(id,tenant_id,subscription_id,revision,contract_revision,field_allowlist,validated_model_version,created_at,created_by) VALUES ('${pValid}','${TENANT}','${sub}',1,1,'[]'::jsonb,1,now(),'seed');
+    INSERT INTO mdm_delivery.delivery_projection(id,tenant_id,subscription_id,revision,contract_revision,field_allowlist,validated_model_version,created_at,created_by) VALUES ('${pLegacy}','${TENANT}','${sub}',2,2,NULL,NULL,now(),'seed');
+    ${mk(sValid, pValid, 'READY', true)}
+    ${mk(sHiddenReady, pLegacy, 'READY', true)}
+    ${mk(sHiddenReclaimed, pLegacy, 'RECLAIMED', false)}
+    SET session_replication_role = DEFAULT;`);
+  return { consumer, sub, actor, sValid, sHiddenReady, sHiddenReclaimed };
+}
+function v32AckAttempt(cn, f, snap) {
+  // Raw exec so BOTH an accepted ack (status 0) and a rejected one (non-zero) are captured without
+  // asserting either way — the deliverability gate's decision is the observable under test.
+  const r = sh(["docker", "exec", "-i", cn, "psql", "-q", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=verbose", "-tA", "-U", "postgres", "-d", "datapulse"], {
+    input: `SET datapulse.tenant_id='${TENANT}'; SET datapulse.actor_id='${f.actor}';
+    SELECT 'ACK:'||mdm_api.record_delivery_ack('${TENANT}','${f.actor}', gen_random_uuid(), gen_random_uuid(), '${randomUUID()}', '${f.consumer}', '${snap}', 'INSTALLED', NULL, NULL);`,
+  });
+  const out = ((r.stdout ?? "") + (r.stderr ?? "")).trim();
+  const accepted = r.status === 0 && /ACK:[0-9a-f-]+/.test(out);
+  const eff = psql(cn, `SELECT (SELECT count(*) FROM mdm_delivery.delivery_ack WHERE snapshot_id='${snap}')||'/'||(SELECT count(*) FROM mdm_audit.audit_event WHERE action='delivery-ack.recorded' AND object_id='${snap}')||'/'||(SELECT count(*) FROM mdm_delivery.outbox_event WHERE event_type='delivery-ack.recorded.v1' AND aggregate_id='${snap}');`);
+  return { accepted, sideEffects: eff, line: out.split("\n").find((l) => /ACK:|ERROR/.test(l)) ?? out };
+}
+
 // md5 of a snapshot row EXCLUDING the (post-upgrade only) retained_at_least_until column: before
 // V0030 the key is absent so the removal is a no-op; after V0030 it strips exactly the backfilled
 // column — equal md5 <=> every other column byte-identical.
@@ -235,7 +281,7 @@ const snapCoreMd5 = (cn, id) => psql(cn, `SELECT md5((to_jsonb(s) - 'retained_at
 const rowMd5 = (cn, table, col, id) => psql(cn, `SELECT md5(to_jsonb(t)::text) FROM mdm_delivery.${table} t WHERE ${col}='${id}';`);
 
 async function runUpgradeProbe() {
-let cleanCn; let upgCn; let upg31Cn;
+let cleanCn; let upgCn; let upg31Cn; let v32Cn;
 try {
   // ---------------------------------------------------------------- PHASE 1: clean install
   cleanCn = startDb();
@@ -339,6 +385,32 @@ try {
   ok("V0031 upgrade: config can no longer be weakened — 0/0/0 UPDATE rejected", /23514|check constraint|floor/i.test(weaken31), `cause: ${weaken31.split("\n").find((l) => /ERROR/.test(l))?.slice(0, 90)}`);
   process.stdout.write("[phase3] V0030 -> V0031 SLA correction verified\n\n");
 
+  // ---------------------------------------------------------------- PHASE 4: V0032 retention/ACK correction
+  v32Cn = startDb();
+  for (const f of ALL) apply(v32Cn, f); // clean V0001..V0032
+  // (a) Blocker 1: max-int protected-generations is accepted and the janitor no longer overflows.
+  const { snaps: v32Snaps } = seed(v32Cn, { generations: 5 }); // 5 past-guarantee READY generations (validated proj)
+  psql(v32Cn, `UPDATE mdm_delivery.delivery_config SET retention_protected_generations=2147483647;`);
+  // Raw exec so an overflow (22003) is observed as a NON-ZERO status rather than throwing out of the phase.
+  const maxIntRaw = sh(["docker", "exec", "-i", v32Cn, "psql", "-q", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=verbose", "-tA", "-U", "postgres", "-d", "datapulse"], { input: `SELECT mdm_api.reclaim_delivery_snapshots(1);` });
+  const maxIntOut = ((maxIntRaw.stdout ?? "") + (maxIntRaw.stderr ?? "")).trim();
+  const maxIntOk = maxIntRaw.status === 0 && maxIntOut === "0" && !/22003|out of range/i.test(maxIntOut);
+  ok("V0032: max-int retention_protected_generations accepted; janitor no longer overflows (returns 0, no 22003)", maxIntOk, `reclaim(1) under max-int -> status=${maxIntRaw.status} out=${maxIntOut.split("\n")[0]}`);
+  // (b) returning config to N still reclaims a genuinely-eligible generation (non-vacuous).
+  psql(v32Cn, `UPDATE mdm_delivery.delivery_config SET retention_protected_generations=2;`);
+  const normalReclaim = Number(psql(v32Cn, `SELECT mdm_api.reclaim_delivery_snapshots(50);`).trim());
+  const oldestState = psql(v32Cn, `SELECT state FROM mdm_delivery.delivery_snapshot WHERE id='${v32Snaps[0].snap}';`);
+  ok("V0032: after returning config to N, a genuinely-eligible generation is still reclaimed (non-vacuous)", normalReclaim >= 1 && oldestState === "RECLAIMED", `reclaim(50)=${normalReclaim}; oldest(gen ${v32Snaps[0].gen})=${oldestState}`);
+  // (c)/(d)/(e) Blocker 3: hidden legacy ACK rejected (READY + RECLAIMED) with zero side effects; validated accepted.
+  const fa = seedV32Ack(v32Cn);
+  const hr = v32AckAttempt(v32Cn, fa, fa.sHiddenReady);
+  ok("V0032: a hidden legacy READY snapshot ack is rejected with zero receipt/ack/audit/outbox side effects", !hr.accepted && hr.sideEffects === "0/0/0", `${hr.accepted ? "ACCEPTED" : "REJECTED"} side-effects(ack/audit/outbox)=${hr.sideEffects}: ${hr.line.trim().slice(0, 80)}`);
+  const hrc = v32AckAttempt(v32Cn, fa, fa.sHiddenReclaimed);
+  ok("V0032: a hidden legacy RECLAIMED snapshot ack is rejected with zero side effects", !hrc.accepted && hrc.sideEffects === "0/0/0", `${hrc.accepted ? "ACCEPTED" : "REJECTED"} side-effects=${hrc.sideEffects}: ${hrc.line.trim().slice(0, 80)}`);
+  const vr = v32AckAttempt(v32Cn, fa, fa.sValid);
+  ok("V0032: a validated READY snapshot ack is still accepted (deliverability gate does not over-reject)", vr.accepted && vr.sideEffects === "1/1/1", `${vr.accepted ? "ACCEPTED" : "REJECTED"} side-effects=${vr.sideEffects}`);
+  process.stdout.write("[phase4] V0032 max-int janitor + deliverability-gated ack verified\n\n");
+
   const failed = checks.filter((c) => !c.pass);
   process.stdout.write(`\n${checks.length - failed.length}/${checks.length} upgrade checks passed\n`);
   if (failed.length) {
@@ -356,6 +428,7 @@ try {
   if (cleanCn) sh(["docker", "rm", "-f", cleanCn]);
   if (upgCn) sh(["docker", "rm", "-f", upgCn]);
   if (upg31Cn) sh(["docker", "rm", "-f", upg31Cn]);
+  if (v32Cn) sh(["docker", "rm", "-f", v32Cn]);
 }
 }
 

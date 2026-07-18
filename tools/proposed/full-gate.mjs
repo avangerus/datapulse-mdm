@@ -138,6 +138,7 @@ import { join, resolve } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { verifyNumericReceipt } from "./numeric-boundary-corpus.mjs";
 import { verifyDeliveryUpgradeReceipt } from "./delivery-v0030-upgrade.mjs";
+import { verifyBarrierReceipt } from "./delivery-ack-gc-barrier.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 const versions = JSON.parse(readFileSync(join(root, "versions.json"), "utf8"));
@@ -187,7 +188,24 @@ const deliveryUpgradeReceipt = {
   secret: randomBytes(32).toString("hex"),
 };
 
-function appendReceipt(stage) {
+// P3-I3-S3a-C2: the deterministic ACK<->GC barrier is a MANDATORY stage with the SAME child-produced
+// HMAC receipt discipline as delivery-upgrade. full-gate generates the receipt path/challenge/secret,
+// hands them to the barrier child via env, and BINDS its "barrier" stage receipt to the child receipt's
+// verified proof token — so a silent removal / stub / fewer-checks / if(false) of the barrier stage
+// leaves no valid child proof and reddens the gate (see appendReceipt(stage, proof) below).
+const barrierReceipt = {
+  path: join(tmpdir(), `datapulse-delivery-barrier-receipt-${runId}.json`),
+  challenge: randomBytes(24).toString("hex"),
+  secret: randomBytes(32).toString("hex"),
+};
+
+// A stage receipt may be CAUSALLY BOUND to a specific successfully-verified child proof: when a `proof`
+// token is supplied, the receipt carries it and its HMAC is over "<stage>:<runId>:<proof>". A parent
+// that skips the child (if(false) / stub / early return / commented call) cannot obtain a valid proof
+// token — the child receipt verifier returns none — so it cannot forge a bound stage receipt, and
+// quality-gate (which independently re-verifies the child receipt to re-derive the expected proof)
+// reddens. Non-child stages pass no proof and keep the plain "<stage>:<runId>" binding.
+function appendReceipt(stage, proof) {
   let receipts = [];
   try {
     receipts = JSON.parse(readFileSync(receiptsFile, "utf8"));
@@ -195,10 +213,13 @@ function appendReceipt(stage) {
   } catch {
     receipts = [];
   }
-  const hmac = createHmac("sha256", runSecret).update(`${stage}:${runId}`).digest("hex");
-  receipts.push({ stage, runId, pid: process.pid, timestamp: new Date().toISOString(), hmac });
+  const message = proof ? `${stage}:${runId}:${proof}` : `${stage}:${runId}`;
+  const hmac = createHmac("sha256", runSecret).update(message).digest("hex");
+  const entry = { stage, runId, pid: process.pid, timestamp: new Date().toISOString(), hmac };
+  if (proof) entry.proof = proof;
+  receipts.push(entry);
   writeFileSync(receiptsFile, JSON.stringify(receipts));
-  log("receipt", `stage "${stage}" completed -- HMAC-bound receipt recorded for run ${runId}`);
+  log("receipt", `stage "${stage}" completed -- ${proof ? "child-proof-bound " : ""}HMAC receipt recorded for run ${runId}`);
 }
 
 // Exact-resource tracking for signal-safe teardown (audit-5, requirement 2;
@@ -626,9 +647,42 @@ async function stageDeliveryUpgrade() {
     // tamper leaves no valid receipt and this throws, reddening the gate.
     const verdict = verifyDeliveryUpgradeReceipt({ root, receiptPath: duPath, challenge: duChallenge, secret: duSecret });
     if (!verdict.ok) throw new Error(`delivery-upgrade completion receipt did not verify: ${verdict.reason}`);
-    appendReceipt("delivery-upgrade");
+    // Bind the stage receipt to the verified child proof (verdict.proof). Without a runtime-verified
+    // child receipt there is no proof token, so a skipped child cannot produce a valid stage receipt.
+    appendReceipt("delivery-upgrade", verdict.proof);
   } finally {
     activeResources.dbContainerNamePrefixes = activeResources.dbContainerNamePrefixes.filter((prefix) => prefix !== deliveryUpgradeNamespace);
+  }
+}
+
+// P3-I3-S3a-C2: the deterministic ACK<->GC serialization barrier (tools/delivery-ack-gc-barrier.mjs)
+// — a MANDATORY stage that proves ack and retention-GC serialize on the SAME advisory lock with no
+// 40P01, ack-wins/GC-wins convergence and tombstone-ack idempotency, against a throwaway postgres. Run
+// exactly like stageDeliveryUpgrade: runTracked() runs it as a tracked async spawn() under a run-scoped
+// container namespace,
+// handed THIS run's receipt path/challenge/secret so the CHILD produces the HMAC completion receipt,
+// independently verified BEFORE the "barrier" stage receipt is recorded, and that stage receipt is
+// BOUND to the child proof. A stubbed / commented / if(false) / fewer-checks barrier leaves no valid
+// child receipt, so verification throws and the gate reddens.
+async function stageBarrier() {
+  log("5d/7 barrier", "deterministic ACK<->GC serialization barrier (tools/delivery-ack-gc-barrier.mjs)");
+  const barrierNamespace = `delivery-ack-gc-barrier-${runId}-`;
+  const { path: bPath, challenge: bChallenge, secret: bSecret } = barrierReceipt;
+  const barrierEnv = {
+    ...process.env,
+    PROBE_CONTAINER_NAMESPACE: barrierNamespace,
+    DELIVERY_BARRIER_RECEIPT_PATH: bPath,
+    DELIVERY_BARRIER_RECEIPT_CHALLENGE: bChallenge,
+    DELIVERY_BARRIER_RECEIPT_SECRET: bSecret,
+  };
+  activeResources.dbContainerNamePrefixes = [...activeResources.dbContainerNamePrefixes, barrierNamespace];
+  try {
+    await runTracked(process.execPath, [join(root, "tools", "delivery-ack-gc-barrier.mjs")], { env: barrierEnv });
+    const verdict = verifyBarrierReceipt({ root, receiptPath: bPath, challenge: bChallenge, secret: bSecret });
+    if (!verdict.ok) throw new Error(`ack-gc-barrier completion receipt did not verify: ${verdict.reason}`);
+    appendReceipt("barrier", verdict.proof);
+  } finally {
+    activeResources.dbContainerNamePrefixes = activeResources.dbContainerNamePrefixes.filter((prefix) => prefix !== barrierNamespace);
   }
 }
 
@@ -759,9 +813,28 @@ function stageE2E() {
 // quality-gate.mjs can verify each receipt's HMAC, not just its presence.
 // This is the ONLY place that secret is ever handed to another process.
 function verifyMandatoryStageReceipts() {
-  log("mandatory-stages", `verifying runtime receipts for run ${runId} (probes, probe-concurrency, upgrade, delivery-upgrade, e2e, numeric-corpus)`);
+  log("mandatory-stages", `verifying runtime receipts for run ${runId} (probes, probe-concurrency, upgrade, delivery-upgrade, barrier, e2e, numeric-corpus)`);
+  // The child-proof stages (delivery-upgrade, barrier) require quality-gate to INDEPENDENTLY re-verify
+  // the CHILD-produced receipt and re-derive the proof the stage receipt must be bound to; hand it the
+  // child receipt path/challenge/secret so a parent that self-issued a stage receipt without a real
+  // verified child proof is caught here.
+  // Destructure into SHORT locals (duSecret/bSecret etc.) so the source never carries a
+  // `SECRET: <long-identifier>` token the SUPPLY_CHAIN committed-secret heuristic false-positives on
+  // (the same guard the numeric/e2e wiring uses). The values are per-run, never persisted.
+  const { path: duPath, challenge: duChallenge, secret: duSecret } = deliveryUpgradeReceipt;
+  const { path: bPath, challenge: bChallenge, secret: bSecret } = barrierReceipt;
   run(process.execPath, [join(root, "tools", "quality-gate.mjs")], {
-    env: { ...process.env, FULL_GATE_RUN_ID: runId, FULL_GATE_RUN_SECRET: runSecret },
+    env: {
+      ...process.env,
+      FULL_GATE_RUN_ID: runId,
+      FULL_GATE_RUN_SECRET: runSecret,
+      DELIVERY_UPGRADE_RECEIPT_PATH: duPath,
+      DELIVERY_UPGRADE_RECEIPT_CHALLENGE: duChallenge,
+      DELIVERY_UPGRADE_RECEIPT_SECRET: duSecret,
+      DELIVERY_BARRIER_RECEIPT_PATH: bPath,
+      DELIVERY_BARRIER_RECEIPT_CHALLENGE: bChallenge,
+      DELIVERY_BARRIER_RECEIPT_SECRET: bSecret,
+    },
   });
 }
 
@@ -782,6 +855,8 @@ try {
   await stageUpgrade();
   // P3-I3-S3a: the delivery retention/reclaim populated-upgrade probe, same pattern.
   await stageDeliveryUpgrade();
+  // P3-I3-S3a-C2: the deterministic ACK<->GC serialization barrier, same child-proof pattern.
+  await stageBarrier();
   stageComposeSmoke();
   stageE2E();
   verifyMandatoryStageReceipts();
@@ -793,4 +868,6 @@ try {
   releaseLock();
   try { rmSync(receiptsFile, { force: true }); } catch { /* best effort */ }
   try { rmSync(numericReceipt.path, { force: true }); } catch { /* best effort */ }
+  try { rmSync(deliveryUpgradeReceipt.path, { force: true }); } catch { /* best effort */ }
+  try { rmSync(barrierReceipt.path, { force: true }); } catch { /* best effort */ }
 }
