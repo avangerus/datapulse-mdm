@@ -90,6 +90,17 @@
 //    mandatory: they need a live Keycloak staging stack CI does not provide —
 //    the same boundary the S1/S2 acceptance suites already sit on.
 //
+// P3-I3-S3a-C4 hardening on top of the above:
+//  - tools/full-gate-runner.mjs (the inner runner that now carries the full-gate
+//    orchestration + child-proof OBSERVER logic, spawned ONLY by the minimal
+//    trust-root tools/full-gate.mjs) is added to PROTECTED_PATHS and
+//    PROTECTED_NAME_PATTERN so the agent cannot Edit/Write/Bash-write it. It is
+//    DELIBERATELY NOT added to the Bash exec allowlist: unlike the gate tools, the
+//    runner is a child of the root, never a canonical human/CI/Stop entrypoint, so
+//    any Bash command naming it fails closed. Only `node tools/full-gate.mjs` (the
+//    root) stays runnable; the root spawns the runner via child_process, which no
+//    textual hook sees.
+//
 // Honest limit (unfixable inside a textual hook): a command that never names the
 // protected path (runtime string building, a self-written helper script) still
 // bypasses it. Durable enforcement needs managed permissions / a protected branch
@@ -130,6 +141,7 @@ function deny(reason) {
 const PROTECTED_PATHS = [
   "tools/quality-gate.mjs",
   "tools/full-gate.mjs",
+  "tools/full-gate-runner.mjs",
   "tools/render-contracts.mjs",
   "tools/migration-checksum.mjs",
   "tools/e2e-phase1.mjs",
@@ -160,7 +172,7 @@ const CHECKSUMS_PATH = "database/migrations/checksums.json";
 // resolved directly against tmpdir() below and folded into the Bash name
 // pattern like every other frozen artifact.
 const LOCK_FILE_NAME = "datapulse-full-gate.lock";
-const PROTECTED_NAME_PATTERN = /(?:quality-gate\.mjs|full-gate\.mjs|render-contracts\.mjs|migration-checksum\.mjs|e2e-phase1\.mjs|probe-runner\.mjs|probe-concurrency\.mjs|upgrade-probe\.mjs|delivery-v0030-upgrade\.mjs|delivery-reference-consumer\.mjs|delivery-ack-gc-barrier\.mjs|delivery-ack-recovery-barrier\.mjs|delivery-gate-proof-mutation-battery\.mjs|numeric-boundary-corpus\.mjs|numeric-golden-vectors\.json|probes-v(?:14|15|16)\.sql|pre-tool\.mjs|stop-gate\.mjs|verify-invariants\.sql|quality-gates\.yml|settings\.json|checksums\.json|datapulse-full-gate\.lock)|\.claude[\\/]|frontend[\\/]src[\\/]generated/i;
+const PROTECTED_NAME_PATTERN = /(?:full-gate-runner\.mjs|quality-gate\.mjs|full-gate\.mjs|render-contracts\.mjs|migration-checksum\.mjs|e2e-phase1\.mjs|probe-runner\.mjs|probe-concurrency\.mjs|upgrade-probe\.mjs|delivery-v0030-upgrade\.mjs|delivery-reference-consumer\.mjs|delivery-ack-gc-barrier\.mjs|delivery-ack-recovery-barrier\.mjs|delivery-gate-proof-mutation-battery\.mjs|numeric-boundary-corpus\.mjs|numeric-golden-vectors\.json|probes-v(?:14|15|16)\.sql|pre-tool\.mjs|stop-gate\.mjs|verify-invariants\.sql|quality-gates\.yml|settings\.json|checksums\.json|datapulse-full-gate\.lock)|\.claude[\\/]|frontend[\\/]src[\\/]generated/i;
 
 // Normalise to forward slashes AFTER resolve() — on win32 resolve() emits
 // backslashes, which would defeat the forward-slash path checks below.

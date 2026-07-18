@@ -27,7 +27,7 @@
 // value canonicalised to a fixed placeholder before hashing — computed the
 // same way here at verify time as it was when the manifest was generated, so
 // the check is still a real integrity check of everything else in this file
-// (including the MANIFEST's structure, the other five hashes, and all the
+// (including the MANIFEST's structure, the other eight hashes, and all the
 // logic below), just not of the literal digest string itself.
 //
 // Usage: node tools/proposed/verify-bundle.mjs <expected-HEAD-sha>
@@ -46,14 +46,15 @@ const SELF_NAME = "verify-bundle.mjs";
 // there is no separate generator script; the values below were computed with
 // the same sha256Of/selfHash functions this file uses to verify them.
 const MANIFEST = {
-  "full-gate.mjs": "a6c82630c8ae873a05e4eb4761acc982f6284285d33f34bfe7d3f8fd0c181f53",
-  "quality-gate.mjs": "e7cca2eb2f072a7a38216da2698464ff4a235580b38de1d5c56cc7418e601176",
-  "pre-tool.mjs": "55c629dfd1d2cef5a1373355ef024de1b54317a4280b535eb2b6586db09e4726",
+  "full-gate.mjs": "e975f6959e5dd3aefefa94e6cb4535117f6b0aae2b5c7bdf2e0ef62de9e79df6",
+  "full-gate-runner.mjs": "f11eed7dffb1b0fb034951d97ad77bc930e8e57e62634e56a270303f874ce0ee",
+  "quality-gate.mjs": "e90150383bb8e1a4a1e74074793242d34fa09c74ace0d37531fa4de1891dbc36",
+  "pre-tool.mjs": "780f74dd311133acadf04db963c9f2fff33243683179b6bdf6334ea01df8ad41",
   "settings.json": "b5e65b7cb8c4231d00324bfac35200fbc5f85ef7d6a255ab96381c5248d6f183",
-  "README.md": "74acfa6575cad363048c2c7a62b68d3c4a96369de25cfd9fb9f42faf0858b7aa",
+  "README.md": "b9c3baf052ffec425860c9ffd4b45609cb0ee660aaf95d294832372f70eb44b1",
   "e2e-phase1.mjs": "fcb07d95e5212999cf36371e1fcf088a9b302985a3a25554357d42c6beab90e9",
-  "install-bundle.mjs": "18d154718715a6a8d384598c372e7acf769e1fc982ba61058ea01515cc6e0d7b",
-  [SELF_NAME]: "35912049bf4a9b87843180aec0bf9586b83550561b65091d0376ab5b93c0089b",
+  "install-bundle.mjs": "046428f386f8a2fc3c765f8ea0ea0003f854b827039556d1e289dfa033ecb829",
+  [SELF_NAME]: "adb2835cf6222e11c7f45b1ab2b28e73adde86150cd25758c12f2f7d380aa65c",
 };
 
 function sha256Of(path) {

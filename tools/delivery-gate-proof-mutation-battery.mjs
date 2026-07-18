@@ -21,9 +21,19 @@
 // The same RED cases are asserted for the delivery-upgrade verifier without a throwaway DB (absent /
 // gutted receipts need no live run to prove rejection).
 //
+// P3-I3-S3a-C4 adds the EXTERNAL TRUST ROOT section (see the "C4 EXTERNAL TRUST ROOT" block below). The C3
+// primary-observation anchor still lived inside the mutable full-gate parent, so a mutated parent could
+// dead-code its capture, fabricate the observation line for THIS run's nonce, and forge the child receipt from
+// static inputs it holds — verify-and-forge in the same process (the P1 case above proves the HMAC is
+// forgeable). C4 moves the observer into a separate inner runner (tools/full-gate-runner.mjs) that the minimal
+// trust root (tools/full-gate.mjs) spawns ONLY after matching its exact bytes to a reviewed sha256 pin. The
+// section builds that exact inner-parent mutant and shows: the old in-process model would self-accept it, yet
+// the external root refuses it BY HASH before it ever executes. It reads the pin as data (never executes the
+// root), so it never uses a mutated root as the oracle of its own honesty; requires the installed C4 bundle.
+//
 // Usage: node tools/delivery-gate-proof-mutation-battery.mjs
-import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -184,6 +194,69 @@ try {
     observedAcceptance({ capturedStdout: "", observeMark: "[delivery-upgrade-observed]", observeNonce: randomBytes(24).toString("hex"), receiptVerdict: { ok: true, proof: "x" } }) === false
     && observedAcceptance({ capturedStdout: "[delivery-upgrade-observed] datapulse-delivery-upgrade/1 SOME_OTHER_NONCE d", observeMark: "[delivery-upgrade-observed]", observeNonce: randomBytes(24).toString("hex"), receiptVerdict: { ok: true, proof: "x" } }) === false,
     "no captured observation nonce for THIS run -> the delivery-upgrade stage is not accepted regardless of the receipt verdict; a stale/other-run observation nonce also does not authenticate");
+
+  // ================= C4 EXTERNAL TRUST ROOT (Blocker C4): the observer is no longer the invoked entrypoint ==========
+  // The C3 primary-observation anchor still lived INSIDE the mutable full-gate parent: a mutated parent could
+  // dead-code runTrackedCapture (the structural tripwires still match), fabricate the observation line with THIS
+  // run's nonce, and forge the child receipt from static inputs it holds — verify-and-forge in one process (exactly
+  // the P1 case above). C4 splits the invoked entrypoint (the minimal trust ROOT tools/full-gate.mjs) from the
+  // OBSERVER (the inner runner tools/full-gate-runner.mjs). The root reads the runner's exact bytes, sha256s them,
+  // and refuses to spawn unless they equal a reviewed pin baked into the root. So the blocker's mutant — however
+  // cleverly it fakes observation in-process — NEVER EXECUTES: its bytes differ from the pin, and the root rejects
+  // it BY HASH BEFORE execution. This section reproduces that distinguishing result WITHOUT executing the (possibly
+  // mutated) root: it reads the pin as data and computes the hash itself, so it never uses a mutated root as the
+  // oracle of its own honesty. Root tampering is deliberately OUT OF SCOPE here (caught by verify-bundle MANIFEST +
+  // reviewed-commit + the live pre-tool DENY); this section proves only the runner-mutation -> root-hash-rejection
+  // property against the reviewed root's pin. Requires the installed C4 root + runner (run after install-bundle).
+  const sha256Raw = (buf) => createHash("sha256").update(buf).digest("hex");
+  const rootPath = join(root, "tools", "full-gate.mjs");
+  const runnerPath = join(root, "tools", "full-gate-runner.mjs");
+  if (!existsSync(runnerPath) || !existsSync(rootPath)) {
+    record("C4 external-root probe requires the installed trust root + inner runner (run after install-bundle)",
+      false, `expected ${rootPath} and ${runnerPath} to exist; install the C4 bundle first`);
+  } else {
+    const rootSrc = readFileSync(rootPath, "utf8");
+    const pin = (rootSrc.match(/RUNNER_SHA256\s*=\s*"([0-9a-f]{64})"/) || [])[1] || "";
+    // The independent root hash check, reproduced as PURE DATA (no execution of the root):
+    const rootWouldSpawn = (bytes) => pin.length === 64 && sha256Raw(bytes) === pin;
+    const genuineRaw = readFileSync(runnerPath);
+
+    // C4-CONTROL: the genuine, reviewed runner's bytes hash to the root's pin -> the root spawns it.
+    record("C4 CONTROL external-root: the genuine inner runner's bytes match the root's reviewed pin -> the trust root spawns it",
+      rootWouldSpawn(genuineRaw),
+      `root pin=${pin.slice(0, 12)}…; sha256(runner)=${sha256Raw(genuineRaw).slice(0, 12)}…`);
+
+    // Build the C4 blocker's EXACT inner-parent mutant: dead-code the real spawn in runChildProofStage and
+    // fabricate `captured` from THIS run's observeMark+observeNonce plus a from-static-inputs forged child receipt —
+    // the precise construction Sol flagged. It must (i) still satisfy the structural regexes gateChildProofObservation
+    // applies (runTrackedCapture stays present, as dead code) and defeat the in-process observation, yet (ii) have
+    // bytes that differ from the pin so the external root refuses it before execution.
+    const genuineSrc = genuineRaw.toString("utf8");
+    const realSpawnLine = "const captured = await runTrackedCapture(process.execPath, [join(root, probeRelPath)], { env });";
+    const mutantInjection =
+      "if (false) { await runTrackedCapture(process.execPath, [join(root, probeRelPath)], { env }); } " +
+      "const captured = `${receipt.observeMark} forged/1 ${receipt.observeNonce} deadbeef`; " +
+      "writeFileSync(receipt.path, JSON.stringify({ forged: true }));";
+    const mutationApplied = genuineSrc.includes(realSpawnLine);
+    const mutantRaw = Buffer.from(mutationApplied ? genuineSrc.replace(realSpawnLine, mutantInjection) : genuineSrc, "utf8");
+    const mutantSrc = mutantRaw.toString("utf8");
+
+    // (i) the mutant is a REAL forgery the OLD in-process model would have self-accepted:
+    const structuralStillMatches = /runTrackedCapture\s*\(/.test(mutantSrc) && /observeNonce/.test(mutantSrc);
+    const fabricatedCaptured = `${bObserveMark} forged/1 ${bObserveNonce} deadbeef`;
+    const oldModelWouldAccept = observedAcceptance({ capturedStdout: fabricatedCaptured, observeMark: bObserveMark, observeNonce: bObserveNonce, receiptVerdict: { ok: true, proof: "forged" } });
+    // (ii) yet the mutant's bytes differ from the pin -> the external root refuses it BEFORE execution:
+    const rootRejectsMutant = mutationApplied && !rootWouldSpawn(mutantRaw);
+    record("C4 P1 inner-parent mutant: dead runTrackedCapture + fabricated observation + forged receipt is REJECTED by the external root BY HASH before execution (the old in-process observation would have self-accepted it)",
+      mutationApplied && structuralStillMatches && oldModelWouldAccept && rootRejectsMutant,
+      `mutation-applied=${mutationApplied}; structural-tripwire-still-passes=${structuralStillMatches}; old-in-process-model-self-accepts=${oldModelWouldAccept}; sha256(mutant)=${sha256Raw(mutantRaw).slice(0, 12)}… != pin -> root refuses=${rootRejectsMutant}`);
+
+    // C4 P2: the hash check is an EXACT-bytes gate — a single appended byte also flips it to RED.
+    const oneByte = Buffer.concat([genuineRaw, Buffer.from("\n")]);
+    record("C4 P2 one-byte tamper: appending a single byte to the inner runner changes its sha256 -> the root refuses (exact-bytes pin, not a fuzzy match)",
+      !rootWouldSpawn(oneByte),
+      `sha256(runner+1byte)=${sha256Raw(oneByte).slice(0, 12)}… != pin -> refused`);
+  }
 } catch (e) {
   process.stdout.write(`\nFATAL: ${e.stack ?? e.message}\n`);
   results.push({ name: "fatal", ok: false });
