@@ -587,14 +587,36 @@ function ensureReplicaSchema() {
   `);
 }
 
-// The pending-ack INSERT that is folded into the install transaction so the durable recovery identity
-// commits ATOMICALLY with the new local replica (never separately, never after). singleton => at most
-// one unresolved pending ack; an ON CONFLICT replace is safe because a prior pending ack of THIS
-// replica can only exist if a previous install of the same replica was never acknowledged.
+// The pending-ack INSERT folded into the install transaction so the durable recovery identity commits
+// ATOMICALLY with the new local replica (never separately, never after). It is INSERT-ONLY / fail-closed:
+// NO ON CONFLICT clause. The install transaction has already refused (under the meta lock, see
+// pendingGuardStatement) to proceed when ANY pending row exists, so at this point the singleton pending
+// row is guaranteed absent; a plain INSERT therefore always succeeds on the honest path, and — as
+// defense in depth — if a pending row somehow appeared concurrently, the singleton PRIMARY KEY conflict
+// (23505) ABORTS the whole transaction fail-closed rather than SILENTLY OVERWRITING another install's
+// pending ack (the C3 Blocker-A defect: ON CONFLICT DO UPDATE let a late install clobber the winner's
+// durable recovery key, losing it forever if that winner's ack response was lost).
 function pendingAckInsertStatement({ idempotencyKey, snapshotId, subscriptionId, body }) {
   return `INSERT INTO delivery_replica_pending_ack(singleton, idempotency_key, snapshot_id, subscription_id, body, created_at)
-    VALUES (true, ${sqlLiteral(idempotencyKey)}::uuid, ${sqlLiteral(snapshotId)}::uuid, ${sqlLiteral(subscriptionId)}::uuid, ${sqlLiteral(JSON.stringify(body))}::jsonb, now())
-    ON CONFLICT (singleton) DO UPDATE SET idempotency_key=EXCLUDED.idempotency_key, snapshot_id=EXCLUDED.snapshot_id, subscription_id=EXCLUDED.subscription_id, body=EXCLUDED.body, created_at=EXCLUDED.created_at;`;
+    VALUES (true, ${sqlLiteral(idempotencyKey)}::uuid, ${sqlLiteral(snapshotId)}::uuid, ${sqlLiteral(subscriptionId)}::uuid, ${sqlLiteral(JSON.stringify(body))}::jsonb, now());`;
+}
+
+// The pending-existence decision that MUST be made INSIDE the install transaction, AFTER the meta
+// singleton lock is held (guardStatement takes it FOR UPDATE) and BEFORE any replica/meta change, so it
+// serialises against every concurrent install on the SAME lock the guard already holds. If ANY pending
+// ack exists, this install is refused fail-closed (SQLSTATE 55000 with a 'pending-guard:' marker the
+// caller maps to a REJECTED with NO replace and NO acknowledgement): a competitor that sees a pending
+// ack never changes replica/meta and never overwrites it; it fails loud and the durable pending is left
+// intact for its owner's same-key recovery (resolved by the recovery-first path on the next invocation).
+// The top-level readPendingAck() gate handles the common case; this guard closes the race where a
+// competitor committed its pending between our pre-transaction read and our acquisition of the meta lock.
+function pendingGuardStatement() {
+  return `DO $pending$
+BEGIN
+  IF EXISTS (SELECT 1 FROM delivery_replica_pending_ack WHERE singleton) THEN
+    RAISE EXCEPTION 'pending-guard: an unresolved pending acknowledgement exists; refusing to install over it' USING ERRCODE = '55000';
+  END IF;
+END $pending$;`;
 }
 
 function readPendingAck() {
@@ -604,8 +626,20 @@ function readPendingAck() {
   try { return JSON.parse(out); } catch { return null; }
 }
 
-function clearPendingAck() {
-  oneShotPsql("DELETE FROM delivery_replica_pending_ack WHERE singleton;");
+// COMPARE-AND-DELETE: clear ONLY the exact pending row we just acknowledged, matched on idempotency key,
+// snapshot, subscription AND body. A bare `DELETE WHERE singleton` (the C3 Blocker-A defect) let one
+// process delete a DIFFERENT install's pending ack; requiring the full identity to match means a process
+// can only ever retire the pending ack it actually confirmed on the server. Exposed as a statement
+// builder so the ACK-recovery barrier drives the SAME compare-and-delete a mutation would weaken.
+function clearPendingAckStatement({ key, snapshotId, subscriptionId, body }) {
+  return `DELETE FROM delivery_replica_pending_ack WHERE singleton
+    AND idempotency_key = ${sqlLiteral(key)}::uuid
+    AND snapshot_id = ${sqlLiteral(snapshotId)}::uuid
+    AND subscription_id = ${sqlLiteral(subscriptionId)}::uuid
+    AND body = ${sqlLiteral(JSON.stringify(body))}::jsonb;`;
+}
+function clearPendingAck(identity) {
+  oneShotPsql(clearPendingAckStatement(identity));
 }
 
 function replicaRowValues(item) {
@@ -662,13 +696,19 @@ function stagingAndReplaceStatements(manifest, items) {
   ];
 }
 
+// A fail-closed refusal is either the monotonicity/identity replica guard OR the pending-ack guard;
+// both raise 55000 with their own marker and both mean "aborted with NO replace, send NO ack".
 function guardRefusal(out) {
-  return /replica-guard:/.test(out) ? (out.split("\n").find((l) => /replica-guard:/.test(l)) ?? out).trim() : null;
+  return /replica-guard:|pending-guard:/.test(out) ? (out.split("\n").find((l) => /replica-guard:|pending-guard:/.test(l)) ?? out).trim() : null;
 }
 
 async function installAtomically(manifest, items, fault, pendingStatement) {
   ensureReplicaSchema();
   const guard = guardStatement(manifest);
+  // The pending-existence decision runs INSIDE the transaction, immediately after the guard's meta
+  // FOR UPDATE lock, so it serialises against concurrent installs on that same lock and refuses (does
+  // NOT overwrite) when any pending ack already exists. See pendingGuardStatement.
+  const pendingGuard = pendingGuardStatement();
   const statements = stagingAndReplaceStatements(manifest, items);
 
   if (fault === "kill-before-commit") {
@@ -679,7 +719,7 @@ async function installAtomically(manifest, items, fault, pendingStatement) {
       // to and including the replace is applied and CONFIRMED (via the marker protocol) — then the
       // process is killed BEFORE any COMMIT is ever sent. Postgres rolls back the whole transaction
       // when the backend's connection drops.
-      for (const statement of [guard, ...statements]) {
+      for (const statement of [guard, pendingGuard, ...statements]) {
         await session.exec(statement);
       }
       session.hardKill();
@@ -697,7 +737,7 @@ async function installAtomically(manifest, items, fault, pendingStatement) {
     const idx = statements.indexOf("DELETE FROM delivery_replica;");
     const withFault = [...statements];
     withFault.splice(idx + 2, 0, "INSERT INTO delivery_replica(entity_id, golden_version, schema_version, published_at, projection_revision, contract_revision, data) VALUES (NULL, 0, 0, now(), 0, 0, '{}'::jsonb);");
-    const script = ["BEGIN;", guard, ...withFault, "COMMIT;"].join("\n");
+    const script = ["BEGIN;", guard, pendingGuard, ...withFault, "COMMIT;"].join("\n");
     const result = oneShotPsql(script, { allowFail: true });
     if (result.status === 0) throw new Error("sql-fail-mid-install: the deliberately invalid statement did not fail (test harness bug)");
     return { committed: false, failed: true, reason: `local SQL error mid-install: ${result.out.split("\n").find((l) => /ERROR/i.test(l)) ?? result.out}` };
@@ -706,14 +746,16 @@ async function installAtomically(manifest, items, fault, pendingStatement) {
   // The durable pending-ack row (if any) is written INSIDE this same transaction, so the recovery
   // identity commits atomically with the replace: there is no window where the replica is installed
   // but the durable key is missing (nor vice-versa).
-  const script = ["BEGIN;", guard, ...statements, ...(pendingStatement ? [pendingStatement] : []), "COMMIT;"].join("\n");
+  const script = ["BEGIN;", guard, pendingGuard, ...statements, ...(pendingStatement ? [pendingStatement] : []), "COMMIT;"].join("\n");
   const result = oneShotPsql(script, { allowFail: true });
   if (result.status === 0) return { committed: true };
   const refusal = guardRefusal(result.out);
   if (refusal) {
-    // The replica guard fail-closed: stale generation or a different subscription/entity identity.
-    // The transaction aborted with NO replace; the caller sends NO acknowledgement.
-    return { committed: false, refused: true, reason: refusal };
+    // A fail-closed guard refusal: a stale generation / different subscription-entity identity
+    // (replica-guard), OR an unresolved pending ack from a concurrent install (pending-guard). The
+    // transaction aborted with NO replace; the caller sends NO acknowledgement. A pending-guard refusal
+    // additionally leaves the competitor's durable pending ack intact for its owner's same-key recovery.
+    return { committed: false, refused: true, pendingConflict: /pending-guard:/.test(result.out), reason: refusal };
   }
   // Any other local failure is a genuine unexpected error — fail loud.
   throw new Error(`unexpected local install failure: ${result.out}`);
@@ -746,7 +788,7 @@ async function main() {
       recError = error.message;
     }
     if (recStatus === 202) {
-      clearPendingAck();
+      clearPendingAck({ key: pending.key, snapshotId: pending.snapshotId, subscriptionId: pending.subscriptionId, body: pending.body });
       log(`pending acknowledgement recovered -> HTTP 202; the server converged on the same acknowledgement (no duplicate). Pending cleared.`);
       emit({ ok: true, outcome: "ACK_RECOVERED", snapshotId: pending.snapshotId, subscriptionId: pending.subscriptionId, idempotencyKey: pending.key, ack: { attempted: true, status: 202, outcome: pending.body.outcome } });
       return;
@@ -842,14 +884,18 @@ async function main() {
       ackResult = { attempted: true, status: res.status, outcome: "FAILED" };
       log(`sent FAILED acknowledgement -> HTTP ${res.status}`);
     } else {
-      log("NO acknowledgement sent (crash-simulation, replica-guard refusal, or --no-ack)");
+      log("NO acknowledgement sent (crash-simulation, replica/pending-guard refusal, or --no-ack)");
     }
     emit({
       ok: true,
       // A genuine local SQL error is an INSTALL_FAILED (a FAILED ack is a true report); a crash or a
-      // fail-closed replica-guard refusal is a REJECTED with NO acknowledgement of any outcome.
+      // fail-closed replica/pending-guard refusal is a REJECTED with NO acknowledgement of any outcome.
       outcome: install.failed ? "INSTALL_FAILED" : "REJECTED",
-      stage: install.refused ? "local-install-guard" : "local-install",
+      stage: install.pendingConflict ? "local-install-pending-guard" : install.refused ? "local-install-guard" : "local-install",
+      // A pending-guard refusal specifically means a concurrent install already holds an unresolved
+      // durable pending ack; this process installed nothing over it (replica/meta unchanged) and the
+      // competitor's pending is left intact for its owner's same-key recovery.
+      pendingConflict: install.pendingConflict === true,
       reason: install.reason,
       snapshotId: rawManifest.snapshotId, subscriptionId: args.subscription, ack: ackResult,
     });
@@ -883,7 +929,7 @@ async function main() {
     ackError = error.message;
   }
   if (ackStatus === 202) {
-    clearPendingAck();
+    clearPendingAck({ key: ackPlan.idempotencyKey, snapshotId: ackPlan.snapshotId, subscriptionId: ackPlan.subscriptionId, body: ackPlan.body });
     log(`sent INSTALLED acknowledgement -> HTTP 202 (durable key ${ackPlan.idempotencyKey}); pending cleared`);
     emit({ ok: true, outcome: "INSTALLED", ...installed, idempotencyKey: ackPlan.idempotencyKey, ack: { attempted: true, status: 202, outcome: "INSTALLED" } });
     return;
@@ -913,4 +959,9 @@ if (isMain) {
   });
 }
 
+// The exact durable-pending-ack statement builders the install transaction is composed from, exported
+// so the deterministic two-process ACK-recovery barrier (tools/delivery-ack-recovery-barrier.mjs)
+// drives the SAME production SQL rather than a re-implementation: a mutation to any of these (the
+// in-transaction pending guard, insert-only pending, compare-and-delete clear) reddens the barrier.
 export { effectiveStartWindow, windowRemainingSeconds, startWindowSatisfied, START_WINDOW_SECONDS, START_WINDOW_FLOOR_SECONDS };
+export { guardStatement, pendingGuardStatement, pendingAckInsertStatement, stagingAndReplaceStatements, clearPendingAckStatement, sqlLiteral };

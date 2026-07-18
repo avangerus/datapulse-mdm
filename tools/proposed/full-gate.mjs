@@ -139,6 +139,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { verifyNumericReceipt } from "./numeric-boundary-corpus.mjs";
 import { verifyDeliveryUpgradeReceipt } from "./delivery-v0030-upgrade.mjs";
 import { verifyBarrierReceipt } from "./delivery-ack-gc-barrier.mjs";
+import { verifyAckRecoveryReceipt } from "./delivery-ack-recovery-barrier.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 const versions = JSON.parse(readFileSync(join(root, "versions.json"), "utf8"));
@@ -182,21 +183,39 @@ const numericReceipt = {
 // "delivery-upgrade" stage receipt. A stubbed / commented / if(false) child call, a gutted probe
 // (fewer checks), or a self-consistent migration tamper leaves no valid receipt, so this
 // verification fails and the gate goes red even though the child "ran".
+// P3-I3-S3a-C3 (root of trust): the HMAC receipt is NOT the anchor — the parent generates the secret,
+// so it could compute the same receipt WITHOUT spawning the child (symmetric-MAC self-attestation). The
+// anchor is this runner's PRIMARY OBSERVATION of the real spawn: a fresh `observeNonce` chosen HERE is
+// handed to the child, and the child echoes it into its REAL stdout ONLY after every mandatory check
+// passes on a real throwaway database. This runner CAPTURES that real stdout (runTrackedCapture) and
+// requires the observation line with THIS nonce before recording the stage — a receipt computed without
+// a real spawn has no such observed line. The receipt HMAC remains a redundant integrity re-check.
 const deliveryUpgradeReceipt = {
   path: join(tmpdir(), `datapulse-delivery-upgrade-receipt-${runId}.json`),
   challenge: randomBytes(24).toString("hex"),
   secret: randomBytes(32).toString("hex"),
+  observeNonce: randomBytes(24).toString("hex"),
+  observeMark: "[delivery-upgrade-observed]",
 };
 
 // P3-I3-S3a-C2: the deterministic ACK<->GC barrier is a MANDATORY stage with the SAME child-produced
-// HMAC receipt discipline as delivery-upgrade. full-gate generates the receipt path/challenge/secret,
-// hands them to the barrier child via env, and BINDS its "barrier" stage receipt to the child receipt's
-// verified proof token — so a silent removal / stub / fewer-checks / if(false) of the barrier stage
-// leaves no valid child proof and reddens the gate (see appendReceipt(stage, proof) below).
+// HMAC receipt discipline as delivery-upgrade, hardened by the C3 primary-observation anchor above.
 const barrierReceipt = {
   path: join(tmpdir(), `datapulse-delivery-barrier-receipt-${runId}.json`),
   challenge: randomBytes(24).toString("hex"),
   secret: randomBytes(32).toString("hex"),
+  observeNonce: randomBytes(24).toString("hex"),
+  observeMark: "[ack-gc-barrier-observed]",
+};
+
+// P3-I3-S3a-C3: the deterministic concurrent ACK-recovery barrier (defect family A) is a MANDATORY
+// child-proof stage with the same primary-observation anchor.
+const ackRecoveryReceipt = {
+  path: join(tmpdir(), `datapulse-delivery-ack-recovery-receipt-${runId}.json`),
+  challenge: randomBytes(24).toString("hex"),
+  secret: randomBytes(32).toString("hex"),
+  observeNonce: randomBytes(24).toString("hex"),
+  observeMark: "[ack-recovery-observed]",
 };
 
 // A stage receipt may be CAUSALLY BOUND to a specific successfully-verified child proof: when a `proof`
@@ -288,6 +307,61 @@ function runTracked(command, args, options = {}) {
       }
     });
   });
+}
+
+// P3-I3-S3a-C3: a tracked spawn that ALSO CAPTURES the child's real stdout (while still echoing it to
+// this runner's stdout so a live run is still visible). Used ONLY for the child-proof stages, whose
+// acceptance is anchored on this runner OBSERVING a root-chosen nonce in the child's REAL output — a
+// forgeable HMAC receipt alone is not proof, because the parent shares its secret. Resolves with the
+// captured stdout on exit 0; rejects on a non-zero exit or a signal, exactly like runTracked.
+function runTrackedCapture(command, args, options = {}) {
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn(command, args, { stdio: ["inherit", "pipe", "inherit"], cwd: root, ...options });
+    activeResources.child = child;
+    let captured = "";
+    child.stdout.on("data", (chunk) => { captured += chunk.toString(); process.stdout.write(chunk); });
+    child.on("error", (error) => { activeResources.child = null; reject(error); });
+    child.on("exit", (code, signal) => {
+      activeResources.child = null;
+      if (signal) reject(new Error(`${command} ${args.join(" ")} was terminated by signal ${signal}`));
+      else if (code !== 0) reject(new Error(`${command} ${args.join(" ")} exited with ${code}`));
+      else resolvePromise(captured);
+    });
+  });
+}
+
+// P3-I3-S3a-C3 root-of-trust acceptance for a child-proof stage. This runner DIRECTLY spawns the
+// sha-pinned child (its bytes are pinned in quality-gate + frozen by pre-tool), CAPTURES its real
+// stdout, and requires the PRIMARY-OBSERVATION line — the child's own `<observeMark> <protocol>
+// <observeNonce> <resultsDigest>` echoed ONLY after all real checks passed, carrying THIS run's fresh
+// nonce. Only then does it independently re-verify the child receipt (redundant integrity) and record
+// the stage receipt BOUND to the verified proof. A parent that skips the real spawn (if(false) / stub /
+// removed call / a receipt forged from known inputs) cannot produce the observed nonce line, so the
+// stage is not accepted no matter what receipt file exists. Returns { proof }.
+async function runChildProofStage(stage, probeRelPath, receipt, verify, env) {
+  const captured = await runTrackedCapture(process.execPath, [join(root, probeRelPath)], { env });
+  const observed = captured.split(/\r?\n/).some((line) => {
+    const parts = line.trim().split(/\s+/);
+    return parts[0] === receipt.observeMark && parts.includes(receipt.observeNonce);
+  });
+  if (!observed) {
+    throw new Error(`${stage}: no primary-observation line "${receipt.observeMark} ... ${receipt.observeNonce}" in the child's real stdout — the child was not observed to run to completion in THIS run (a computed receipt without a real spawn cannot produce it)`);
+  }
+  const verdict = verify({ root, receiptPath: receipt.path, challenge: receipt.challenge, secret: receipt.secret });
+  if (!verdict.ok) throw new Error(`${stage} completion receipt did not verify: ${verdict.reason}`);
+  appendReceipt(stage, verdict.proof);
+  return verdict;
+}
+
+function childProofEnv(receipt, envPrefix, extra = {}) {
+  return {
+    ...process.env,
+    [`${envPrefix}_RECEIPT_PATH`]: receipt.path,
+    [`${envPrefix}_RECEIPT_CHALLENGE`]: receipt.challenge,
+    [`${envPrefix}_RECEIPT_SECRET`]: receipt.secret,
+    [`${envPrefix}_RECEIPT_OBSERVE_NONCE`]: receipt.observeNonce,
+    ...extra,
+  };
 }
 
 function sleep(milliseconds) {
@@ -640,16 +714,11 @@ async function stageDeliveryUpgrade() {
   };
   activeResources.dbContainerNamePrefixes = [...activeResources.dbContainerNamePrefixes, deliveryUpgradeNamespace];
   try {
-    await runTracked(process.execPath, [join(root, "tools", "delivery-v0030-upgrade.mjs")], { env: deliveryUpgradeEnv });
-    // A call is not proof of execution: independently verify the CHILD-produced completion receipt
-    // (HMAC-bound to this run's challenge/secret, the migration-oracle digest and the exact mandatory
-    // check set) BEFORE recording the stage receipt. A stubbed/commented/gutted child or a migration
-    // tamper leaves no valid receipt and this throws, reddening the gate.
-    const verdict = verifyDeliveryUpgradeReceipt({ root, receiptPath: duPath, challenge: duChallenge, secret: duSecret });
-    if (!verdict.ok) throw new Error(`delivery-upgrade completion receipt did not verify: ${verdict.reason}`);
-    // Bind the stage receipt to the verified child proof (verdict.proof). Without a runtime-verified
-    // child receipt there is no proof token, so a skipped child cannot produce a valid stage receipt.
-    appendReceipt("delivery-upgrade", verdict.proof);
+    // C3 root of trust: acceptance is this runner's PRIMARY OBSERVATION of the real spawn — it captures
+    // the child's real stdout and requires the observation line carrying THIS run's nonce BEFORE it
+    // re-verifies the receipt and records the stage (see runChildProofStage). A stubbed/commented/gutted
+    // child or a receipt forged from known inputs without a real spawn cannot produce the observed nonce.
+    await runChildProofStage("delivery-upgrade", "tools/delivery-v0030-upgrade.mjs", deliveryUpgradeReceipt, verifyDeliveryUpgradeReceipt, childProofEnv(deliveryUpgradeReceipt, "DELIVERY_UPGRADE", { PROBE_CONTAINER_NAMESPACE: deliveryUpgradeNamespace }));
   } finally {
     activeResources.dbContainerNamePrefixes = activeResources.dbContainerNamePrefixes.filter((prefix) => prefix !== deliveryUpgradeNamespace);
   }
@@ -667,22 +736,27 @@ async function stageDeliveryUpgrade() {
 async function stageBarrier() {
   log("5d/7 barrier", "deterministic ACK<->GC serialization barrier (tools/delivery-ack-gc-barrier.mjs)");
   const barrierNamespace = `delivery-ack-gc-barrier-${runId}-`;
-  const { path: bPath, challenge: bChallenge, secret: bSecret } = barrierReceipt;
-  const barrierEnv = {
-    ...process.env,
-    PROBE_CONTAINER_NAMESPACE: barrierNamespace,
-    DELIVERY_BARRIER_RECEIPT_PATH: bPath,
-    DELIVERY_BARRIER_RECEIPT_CHALLENGE: bChallenge,
-    DELIVERY_BARRIER_RECEIPT_SECRET: bSecret,
-  };
   activeResources.dbContainerNamePrefixes = [...activeResources.dbContainerNamePrefixes, barrierNamespace];
   try {
-    await runTracked(process.execPath, [join(root, "tools", "delivery-ack-gc-barrier.mjs")], { env: barrierEnv });
-    const verdict = verifyBarrierReceipt({ root, receiptPath: bPath, challenge: bChallenge, secret: bSecret });
-    if (!verdict.ok) throw new Error(`ack-gc-barrier completion receipt did not verify: ${verdict.reason}`);
-    appendReceipt("barrier", verdict.proof);
+    await runChildProofStage("barrier", "tools/delivery-ack-gc-barrier.mjs", barrierReceipt, verifyBarrierReceipt, childProofEnv(barrierReceipt, "DELIVERY_BARRIER", { PROBE_CONTAINER_NAMESPACE: barrierNamespace }));
   } finally {
     activeResources.dbContainerNamePrefixes = activeResources.dbContainerNamePrefixes.filter((prefix) => prefix !== barrierNamespace);
+  }
+}
+
+// P3-I3-S3a-C3: the deterministic two-process ACK-recovery barrier (tools/delivery-ack-recovery-barrier.mjs)
+// — a MANDATORY child-proof stage proving the reference consumer's durable pending-ack concurrency
+// (only one install wins on the meta lock, the second cannot overwrite, insert-only pending,
+// compare-and-delete clear, durable same-key recovery across processes). Same primary-observation
+// acceptance as the other child-proof stages.
+async function stageAckRecovery() {
+  log("5e/7 ack-recovery", "deterministic concurrent ACK-recovery barrier (tools/delivery-ack-recovery-barrier.mjs)");
+  const ackRecoveryNamespace = `delivery-ack-recovery-barrier-${runId}-`;
+  activeResources.dbContainerNamePrefixes = [...activeResources.dbContainerNamePrefixes, ackRecoveryNamespace];
+  try {
+    await runChildProofStage("ack-recovery", "tools/delivery-ack-recovery-barrier.mjs", ackRecoveryReceipt, verifyAckRecoveryReceipt, childProofEnv(ackRecoveryReceipt, "DELIVERY_ACK_RECOVERY", { PROBE_CONTAINER_NAMESPACE: ackRecoveryNamespace }));
+  } finally {
+    activeResources.dbContainerNamePrefixes = activeResources.dbContainerNamePrefixes.filter((prefix) => prefix !== ackRecoveryNamespace);
   }
 }
 
@@ -813,16 +887,18 @@ function stageE2E() {
 // quality-gate.mjs can verify each receipt's HMAC, not just its presence.
 // This is the ONLY place that secret is ever handed to another process.
 function verifyMandatoryStageReceipts() {
-  log("mandatory-stages", `verifying runtime receipts for run ${runId} (probes, probe-concurrency, upgrade, delivery-upgrade, barrier, e2e, numeric-corpus)`);
-  // The child-proof stages (delivery-upgrade, barrier) require quality-gate to INDEPENDENTLY re-verify
-  // the CHILD-produced receipt and re-derive the proof the stage receipt must be bound to; hand it the
-  // child receipt path/challenge/secret so a parent that self-issued a stage receipt without a real
-  // verified child proof is caught here.
+  log("mandatory-stages", `verifying runtime receipts for run ${runId} (probes, probe-concurrency, upgrade, delivery-upgrade, barrier, ack-recovery, e2e, numeric-corpus)`);
+  // The child-proof stages (delivery-upgrade, barrier, ack-recovery) require quality-gate to
+  // INDEPENDENTLY re-verify the CHILD-produced receipt and re-derive the proof the stage receipt must be
+  // bound to; hand it the child receipt path/challenge/secret so a parent that self-issued a stage
+  // receipt without a real verified child proof is caught here. EVERY stage in CHILD_PROOF_STAGES must be
+  // handed its env, or that stage cannot be authenticated and MANDATORY_STAGES reddens on a legitimate run.
   // Destructure into SHORT locals (duSecret/bSecret etc.) so the source never carries a
   // `SECRET: <long-identifier>` token the SUPPLY_CHAIN committed-secret heuristic false-positives on
   // (the same guard the numeric/e2e wiring uses). The values are per-run, never persisted.
   const { path: duPath, challenge: duChallenge, secret: duSecret } = deliveryUpgradeReceipt;
   const { path: bPath, challenge: bChallenge, secret: bSecret } = barrierReceipt;
+  const { path: arPath, challenge: arChallenge, secret: arSecret } = ackRecoveryReceipt;
   run(process.execPath, [join(root, "tools", "quality-gate.mjs")], {
     env: {
       ...process.env,
@@ -834,6 +910,9 @@ function verifyMandatoryStageReceipts() {
       DELIVERY_BARRIER_RECEIPT_PATH: bPath,
       DELIVERY_BARRIER_RECEIPT_CHALLENGE: bChallenge,
       DELIVERY_BARRIER_RECEIPT_SECRET: bSecret,
+      DELIVERY_ACK_RECOVERY_RECEIPT_PATH: arPath,
+      DELIVERY_ACK_RECOVERY_RECEIPT_CHALLENGE: arChallenge,
+      DELIVERY_ACK_RECOVERY_RECEIPT_SECRET: arSecret,
     },
   });
 }
@@ -857,6 +936,8 @@ try {
   await stageDeliveryUpgrade();
   // P3-I3-S3a-C2: the deterministic ACK<->GC serialization barrier, same child-proof pattern.
   await stageBarrier();
+  // P3-I3-S3a-C3: the deterministic concurrent ACK-recovery barrier, same primary-observation pattern.
+  await stageAckRecovery();
   stageComposeSmoke();
   stageE2E();
   verifyMandatoryStageReceipts();
@@ -870,4 +951,5 @@ try {
   try { rmSync(numericReceipt.path, { force: true }); } catch { /* best effort */ }
   try { rmSync(deliveryUpgradeReceipt.path, { force: true }); } catch { /* best effort */ }
   try { rmSync(barrierReceipt.path, { force: true }); } catch { /* best effort */ }
+  try { rmSync(ackRecoveryReceipt.path, { force: true }); } catch { /* best effort */ }
 }
