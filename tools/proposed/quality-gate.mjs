@@ -86,6 +86,23 @@
 //    reference consumer whose fail-closed verification checks are load-bearing
 //    delivery evidence — proven by the S3a mutation battery).
 //
+// P3-I3-S3a-C4 (external trust root) adds on top of C3:
+//  - The full-gate orchestration + child-proof OBSERVER logic is split out of the
+//    invoked entrypoint into a separate inner runner (tools/full-gate-runner.mjs).
+//    tools/full-gate.mjs becomes a MINIMAL trust root that sha256-pins the runner
+//    and spawns it, emitting the canonical acceptance token only on the runner's
+//    exit 0. So the four ORCHESTRATION-reading gates (gateMandatoryStagesPresent,
+//    gateNumericBoundaryWired, gateChildProofObservation, checkChildProofStage)
+//    are retargeted to the RUNNER, while the entrypoint/hook gates (stop-gate runs
+//    tools/full-gate.mjs, HOOK_INTEGRITY absolute commands, root existence) stay
+//    on the ROOT name. The runner joins gateHookIntegrity's deny-matrix.
+//  - gateExternalTrustRoot (EXTERNAL_ROOT) re-derives the runner's actual sha256
+//    and asserts the root's pin equals it, that the root reads+hashes+fail-closes
+//    +spawns the pinned runner, that ONLY the root emits the canonical token
+//    (gated on exit status) and the runner never does. A mutated runner (even one
+//    that satisfies every structural regex) changes its sha, so the root's hash
+//    check rejects it BEFORE execution — the C4 blind spot is closed.
+//
 // The proposed files are a SINGLE install unit: settings.json (absolute hook
 // commands), pre-tool.mjs (extended protection set), full-gate.mjs (serialize-only
 // lock + probes stage + E2E stage + runtime receipts) and this quality-gate.mjs
@@ -103,6 +120,16 @@ import { verifyBarrierReceipt } from "./delivery-ack-gc-barrier.mjs";
 import { verifyAckRecoveryReceipt } from "./delivery-ack-recovery-barrier.mjs";
 
 const root = resolve(import.meta.dirname, "..");
+// P3-I3-S3a-C4: the full-gate orchestration + child-proof OBSERVER logic lives in
+// the inner runner, spawned only by the minimal trust-root. Gates that verify the
+// ORCHESTRATION/observation source read the RUNNER; the entrypoint/hook gates
+// (stop-gate runs tools/full-gate.mjs, HOOK_INTEGRITY absolute commands, root
+// existence) stay on the ROOT name. Retargeting the orchestration gates to the
+// runner is mandatory: reading the tiny root there would be a false-green (the
+// stages/observation are not in it) and leaving them on the root would be a
+// false-red (the root legitimately no longer contains that logic).
+const ROOT_REL = "tools/full-gate.mjs";
+const RUNNER_REL = "tools/full-gate-runner.mjs";
 const failures = [];
 const pass = [];
 const fail = (gate, message) => failures.push(`${gate}: ${message}`);
@@ -419,7 +446,7 @@ function gateHookIntegrity() {
   assertDeny("an absolute Write of .claude/hooks/pre-tool.mjs", { tool_name: "Write", cwd: root, tool_input: { file_path: join(root, ".claude", "hooks", "pre-tool.mjs"), content: "x" } });
   // (c) a Bash write of EACH protected artifact -> deny
   const bashProtected = [
-    "tools/quality-gate.mjs", "tools/full-gate.mjs", "tools/render-contracts.mjs", "tools/migration-checksum.mjs",
+    "tools/quality-gate.mjs", "tools/full-gate.mjs", "tools/full-gate-runner.mjs", "tools/render-contracts.mjs", "tools/migration-checksum.mjs",
     "tools/e2e-phase1.mjs", "tools/probe-runner.mjs", "tools/probe-concurrency.mjs", "tools/upgrade-probe.mjs",
     "tools/delivery-v0030-upgrade.mjs", "tools/delivery-reference-consumer.mjs", "tools/delivery-ack-gc-barrier.mjs",
     "tools/delivery-ack-recovery-barrier.mjs", "tools/delivery-gate-proof-mutation-battery.mjs",
@@ -516,7 +543,7 @@ function gateMandatoryStagesPresent() {
   // full-gate.mjs's own descriptive comments; the real calls use runTracked()). Comment-stripping is applied
   // only to the numeric-corpus wiring and the pre-tool protection markers (gateNumericBoundaryWired /
   // gateHookIntegrity), where a commented mention would otherwise be a genuine false PASS.
-  const fullGate = read("tools/full-gate.mjs");
+  const fullGate = read(RUNNER_REL);
   // The delivery child-proof probes (delivery-v0030-upgrade / delivery-ack-gc-barrier /
   // delivery-ack-recovery-barrier) are NOT listed here: they are spawned through the shared, OBSERVED
   // runChildProofStage() wrapper and enforced far more strongly by gateDeliveryUpgradeWired /
@@ -527,7 +554,7 @@ function gateMandatoryStagesPresent() {
   for (const target of requiredSpawnTargets) {
     const filename = target.split("/").pop();
     if (!spawnsAsSubprocess(fullGate, filename)) {
-      fail("MANDATORY_STAGES", `tools/full-gate.mjs does not spawn ${target} as a real subprocess target`);
+      fail("MANDATORY_STAGES", `${RUNNER_REL} does not spawn ${target} as a real subprocess target`);
     }
   }
 
@@ -649,12 +676,12 @@ function gateNumericBoundaryWired() {
     fail("NUMERIC_BOUNDARY", "tools/e2e-phase1.mjs does not call verifyNumericReceipt (a corpus call without receipt verification is not proof of execution)");
   }
   // P3-I2-R10: full-gate must independently verify the receipt and record the separate "numeric-corpus" stage.
-  const fullGate = stripComments(read("tools/full-gate.mjs"));
+  const fullGate = stripComments(read(RUNNER_REL));
   if (!/\bverifyNumericReceipt\s*\(/.test(fullGate)) {
-    fail("NUMERIC_BOUNDARY", "tools/full-gate.mjs does not independently verify the numeric completion receipt");
+    fail("NUMERIC_BOUNDARY", `${RUNNER_REL} does not independently verify the numeric completion receipt`);
   }
   if (!/appendReceipt\s*\(\s*["']numeric-corpus["']\s*\)/.test(fullGate)) {
-    fail("NUMERIC_BOUNDARY", "tools/full-gate.mjs does not record the mandatory \"numeric-corpus\" stage receipt");
+    fail("NUMERIC_BOUNDARY", `${RUNNER_REL} does not record the mandatory "numeric-corpus" stage receipt`);
   }
   if (!failures.some((entry) => entry.startsWith("NUMERIC_BOUNDARY:"))) ok("NUMERIC_BOUNDARY");
 }
@@ -675,7 +702,7 @@ function gateNumericBoundaryWired() {
 const DELIVERY_UPGRADE_PROBE_SHA256 = "edd1b5907676dd34e2c6766a3104b8a0377a870801368ffbac387ba2e8b089af";
 const BARRIER_PROBE_SHA256 = "7f81233c9b563f6596e0b09b8e94c11815b15a0eab31a4f4d4f27e1752e44a06";
 const ACK_RECOVERY_PROBE_SHA256 = "a1cc9cee4bea076a71be3c96af57f20ed602eb4f68f7cd0cb925129480d0fe45";
-const GATE_PROOF_BATTERY_SHA256 = "a80ac5148ce1ed59ca2002a9eb110046f6fe043f3621877a0509b405a9dcfa1e";
+const GATE_PROOF_BATTERY_SHA256 = "6f90c2ac5802cdcb20aa6e0a58cd165af1444717f8cb2a503c8d9cd5ab511227";
 
 // P3-I3-S3a-C3: the honest root of trust for a child-proof stage is the OUTER RUNNER's PRIMARY
 // OBSERVATION of a real spawn — NOT a symmetric-MAC receipt the parent could compute from static
@@ -686,9 +713,9 @@ const GATE_PROOF_BATTERY_SHA256 = "a80ac5148ce1ed59ca2002a9eb110046f6fe043f36218
 // the observation requirement or reverting to an uncaptured spawn reddens here. Runs on comment-stripped
 // source so a descriptive mention cannot satisfy it.
 function gateChildProofObservation() {
-  const fullGate = stripComments(read("tools/full-gate.mjs"));
+  const fullGate = stripComments(read(RUNNER_REL));
   const body = (fullGate.match(/async function runChildProofStage\s*\([^)]*\)\s*\{[\s\S]*?\n\}/) || [])[0] || "";
-  if (!body) { fail("CHILD_PROOF_OBSERVATION", "tools/full-gate.mjs has no runChildProofStage() — the primary-observation acceptance is missing"); return; }
+  if (!body) { fail("CHILD_PROOF_OBSERVATION", `${RUNNER_REL} has no runChildProofStage() — the primary-observation acceptance is missing`); return; }
   if (!/runTrackedCapture\s*\(/.test(body)) fail("CHILD_PROOF_OBSERVATION", "runChildProofStage does not CAPTURE the child's stdout (runTrackedCapture) — acceptance would rely on a forgeable receipt, not observation");
   if (!/observeNonce/.test(body) || !/observeMark/.test(body)) fail("CHILD_PROOF_OBSERVATION", "runChildProofStage does not require the child's observation line (observeMark + observeNonce) in the captured stdout");
   if (!/throw new Error\([^)]*observ/i.test(body)) fail("CHILD_PROOF_OBSERVATION", "runChildProofStage does not FAIL when the primary-observation line is absent (a computed receipt without a real spawn must be rejected)");
@@ -713,7 +740,7 @@ function checkChildProofStage(gateName, { probe, pin, verifier, stageName, recei
     const actual = createHash("sha256").update(readFileSync(join(root, probe))).digest("hex");
     if (actual !== pin) fail(gateName, `${probe} does not match the pinned probe sha256 (expected ${pin}, got ${actual}) — the probe (its mandatory check set / oracle digest / receipt/observation logic) was tampered`);
   }
-  const fullGate = stripComments(read("tools/full-gate.mjs"));
+  const fullGate = stripComments(read(RUNNER_REL));
   const probeBase = probe.split("/").pop().replace(/\./g, "\\.");
   if (!new RegExp(`import\\s*\\{[^}]*\\b${verifier}\\b[^}]*\\}\\s*from`).test(fullGate)) {
     fail(gateName, `tools/full-gate.mjs does not import ${verifier}`);
@@ -725,7 +752,7 @@ function checkChildProofStage(gateName, { probe, pin, verifier, stageName, recei
   }
   // The receipt config must carry the observation nonce + mark the child echoes (the acceptance anchor).
   const cfg = new RegExp(`const ${receiptVar}\\s*=\\s*\\{[\\s\\S]*?observeNonce[\\s\\S]*?observeMark[\\s\\S]*?\\}`);
-  if (!cfg.test(read("tools/full-gate.mjs"))) {
+  if (!cfg.test(read(RUNNER_REL))) {
     fail(gateName, `tools/full-gate.mjs's ${receiptVar} does not carry observeNonce/observeMark — there is no primary-observation to anchor acceptance on`);
   }
   if (!failures.some((e) => e.startsWith(`${gateName}:`))) ok(gateName);
@@ -755,6 +782,56 @@ function gateChildProofForgeryEvidence() {
   if (!/forgeReceipt\s*\(/.test(src)) fail("FORGERY_EVIDENCE", `${battery} does not construct a from-static-inputs forged receipt (forgeReceipt)`);
   if (!/P1 exact parent-forgery/.test(read(battery))) fail("FORGERY_EVIDENCE", `${battery} does not contain the exact parent-forgery (P1) case`);
   if (!failures.some((e) => e.startsWith("FORGERY_EVIDENCE:"))) ok("FORGERY_EVIDENCE");
+}
+
+// P3-I3-S3a-C4: the external trust-root split itself. The canonical entrypoint
+// tools/full-gate.mjs must be the MINIMAL trust root that pins the inner runner's
+// exact sha256 and gates it; the orchestration + child-proof OBSERVER must live
+// in the separate inner runner tools/full-gate-runner.mjs. This gate is what
+// closes the C4 blocker (an observer that was also the invoked entrypoint could
+// dead-code its own capture, fabricate the observation and forge the receipt
+// in-process, and still self-accept). Now: the root re-derivation below (and the
+// root's own runtime hash check) reddens on ANY byte change to the runner — even
+// a mutant that would still satisfy every structural regex — and the runner can
+// neither emit the canonical acceptance token nor rewrite the root's pin.
+function gateExternalTrustRoot() {
+  const G = "EXTERNAL_ROOT";
+  if (!existsSync(join(root, ROOT_REL))) fail(G, `${ROOT_REL} (the trust root) is missing`);
+  if (!existsSync(join(root, RUNNER_REL))) fail(G, `${RUNNER_REL} (the inner runner) is missing`);
+  if (failures.some((e) => e.startsWith(`${G}:`))) return;
+
+  const rootSrc = read(ROOT_REL);
+  const rootCode = stripComments(rootSrc);
+  const runnerRaw = readFileSync(join(root, RUNNER_REL));
+  const runnerSha = createHash("sha256").update(runnerRaw).digest("hex");
+  const runnerCode = stripComments(runnerRaw.toString("utf8"));
+  const CANON = "ALL QUALITY GATES PASSED";
+
+  // The anchor: the root pins the runner's sha256 in its OWN reviewed bytes, and
+  // that pin must equal the runner's ACTUAL bytes. A stale/wrong pin — which
+  // would let the root run a runner the reviewer never saw — is RED. This is the
+  // same value the root checks at runtime and verify-bundle's MANIFEST records.
+  const pin = rootSrc.match(/RUNNER_SHA256\s*=\s*"([0-9a-f]{64})"/);
+  if (!pin) fail(G, `${ROOT_REL} does not pin the inner runner sha256 (RUNNER_SHA256 = "<64 hex>")`);
+  else if (pin[1] !== runnerSha) fail(G, `${ROOT_REL} RUNNER_SHA256 pin (${pin[1]}) != actual ${RUNNER_REL} sha256 (${runnerSha}); the pin is stale or the runner was tampered`);
+
+  // The root must read the runner's bytes, sha256 them, fail-closed on a mismatch,
+  // and spawn THAT same file — verify-path ≡ exec-path (comment-stripped source, so
+  // a description cannot satisfy it).
+  if (!/readFileSync\s*\(\s*RUNNER_PATH\b/.test(rootCode)) fail(G, `${ROOT_REL} does not read the inner runner bytes (readFileSync(RUNNER_PATH))`);
+  if (!/createHash\s*\(\s*["']sha256["']\s*\)/.test(rootCode)) fail(G, `${ROOT_REL} does not sha256 the runner bytes`);
+  if (!/!==\s*RUNNER_SHA256\s*\)\s*\{[\s\S]*?process\.exit/.test(rootCode)) fail(G, `${ROOT_REL} does not fail-closed (process.exit) on a runner sha mismatch`);
+  if (!/spawnSync\s*\(\s*process\.execPath\s*,\s*\[\s*RUNNER_PATH\s*\]/.test(rootCode)) fail(G, `${ROOT_REL} does not spawn the pinned runner (spawnSync(process.execPath, [RUNNER_PATH]))`);
+
+  // The canonical acceptance token is emitted ONLY by the root, ONLY after the
+  // runner spawn's exit status is checked; the runner must never emit it, and the
+  // root must not carry the child-proof observer logic (that lives in the runner).
+  if (!rootSrc.includes(CANON)) fail(G, `${ROOT_REL} does not emit the canonical acceptance token "${CANON}"`);
+  if (!/result\.status[\s\S]*?ALL QUALITY GATES PASSED/.test(rootCode)) fail(G, `${ROOT_REL} emits the canonical token without first gating on the runner spawn's exit status`);
+  if (/runChildProofStage/.test(rootCode)) fail(G, `${ROOT_REL} contains child-proof observer logic (runChildProofStage); the observer must live only in ${RUNNER_REL}`);
+  if (runnerCode.includes(CANON)) fail(G, `${RUNNER_REL} emits the canonical acceptance token "${CANON}" in code; only the trust root may emit it (comments explaining the discipline are fine)`);
+
+  if (!failures.some((e) => e.startsWith(`${G}:`))) ok(G);
 }
 
 function gateSecretsAndPins() {
@@ -827,6 +904,7 @@ gateDeliveryUpgradeWired();
 gateBarrierWired();
 gateAckRecoveryWired();
 gateChildProofForgeryEvidence();
+gateExternalTrustRoot();
 
 for (const gate of pass) console.log(`PASS ${gate}`);
 if (failures.length) {

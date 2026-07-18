@@ -88,7 +88,8 @@ receipt-проверку numeric-corpus), затем закоммитить ус
 | `quality-gate.mjs` | `tools/quality-gate.mjs` (ставится первым / откатывается последним) |
 | `settings.json` | `.claude/settings.json` |
 | `pre-tool.mjs` | `.claude/hooks/pre-tool.mjs` |
-| `full-gate.mjs` | `tools/full-gate.mjs` |
+| `full-gate.mjs` | `tools/full-gate.mjs` (минимальный trust-root: пин + spawn) |
+| `full-gate-runner.mjs` | `tools/full-gate-runner.mjs` (C4: внутренний runner — вся оркестрация + observer) |
 | `e2e-phase1.mjs` | `tools/e2e-phase1.mjs` |
 | `install-bundle.mjs`, `verify-bundle.mjs`, `README.md` | не копируются — вспомогательные, для установки/ревью |
 
@@ -658,6 +659,70 @@ benign-контроль); структурная сверка предложен
 `MANDATORY_STAGE_NAMES` имеет `appendReceipt("<имя>")`); `verify-bundle.mjs` — манифест
 перегенерирован, все хэши сходятся. Полная verify+install-транзакция возможна только на чистом
 дереве на проревьюированном коммите (см. Шаг 0) и остаётся за человеком.
+
+### P3-I3-S3a-C4 — внешний trust root для child-proof (разделение entrypoint и observer)
+
+Независимая приёмка cf12842 выявила класс, который C3 не закрыл: `tools/full-gate.mjs` был
+ОДНОВРЕМЕННО и вызываемым entrypoint'ом, и «внешним наблюдателем» child-proof стадий. Так как это
+один изменяемый файл, мутант мог оставить `runTrackedCapture` в мёртвой ветке (структурные
+regex-tripwire проходят), НЕ запуская ребёнка подставить `captured = observeMark + текущий
+observeNonce + ожидаемые поля`, зная HMAC-secret/digest/check-IDs собрать точную child-расписку —
+`verifyBarrierReceipt`/`verifyDeliveryUpgradeReceipt` вернут `ok:true`, proof-bound stage-расписка
+сформируется, acceptance пройдёт при `childActuallySpawned=false`. Captured stdout — не внешнее
+наблюдение, пока наблюдатель — тот же изменяемый parent; HMAC — не граница, когда verify и forge в
+одном процессе.
+
+**Решение — минимальный внешний trust root, пиннущий фактический runner ДО исполнения.**
+
+**full-gate.mjs (ROOT):** больше не содержит оркестрации. Это крошечный trust-anchor, который делает
+ровно четыре вещи: (1) читает ТОЧНЫЕ байты внутреннего runner'а `tools/full-gate-runner.mjs`;
+(2) sha256 этих байтов и сверка с `RUNNER_SHA256` — reviewed-пином, вшитым в САМИ reviewed/замороженные
+/manifest-хешируемые байты root'а (не sidecar/env/вывод ребёнка); (3) spawn ТОГО ЖЕ файла
+(verify-path ≡ exec-path, тот же путь, без окна подмены внутри процесса) ТОЛЬКО при совпадении хеша;
+(4) печать единственного канонического токена `ALL QUALITY GATES PASSED` ТОЛЬКО если хеш совпал И этот
+spawn вышел 0. Root не проверяет собственную честность и не гоняет ни одной стадии/наблюдения — трюкать
+нечего.
+
+**full-gate-runner.mjs (RUNNER, новый замороженный файл):** несёт ВСЮ прежнюю оркестрацию full-gate
+(стадии, cross-process lock, runtime-расписки и — критично — OBSERVER child-proof стадий). НЕ является
+каноническим entrypoint'ом: его spawn'ит только root, через `child_process` (не Bash — pre-tool его не
+видит), и он НЕ добавлен в Bash-allowlist. Runner НИКОГДА не печатает канонический токен и ничего не
+самоприёмывает — печатает отдельную non-canonical строку завершения и выходит 0/1.
+
+**Почему это закрывает C4:** ЛЮБОЕ изменение байтов runner'а (включая мутант с мёртвым
+`runTrackedCapture` и фабрикацией наблюдения, который всё ещё удовлетворяет каждому структурному
+regex) меняет его sha256, поэтому root отказывается его запускать — faking-логика не исполняется
+никогда. Runner не может подделать acceptance (не может напечатать токен) и не может заглушить root (не
+может переписать пиннутые байты root'а). Наблюдатель больше не делит процесс с вызываемым entrypoint'ом.
+
+**quality-gate.mjs:** четыре гейта, читающие ОРКЕСТРАЦИЮ (`gateMandatoryStagesPresent`,
+`gateNumericBoundaryWired`, `gateChildProofObservation`, `checkChildProofStage`), перенацелены на RUNNER;
+entrypoint/hook-гейты (stop-gate запускает `tools/full-gate.mjs`, HOOK_INTEGRITY-команды, существование
+root'а) остаются на имени ROOT. Новый `gateExternalTrustRoot` (`EXTERNAL_ROOT`) заново вычисляет
+фактический sha256 runner'а и требует, чтобы пин root'а ему равнялся, чтобы root читал+хешировал
++fail-closed+спавнил пиннутый runner, чтобы канонический токен печатал ТОЛЬКО root (под условием
+exit-статуса) и НЕ печатал runner. Runner добавлен в deny-матрицу `gateHookIntegrity`.
+
+**pre-tool.mjs:** `tools/full-gate-runner.mjs` добавлен в `PROTECTED_PATHS` и `PROTECTED_NAME_PATTERN`
+(Edit/Write/Bash-write отклоняются), но НАМЕРЕННО НЕ в Bash-allowlist — он child root'а, не каноника.
+
+**install-bundle.mjs / verify-bundle.mjs:** runner — полноправный участник транзакции: MANIFEST 8→9,
+FILES 5→6 (non-gate цель, восстанавливается в phase 1 отката — до journal-aware quality-gate последним),
+journal/backup/rollback/post-verify. Пин в root'е и manifest-запись runner'а взаимно согласованы
+(оба = sha256 финальных байт runner'а).
+
+**Committed distinguishing probe:** `tools/delivery-gate-proof-mutation-battery.mjs` получил секцию
+`C4 EXTERNAL TRUST ROOT`: строит ТОЧНЫЙ inner-parent мутант (мёртвый `runTrackedCapture` + фабрикация
+наблюдения текущим nonce + forged receipt) и показывает, что старая in-process модель его бы приняла, а
+внешний root отвергает ПО ХЕШУ до исполнения. Секция читает пин как данные (root НЕ исполняется), поэтому
+не использует мутируемый root как оракул собственной честности.
+
+**Классы честной границы (Sol §3):** (a) изменён inner runner / quality gate / child → root/runtime
+RED (hash-mismatch пина или runtime-наблюдение); (b) root изменён ДО установки → verify-bundle MANIFEST
+RED; (c) root изменён ПОСЛЕ установки средствами агента → live pre-tool DENY; (d) пользователь с OS-доступом,
+переписывающий одновременно root, hook и installer, — вне in-repo threat model (никакой in-repo артефакт
+не якорит против собственного владельца ФС). Истинный якорь внешний: reviewed-commit + atomic installer +
+protected installed path + человек.
 
 ## Принципиальная граница (не решается внутри репозитория)
 

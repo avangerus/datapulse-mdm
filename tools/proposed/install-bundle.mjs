@@ -62,6 +62,14 @@ const FILES = [
   ["settings.json", ".claude/settings.json"],
   ["pre-tool.mjs", ".claude/hooks/pre-tool.mjs"],
   ["full-gate.mjs", "tools/full-gate.mjs"],
+  // P3-I3-S3a-C4: the inner runner is a full transaction participant (journaled,
+  // atomically installed, rolled back, post-verified). It is a BRAND-NEW target
+  // (no pre-existing active counterpart), so it is journaled with preexisting:false
+  // — its "original state" is ABSENT, and rollback REMOVES it rather than restoring
+  // bytes. As a NON-GATE file it is rolled back in phase 1 (before the journal-aware
+  // quality-gate is restored last), so ordinary gate runs stay red over any mixed
+  // tree until recovery completes.
+  ["full-gate-runner.mjs", "tools/full-gate-runner.mjs"],
   ["e2e-phase1.mjs", "tools/e2e-phase1.mjs"],
 ];
 
@@ -119,6 +127,7 @@ function restoreFromJournal(journal, contextLabel) {
   // phase 0 — validate every backup BEFORE touching anything.
   const preFailures = [];
   for (const file of journal.files) {
+    if (!file.preexisting) continue; // new target: no backup to validate (its original state is "absent")
     try {
       if (sha256(readFileSync(file.backup)) !== file.originalSha256) {
         preFailures.push(`${file.target}: backup is corrupt (sha mismatch)`);
@@ -137,6 +146,13 @@ function restoreFromJournal(journal, contextLabel) {
       throw new Error(`injected restore failure (INSTALL_FAULT=${FAULT})`);
     }
     const destAbs = join(root, file.target);
+    if (!file.preexisting) {
+      // new target: its original state is ABSENT -> remove the newly-created file to restore it.
+      rmSync(destAbs, { force: true });
+      if (existsSync(destAbs)) throw new Error("could not remove the newly-created target to restore the original (absent) state");
+      console.error(`  restored ${file.target} (removed newly-created file)`);
+      return;
+    }
     atomicWrite(destAbs, readFileSync(file.backup));
     try { chmodSync(destAbs, file.originalMode); } catch { /* mode restore best effort (win32) */ }
     if (sha256(readFileSync(destAbs)) !== file.originalSha256) {
@@ -170,6 +186,10 @@ function restoreFromJournal(journal, contextLabel) {
   // phase 3 — the whole original set must verify before the journal may be dropped.
   const postFailures = [];
   for (const file of journal.files) {
+    if (!file.preexisting) {
+      if (existsSync(join(root, file.target))) postFailures.push(`${file.target}: newly-created target is still present after restore (original state was absent)`);
+      continue;
+    }
     try {
       if (sha256(readFileSync(join(root, file.target))) !== file.originalSha256) {
         postFailures.push(`${file.target}: final hash does not match the recorded original`);
@@ -243,11 +263,18 @@ console.log(`install-bundle: [2/5] journaling originals + backups under ${backup
 const journalFiles = [];
 for (const [, target] of FILES) {
   const abs = join(root, target);
-  const original = readFileSync(abs);
-  const stat = statSync(abs);
-  const backup = join(backupDir, basename(target));
-  atomicWrite(backup, original);
-  journalFiles.push({ target, backup, originalSha256: sha256(original), originalMode: stat.mode, installed: false });
+  // P3-I3-S3a-C4: a target may be BRAND NEW (the inner runner tools/full-gate-runner.mjs has no
+  // pre-existing active counterpart). A new target has no original bytes to back up; its "original
+  // state" is ABSENT, so on rollback it is REMOVED (not restored). preexisting:false records that.
+  if (existsSync(abs)) {
+    const original = readFileSync(abs);
+    const stat = statSync(abs);
+    const backup = join(backupDir, basename(target));
+    atomicWrite(backup, original);
+    journalFiles.push({ target, backup, preexisting: true, originalSha256: sha256(original), originalMode: stat.mode, installed: false });
+  } else {
+    journalFiles.push({ target, backup: null, preexisting: false, originalSha256: null, originalMode: null, installed: false });
+  }
 }
 const journal = { nonce, phase: "installing", backupDir, startedAt: new Date().toISOString(), files: journalFiles };
 writeJournal(journal); // durable point-of-no-partial: from here, any exit path restores from this journal
@@ -262,7 +289,7 @@ for (const signal of ["SIGINT", "SIGTERM"]) {
 
 // Step 3 — atomically install each proposed file over its active target (quality-gate FIRST).
 try {
-  console.log("install-bundle: [3/5] atomically installing 5 files (quality-gate first)...");
+  console.log(`install-bundle: [3/5] atomically installing ${FILES.length} files (quality-gate first)...`);
   for (let i = 0; i < FILES.length; i++) {
     const [src, target] = FILES[i];
     atomicWrite(join(root, target), readFileSync(join(proposedDir, src)));
