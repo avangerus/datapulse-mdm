@@ -30,13 +30,97 @@
 //        id; the tombstone's generation/finalized_at stay intact and no payload reappears.
 //
 // Exit 0 iff every group passes. Usage: node tools/delivery-ack-gc-barrier.mjs
-import { readFileSync, readdirSync } from "node:fs";
+import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, createHmac, randomUUID } from "node:crypto";
+import { pathToFileURL } from "node:url";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const MIG = join(ROOT, "database", "migrations");
+
+// =====================================================================
+// Runtime-proof completion receipt (mirrors tools/delivery-v0030-upgrade.mjs). The ACK<->GC barrier is
+// a MANDATORY proposed-bundle stage; a false green (the stage's child deleted / stubbed / reduced to
+// fewer checks while a source grep stays satisfied) is prevented by having the CHILD write an HMAC
+// receipt the parent independently verifies BEFORE recording its stage receipt, and by BINDING the
+// parent's stage receipt to this receipt's HMAC (the proof token). The receipt binds: a per-run
+// challenge + secret (freshness/authenticity), the ack/retention migration-oracle digest (a
+// coordinated tamper changes it), and the EXACT set of mandatory barrier checks executed (a gutted
+// probe cannot produce the mandatory set). Written ONLY after every mandatory check passed.
+// =====================================================================
+const BARRIER_RECEIPT_PROTOCOL = "datapulse-delivery-ack-gc-barrier/1";
+
+// sha256 over the EXACT bytes of the delivery ack/retention migrations this barrier exercises
+// (record_delivery_ack + reclaim_delivery_snapshots and their guards). A self-consistent tamper of
+// any of them changes the digest and reddens the gate; the value is also re-derived by quality-gate.
+export function barrierOracleDigest(root) {
+  const dir = join(root, "database", "migrations");
+  const files = readdirSync(dir).filter((f) => /^V00(28|29|30|31|32)__.*\.sql$/u.test(f)).sort();
+  const h = createHash("sha256");
+  for (const f of files) h.update(readFileSync(join(dir, f)));
+  return h.digest("hex");
+}
+
+// The COMPLETE set of check names this barrier MUST execute and pass — exactly this set, no more, no
+// fewer. Removing/renaming/adding a check makes the executed set differ from this frozen list; the
+// file itself is pre-tool-protected (bundle) and sha-pinned in quality-gate, so this list cannot be
+// silently shrunk alongside a removed check.
+const MANDATORY_CHECK_NAMES = [
+  "B1: no 40P01 in any session",
+  "B1: both queued waiters completed (no timeout, no starvation)",
+  "B1: the late ack landed and the janitor then reclaimed the eligible old generation",
+  "B1: the current generation kept its READY payload throughout",
+  "B1: both INSTALLED acks are recorded (current + late-old)",
+  "B2: no 40P01 in any session",
+  "B2: ACK wins -> the latest-INSTALLED generation stays READY with payload; janitor skips it",
+  "B3: no 40P01 in any session",
+  "B3: GC wins -> the late owned ack is ACCEPTED against the retained RECLAIMED tombstone",
+  "B3: a same-key idempotent retry converges to the SAME ack id (safe retry)",
+];
+
+function barrierReceiptMessage({ challenge, oracleDigest, executedNames, count }) {
+  return [BARRIER_RECEIPT_PROTOCOL, challenge, oracleDigest, executedNames.join(""), String(count)].join("\n");
+}
+
+// Caller-side verification. Returns { ok, reason, proof } — proof is the verified receipt's HMAC, the
+// token full-gate binds its "barrier" stage receipt to (a parent that skips the child cannot obtain it).
+export function verifyBarrierReceipt({ root, receiptPath, challenge, secret }) {
+  let receipt;
+  try { receipt = JSON.parse(readFileSync(receiptPath, "utf8")); }
+  catch (error) { return { ok: false, reason: `receipt unreadable at ${receiptPath} (${error.message}) — barrier did not run to completion` }; }
+  if (receipt.protocol !== BARRIER_RECEIPT_PROTOCOL) return { ok: false, reason: `receipt protocol mismatch (${receipt.protocol})` };
+  if (receipt.challenge !== challenge) return { ok: false, reason: "receipt challenge does not match this run's challenge" };
+  const oracleDigest = barrierOracleDigest(root);
+  if (receipt.oracleDigest !== oracleDigest) return { ok: false, reason: "receipt migration-oracle digest does not match the on-disk ack/retention migrations" };
+  const executed = Array.isArray(receipt.executedNames) ? [...receipt.executedNames].sort() : [];
+  const mandatory = [...MANDATORY_CHECK_NAMES].sort();
+  if (executed.length !== mandatory.length || executed.some((n, i) => n !== mandatory[i])) {
+    return { ok: false, reason: "receipt executed-check set is not exactly the mandatory set" };
+  }
+  if (receipt.count !== executed.length) return { ok: false, reason: "receipt count does not match its executed set" };
+  const expected = createHmac("sha256", secret)
+    .update(barrierReceiptMessage({ challenge, oracleDigest, executedNames: executed, count: receipt.count }))
+    .digest("hex");
+  if (typeof receipt.hmac !== "string" || receipt.hmac.length !== expected.length) return { ok: false, reason: "receipt hmac missing or malformed" };
+  let diff = 0;
+  for (let i = 0; i < expected.length; i++) diff |= expected.charCodeAt(i) ^ receipt.hmac.charCodeAt(i);
+  if (diff !== 0) return { ok: false, reason: "receipt hmac does not verify under this run's secret" };
+  return { ok: true, reason: "ok", proof: receipt.hmac };
+}
+
+function writeBarrierReceipt(checks) {
+  const passed = new Set(checks.filter((c) => c.pass).map((c) => c.name));
+  const executedNames = [...MANDATORY_CHECK_NAMES].filter((n) => passed.has(n)).sort();
+  const allPassed = checks.every((c) => c.pass) && executedNames.length === MANDATORY_CHECK_NAMES.length;
+  const rp = process.env.DELIVERY_BARRIER_RECEIPT_PATH, rc = process.env.DELIVERY_BARRIER_RECEIPT_CHALLENGE, rs = process.env.DELIVERY_BARRIER_RECEIPT_SECRET;
+  if (!allPassed || !rp || !rc || !rs) return null;
+  const oracleDigest = barrierOracleDigest(ROOT);
+  const count = executedNames.length;
+  const hmac = createHmac("sha256", rs).update(barrierReceiptMessage({ challenge: rc, oracleDigest, executedNames, count })).digest("hex");
+  writeFileSync(rp, JSON.stringify({ protocol: BARRIER_RECEIPT_PROTOCOL, challenge: rc, oracleDigest, executedNames, count, hmac }));
+  return rp;
+}
 const versions = JSON.parse(readFileSync(join(ROOT, "versions.json"), "utf8"));
 const IMG = `postgres:${versions.postgres}-alpine${versions.alpine}`;
 const TENANT = "11111111-1111-1111-1111-111111111111";
@@ -158,9 +242,12 @@ const noDeadlock = (label, ...sessions) => {
     bad.length === 0 ? "no session observed a deadlock" : `DEADLOCK: ${bad.map((s) => `${s.name}: ${s.all().split("\n").filter((l) => /deadlock|DETAIL|Process/.test(l)).join(" / ")}`).join(" ;; ")}`);
 };
 
+// Import-safe: the probe (which spins a throwaway postgres) runs ONLY when this file is the entry
+// point, so full-gate/quality-gate can import verifyBarrierReceipt/barrierOracleDigest cheaply.
+async function runBarrier() {
 let cn;
 try {
-  process.stdout.write(`[setup] throwaway ${IMG}; applying ${ALL.length} migrations V0001..V0031\n`);
+  process.stdout.write(`[setup] throwaway ${IMG}; applying ${ALL.length} migrations V0001..V0032\n`);
   cn = startDb();
   for (const f of ALL) apply(cn, f);
 
@@ -260,4 +347,16 @@ try {
 
 const passed = checks.filter((c) => c.pass).length;
 process.stdout.write(`\n${passed}/${checks.length} ACK<->GC deterministic-barrier checks passed\n`);
+if (passed === checks.length && checks.length > 0) {
+  // Every mandatory check passed: write the HMAC completion receipt the full-gate parent verifies
+  // AND binds its "barrier" stage receipt to (no-op when not driven by full-gate, i.e. no env receipt).
+  const rp = writeBarrierReceipt(checks);
+  if (rp) process.stdout.write(`[receipt] wrote ack-gc-barrier completion receipt (${MANDATORY_CHECK_NAMES.length} mandatory checks) to ${rp}\n`);
+}
 process.exit(passed === checks.length && checks.length > 0 ? 0 : 1);
+}
+
+// Run as a script; stay import-safe so full-gate/quality-gate can import verifyBarrierReceipt /
+// barrierOracleDigest without spinning a throwaway database.
+const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+if (isMain) runBarrier();
