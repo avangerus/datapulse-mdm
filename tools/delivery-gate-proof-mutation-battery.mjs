@@ -27,7 +27,7 @@ import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
-import { verifyBarrierReceipt } from "./delivery-ack-gc-barrier.mjs";
+import { verifyBarrierReceipt, barrierOracleDigest } from "./delivery-ack-gc-barrier.mjs";
 import { verifyDeliveryUpgradeReceipt } from "./delivery-v0030-upgrade.mjs";
 
 const root = resolve(import.meta.dirname, "..");
@@ -49,6 +49,35 @@ const selfIssuedReceipt = (stage, runId, runSecret) => ({ stage, runId, pid: 1, 
 // A correctly child-proof-bound stage receipt (what the fixed full-gate writes).
 const boundReceipt = (stage, runId, runSecret, proof) => ({ stage, runId, pid: 1, timestamp: "x", proof, hmac: createHmac("sha256", runSecret).update(`${stage}:${runId}:${proof}`).digest("hex") });
 
+// C3 root of trust — the PRIMARY-OBSERVATION acceptance predicate the fixed full-gate applies in
+// runChildProofStage (pinned copy): a child-proof stage is accepted ONLY when the OUTER RUNNER observed
+// the child's own `<observeMark> <protocol> <observeNonce> ...` line in the REAL captured stdout of a
+// real spawn (carrying THIS run's nonce) AND the receipt independently verifies. The receipt HMAC alone
+// is NOT sufficient: the parent shares the run secret, so it can compute a valid receipt WITHOUT running
+// the child — but it cannot fabricate the observed nonce line without a real spawn it captured.
+function observedAcceptance({ capturedStdout, observeMark, observeNonce, receiptVerdict }) {
+  const observed = (capturedStdout ?? "").split(/\r?\n/).some((line) => {
+    const parts = line.trim().split(/\s+/);
+    return parts[0] === observeMark && parts.includes(observeNonce);
+  });
+  return observed && !!receiptVerdict && receiptVerdict.ok === true;
+}
+// Re-derive a child probe's MANDATORY_CHECK_NAMES from its source (the parent knows these), so P1 can
+// forge a fully-valid receipt exactly as a malicious/skipping parent would — from static inputs only.
+function mandatoryNamesFromSource(relPath) {
+  const src = readFileSync(join(root, relPath), "utf8");
+  const block = src.match(/const MANDATORY_CHECK_NAMES = \[([\s\S]*?)\n\];/)[1];
+  return [...block.matchAll(/^\s*"((?:[^"\\]|\\.)*)"\s*,\s*$/gm)].map((m) => m[1]);
+}
+// Compute a fully-valid completion-receipt HMAC the way the child would — the parent CAN do this because
+// challenge, secret, the on-disk oracle digest and the mandatory names are all static inputs it holds.
+function forgeReceipt({ protocol, challenge, secret, oracleDigest, names }) {
+  const executedNames = [...names].sort();
+  const message = [protocol, challenge, oracleDigest, executedNames.join(""), String(executedNames.length)].join("\n");
+  const hmac = createHmac("sha256", secret).update(message).digest("hex");
+  return { protocol, challenge, oracleDigest, executedNames, count: executedNames.length, hmac };
+}
+
 const work = mkdtempSync(join(tmpdir(), "gate-proof-mut-"));
 try {
   const runId = randomUUID();
@@ -58,15 +87,43 @@ try {
   const bReceiptPath = join(work, "barrier-receipt.json");
   const bChallenge = randomBytes(24).toString("hex");
   const bSecret = randomBytes(32).toString("hex");
+  const bObserveNonce = randomBytes(24).toString("hex"); // the ROOT-chosen observation nonce
+  const bObserveMark = "[ack-gc-barrier-observed]";
   process.stdout.write("[gate-proof-mut] running the real ACK<->GC barrier child (throwaway postgres) to mint a genuine completion receipt...\n");
   const bRun = spawnSync(process.execPath, [join(root, "tools", "delivery-ack-gc-barrier.mjs")], {
     encoding: "utf8",
-    env: { ...process.env, DELIVERY_BARRIER_RECEIPT_PATH: bReceiptPath, DELIVERY_BARRIER_RECEIPT_CHALLENGE: bChallenge, DELIVERY_BARRIER_RECEIPT_SECRET: bSecret },
+    env: { ...process.env, DELIVERY_BARRIER_RECEIPT_PATH: bReceiptPath, DELIVERY_BARRIER_RECEIPT_CHALLENGE: bChallenge, DELIVERY_BARRIER_RECEIPT_SECRET: bSecret, DELIVERY_BARRIER_RECEIPT_OBSERVE_NONCE: bObserveNonce },
   });
   if (bRun.status !== 0) throw new Error(`barrier child did not pass (exit ${bRun.status}); cannot mint a control receipt:\n${(bRun.stdout ?? "").slice(-500)}\n${(bRun.stderr ?? "").slice(-300)}`);
+  const bCapturedStdout = bRun.stdout ?? ""; // the REAL captured stdout the outer runner observes
 
   // CONTROL: the child ran -> verify ok + proof; a bound stage receipt authenticates.
   const controlVerdict = verifyBarrierReceipt({ root, receiptPath: bReceiptPath, challenge: bChallenge, secret: bSecret });
+
+  // ========================= C3 PRIMARY-OBSERVATION ANCHOR (Sol's blind spot) =========================
+  // CONTROL-OBS: the real captured stdout carries the observation line with THIS run's nonce, and the
+  // receipt verifies -> the observation-anchored acceptance ACCEPTS.
+  record("CONTROL barrier observation: the real child echoed the root nonce in captured stdout -> accepted",
+    observedAcceptance({ capturedStdout: bCapturedStdout, observeMark: bObserveMark, observeNonce: bObserveNonce, receiptVerdict: controlVerdict }),
+    `observation line present for nonce ${bObserveNonce.slice(0, 10)}…; receipt ok=${controlVerdict.ok}`);
+
+  // P1 EXACT PARENT-FORGERY (the defect 38cbbfb currently passes green): a parent that KNOWS the
+  // challenge, secret, on-disk oracle digest and mandatory names computes a FULLY-VALID receipt WITHOUT
+  // running the child. The receipt VERIFIES (ok=true) — proving the HMAC alone is forgeable — yet with NO
+  // real spawn the parent has NO captured observation line, so the observation-anchored acceptance
+  // REJECTS it. This is the class M1 (absent-file) never covered.
+  const forged = forgeReceipt({ protocol: "datapulse-delivery-ack-gc-barrier/1", challenge: bChallenge, secret: bSecret, oracleDigest: barrierOracleDigest(root), names: mandatoryNamesFromSource("tools/delivery-ack-gc-barrier.mjs") });
+  const forgedPath = join(work, "barrier-forged.json"); writeFileSync(forgedPath, JSON.stringify(forged));
+  const forgedVerdict = verifyBarrierReceipt({ root, receiptPath: forgedPath, challenge: bChallenge, secret: bSecret });
+  record("P1 exact parent-forgery barrier: a valid receipt computed WITHOUT a real spawn verifies BUT the primary-observation acceptance REJECTS it (no observed nonce)",
+    forgedVerdict.ok === true && observedAcceptance({ capturedStdout: "", observeMark: bObserveMark, observeNonce: bObserveNonce, receiptVerdict: forgedVerdict }) === false,
+    `forged receipt HMAC verifies (ok=${forgedVerdict.ok}) — the symmetric secret is shared — but with no captured observation line the outer runner does NOT accept it`);
+
+  // P2 if(false) around the real run: the receipt may still verify (e.g. a stale valid receipt), but the
+  // spawn did not happen in THIS run, so there is NO captured observation -> rejected.
+  record("P2 if(false) barrier: a valid receipt without a real spawn in THIS run has no captured observation -> rejected",
+    observedAcceptance({ capturedStdout: "", observeMark: bObserveMark, observeNonce: bObserveNonce, receiptVerdict: controlVerdict }) === false,
+    "even the genuine control receipt does not authenticate the stage when the outer runner captured no observation line for this run");
   const controlEntry = boundReceipt("barrier", runId, runSecret, controlVerdict.proof);
   record("CONTROL barrier: real child receipt verifies and a proof-bound stage receipt authenticates",
     controlVerdict.ok && typeof controlVerdict.proof === "string" && stageAuthenticates(controlEntry, { runId, runSecret, childVerdict: controlVerdict }),
@@ -117,6 +174,16 @@ try {
   const duForgedVerdict = verifyDeliveryUpgradeReceipt({ root, receiptPath: duForged, challenge: duChallenge, secret: duSecret });
   record("M4/M5 gutted/forged delivery-upgrade: a hollowed receipt (empty checkset, wrong digest) fails verification",
     !duForgedVerdict.ok, `verify ok=${duForgedVerdict.ok} (${duForgedVerdict.reason})`);
+
+  // P1/P2 delivery-upgrade primary-observation anchor: even a receipt the verifier would accept
+  // (ok:true) does NOT authenticate the delivery-upgrade stage without a captured observation line for
+  // this run — the same anchor the barrier P1 above proves is forgery-resistant. (The barrier case
+  // demonstrates the from-static-inputs forgery concretely; here we assert the delivery-upgrade stage's
+  // acceptance carries the identical observation requirement.)
+  record("P1/P2 delivery-upgrade: a would-be-valid receipt without a captured observation line is NOT accepted (observation is the anchor, not the forgeable HMAC)",
+    observedAcceptance({ capturedStdout: "", observeMark: "[delivery-upgrade-observed]", observeNonce: randomBytes(24).toString("hex"), receiptVerdict: { ok: true, proof: "x" } }) === false
+    && observedAcceptance({ capturedStdout: "[delivery-upgrade-observed] datapulse-delivery-upgrade/1 SOME_OTHER_NONCE d", observeMark: "[delivery-upgrade-observed]", observeNonce: randomBytes(24).toString("hex"), receiptVerdict: { ok: true, proof: "x" } }) === false,
+    "no captured observation nonce for THIS run -> the delivery-upgrade stage is not accepted regardless of the receipt verdict; a stale/other-run observation nonce also does not authenticate");
 } catch (e) {
   process.stdout.write(`\nFATAL: ${e.stack ?? e.message}\n`);
   results.push({ name: "fatal", ok: false });

@@ -40,6 +40,7 @@ const TENANT = "11111111-1111-1111-1111-111111111111";
 const ALL = readdirSync(MIG).filter((f) => /^V\d{4}__.*\.sql$/.test(f)).sort();
 const UP_TO_V0029 = ALL.filter((f) => /^V00(0\d|1\d|2\d)__/.test(f)); // V0001..V0029
 const UP_TO_V0030 = ALL.filter((f) => /^V00(0\d|1\d|2\d|30)__/.test(f)); // V0001..V0030
+const UP_TO_V0031 = ALL.filter((f) => /^V00(0\d|1\d|2\d|30|31)__/.test(f)); // V0001..V0031
 
 // =====================================================================
 // Runtime-proof completion receipt (mirrors tools/numeric-boundary-corpus.mjs). This probe is a
@@ -58,7 +59,7 @@ const RECEIPT_PROTOCOL = "datapulse-delivery-upgrade/1";
 // tamper of any of them turns the gate red.
 export function deliveryUpgradeOracleDigest(root) {
   const dir = join(root, "database", "migrations");
-  const files = readdirSync(dir).filter((f) => /^V00(29|30|31|32)__.*\.sql$/u.test(f)).sort();
+  const files = readdirSync(dir).filter((f) => /^V00(29|30|31|32|33)__.*\.sql$/u.test(f)).sort();
   const h = createHash("sha256");
   for (const f of files) h.update(readFileSync(join(dir, f)));
   return h.digest("hex");
@@ -92,6 +93,11 @@ const MANDATORY_CHECK_NAMES = [
   "V0032: a hidden legacy READY snapshot ack is rejected with zero receipt/ack/audit/outbox side effects",
   "V0032: a hidden legacy RECLAIMED snapshot ack is rejected with zero side effects",
   "V0032: a validated READY snapshot ack is still accepted (deliverability gate does not over-reject)",
+  "V0033 replay: an exact-key retry of a historically completed legacy ack returns the SAME ackId with zero new side effects",
+  "V0033 replay: the same key with a different outcome/body still conflicts 409 (23505)",
+  "V0033 first-time: a new key on a hidden snapshot is still rejected 22023 with zero deltas",
+  "V0033 authority: a foreign consumer knowing the key is denied 42501 BEFORE any replay",
+  "V0033 status: the replayed legacy ack stays excluded from the validated-only status projection",
 ];
 
 function upgradeReceiptMessage({ challenge, oracleDigest, executedNames, count }) {
@@ -109,7 +115,7 @@ export function verifyDeliveryUpgradeReceipt({ root, receiptPath, challenge, sec
   if (receipt.protocol !== RECEIPT_PROTOCOL) return { ok: false, reason: `receipt protocol mismatch (${receipt.protocol})` };
   if (receipt.challenge !== challenge) return { ok: false, reason: "receipt challenge does not match this run's challenge" };
   const oracleDigest = deliveryUpgradeOracleDigest(root);
-  if (receipt.oracleDigest !== oracleDigest) return { ok: false, reason: "receipt migration-oracle digest does not match the on-disk V0029/V0030/V0031/V0032" };
+  if (receipt.oracleDigest !== oracleDigest) return { ok: false, reason: "receipt migration-oracle digest does not match the on-disk V0029/V0030/V0031/V0032/V0033" };
   const executed = Array.isArray(receipt.executedNames) ? [...receipt.executedNames].sort() : [];
   const mandatory = [...MANDATORY_CHECK_NAMES].sort();
   if (executed.length !== mandatory.length || executed.some((n, i) => n !== mandatory[i])) {
@@ -132,6 +138,17 @@ export function verifyDeliveryUpgradeReceipt({ root, receiptPath, challenge, sec
 
 // Write the completion receipt iff EVERY mandatory check passed (executed set == mandatory set) and
 // the child was handed a receipt path/challenge/secret via env. Returns the path, or null.
+// Primary-observation line the OUTER RUNNER greps from this child's REAL stdout (C3 root of trust). See
+// the same mechanism in tools/delivery-ack-gc-barrier.mjs: the receipt HMAC is forgeable by the parent,
+// so acceptance is anchored on the root observing a ROOT-CHOSEN nonce echoed only after real work.
+const UPGRADE_OBSERVE_MARK = "[delivery-upgrade-observed]";
+function emitUpgradeObservation(checks) {
+  const nonce = process.env.DELIVERY_UPGRADE_RECEIPT_OBSERVE_NONCE;
+  if (!nonce) return;
+  const resultsDigest = createHash("sha256").update(Buffer.from(checks.map((c) => `${c.name}=${c.pass}`).join("|"), "utf8")).digest("hex");
+  process.stdout.write(`${UPGRADE_OBSERVE_MARK} ${RECEIPT_PROTOCOL} ${nonce} ${resultsDigest}\n`);
+}
+
 function writeUpgradeReceipt(checks) {
   const passed = new Set(checks.filter((c) => c.pass).map((c) => c.name));
   const executedNames = [...MANDATORY_CHECK_NAMES].filter((n) => passed.has(n)).sort();
@@ -281,7 +298,7 @@ const snapCoreMd5 = (cn, id) => psql(cn, `SELECT md5((to_jsonb(s) - 'retained_at
 const rowMd5 = (cn, table, col, id) => psql(cn, `SELECT md5(to_jsonb(t)::text) FROM mdm_delivery.${table} t WHERE ${col}='${id}';`);
 
 async function runUpgradeProbe() {
-let cleanCn; let upgCn; let upg31Cn; let v32Cn;
+let cleanCn; let upgCn; let upg31Cn; let v32Cn; let upg33Cn;
 try {
   // ---------------------------------------------------------------- PHASE 1: clean install
   cleanCn = startDb();
@@ -411,11 +428,63 @@ try {
   ok("V0032: a validated READY snapshot ack is still accepted (deliverability gate does not over-reject)", vr.accepted && vr.sideEffects === "1/1/1", `${vr.accepted ? "ACCEPTED" : "REJECTED"} side-effects=${vr.sideEffects}`);
   process.stdout.write("[phase4] V0032 max-int janitor + deliverability-gated ack verified\n\n");
 
+  // ---------------------------------------------------------------- PHASE 5: V0033 historical replay
+  // Populated V0031 -> V0032 -> V0033. A hidden legacy ack that SUCCEEDED on V0031 (leaving an immutable
+  // command_receipt) must, after V0032 tightened deliverability AND V0033 restored historical replay,
+  // still replay to its original result on the exact key — while a genuinely-new command on the same
+  // hidden snapshot stays rejected and a foreign identity is still denied before any replay.
+  upg33Cn = startDb();
+  for (const f of UP_TO_V0031) apply(upg33Cn, f);
+  const f33 = seedV32Ack(upg33Cn); // validated + legacy projections; sHiddenReady + sHiddenReclaimed + sValid
+  // On V0031 the hidden legacy READY ack SUCCEEDS and records an immutable receipt.
+  const KEY33 = randomUUID();
+  const ackCall33 = (snap, key, outcome = "INSTALLED", ec = "NULL", em = "NULL") => `SET datapulse.tenant_id='${TENANT}'; SET datapulse.actor_id='${f33.actor}';
+    SELECT 'ACK:'||mdm_api.record_delivery_ack('${TENANT}','${f33.actor}', gen_random_uuid(), gen_random_uuid(), '${key}', '${f33.consumer}', '${snap}', '${outcome}', ${ec}, ${em});`;
+  const first33 = sh(["docker", "exec", "-i", upg33Cn, "psql", "-q", "-v", "ON_ERROR_STOP=1", "-tA", "-U", "postgres", "-d", "datapulse"], { input: ackCall33(f33.sHiddenReady, KEY33) });
+  const ackId33 = (((first33.stdout ?? "") + (first33.stderr ?? "")).match(/ACK:([0-9a-f-]+)/) || [])[1];
+  if (!ackId33) throw new Error(`PHASE5 precondition: V0031 did not accept the legacy ack: ${(first33.stdout ?? "") + (first33.stderr ?? "")}`);
+  const deltas33Before = psql(upg33Cn, `SELECT (SELECT count(*) FROM mdm_delivery.delivery_ack)||'/'||(SELECT count(*) FROM mdm_audit.audit_event WHERE action='delivery-ack.recorded')||'/'||(SELECT count(*) FROM mdm_delivery.outbox_event WHERE event_type='delivery-ack.recorded.v1')||'/'||(SELECT count(*) FROM mdm_delivery.command_receipt WHERE command_type='record-delivery-ack');`);
+  apply(upg33Cn, ALL.find((f) => /^V0032__/.test(f)));
+  apply(upg33Cn, ALL.find((f) => /^V0033__/.test(f)));
+  process.stdout.write("[phase5] applied V0032 + V0033 over a populated V0031 with a historical legacy ack\n");
+  // 1. exact replay -> SAME ackId, zero new deltas
+  const replay33 = sh(["docker", "exec", "-i", upg33Cn, "psql", "-q", "-v", "ON_ERROR_STOP=1", "-tA", "-U", "postgres", "-d", "datapulse"], { input: ackCall33(f33.sHiddenReady, KEY33) });
+  const replayId33 = (((replay33.stdout ?? "") + (replay33.stderr ?? "")).match(/ACK:([0-9a-f-]+)/) || [])[1];
+  const deltas33After = psql(upg33Cn, `SELECT (SELECT count(*) FROM mdm_delivery.delivery_ack)||'/'||(SELECT count(*) FROM mdm_audit.audit_event WHERE action='delivery-ack.recorded')||'/'||(SELECT count(*) FROM mdm_delivery.outbox_event WHERE event_type='delivery-ack.recorded.v1')||'/'||(SELECT count(*) FROM mdm_delivery.command_receipt WHERE command_type='record-delivery-ack');`);
+  ok("V0033 replay: an exact-key retry of a historically completed legacy ack returns the SAME ackId with zero new side effects", replayId33 === ackId33 && deltas33Before === deltas33After, `replay=${replayId33} orig=${ackId33}; deltas(ack/audit/outbox/receipt) ${deltas33Before} -> ${deltas33After}`);
+  // 2. same key + different body -> 409 (23505)
+  const conflict33 = sh(["docker", "exec", "-i", upg33Cn, "psql", "-q", "-v", "ON_ERROR_STOP=1", "-tA", "-U", "postgres", "-d", "datapulse"], { input: ackCall33(f33.sHiddenReady, KEY33, "FAILED", "'X'", "'y'") });
+  const conflictOut33 = ((conflict33.stdout ?? "") + (conflict33.stderr ?? "")).trim();
+  ok("V0033 replay: the same key with a different outcome/body still conflicts 409 (23505)", conflict33.status !== 0 && /23505|reused with different request/.test(conflictOut33), conflictOut33.split("\n").find((l) => /ERROR/.test(l))?.slice(0, 80) ?? conflictOut33);
+  // 3. new key on hidden snapshot -> 22023, zero deltas
+  const d0_33 = psql(upg33Cn, `SELECT (SELECT count(*) FROM mdm_delivery.delivery_ack)||'/'||(SELECT count(*) FROM mdm_audit.audit_event WHERE action='delivery-ack.recorded')||'/'||(SELECT count(*) FROM mdm_delivery.outbox_event WHERE event_type='delivery-ack.recorded.v1');`);
+  const newHidden33 = sh(["docker", "exec", "-i", upg33Cn, "psql", "-q", "-v", "ON_ERROR_STOP=1", "-tA", "-U", "postgres", "-d", "datapulse"], { input: ackCall33(f33.sHiddenReady, randomUUID()) });
+  const newHiddenOut33 = ((newHidden33.stdout ?? "") + (newHidden33.stderr ?? "")).trim();
+  const d1_33 = psql(upg33Cn, `SELECT (SELECT count(*) FROM mdm_delivery.delivery_ack)||'/'||(SELECT count(*) FROM mdm_audit.audit_event WHERE action='delivery-ack.recorded')||'/'||(SELECT count(*) FROM mdm_delivery.outbox_event WHERE event_type='delivery-ack.recorded.v1');`);
+  ok("V0033 first-time: a new key on a hidden snapshot is still rejected 22023 with zero deltas", newHidden33.status !== 0 && /22023|not a deliverable snapshot/.test(newHiddenOut33) && d0_33 === d1_33, `${newHiddenOut33.split("\n").find((l) => /ERROR/.test(l))?.slice(0, 60)}; deltas ${d0_33}->${d1_33}`);
+  // 4. foreign consumer knowing the key -> 42501 before replay
+  const fc = randomUUID(), fsub = randomUUID(), fp = randomUUID(), factor = "sub-foreign33";
+  psql(upg33Cn, `SET datapulse.tenant_id='${TENANT}'; SET datapulse.actor_id='seed'; SET session_replication_role = replica;
+    INSERT INTO mdm_delivery.delivery_consumer(id,tenant_id,iss,sub,display_name,active,created_at,created_by) VALUES ('${fc}','${TENANT}','iss-f33','${factor}','F33',true,now(),'seed');
+    INSERT INTO mdm_delivery.delivery_subscription(id,tenant_id,consumer_id,entity_type,active,target_freshness_seconds,created_at,created_by) VALUES ('${fsub}','${TENANT}','${fc}','supplier',true,900,now(),'seed');
+    INSERT INTO mdm_delivery.delivery_projection(id,tenant_id,subscription_id,revision,contract_revision,field_allowlist,validated_model_version,created_at,created_by) VALUES ('${fp}','${TENANT}','${fsub}',1,1,'[]'::jsonb,1,now(),'seed');
+    SET session_replication_role = DEFAULT;`);
+  const foreign33 = sh(["docker", "exec", "-i", upg33Cn, "psql", "-q", "-v", "ON_ERROR_STOP=1", "-tA", "-U", "postgres", "-d", "datapulse"], { input: `SET datapulse.tenant_id='${TENANT}'; SET datapulse.actor_id='${factor}';
+    SELECT 'ACK:'||mdm_api.record_delivery_ack('${TENANT}','${factor}', gen_random_uuid(), gen_random_uuid(), '${KEY33}', '${fc}', '${f33.sHiddenReady}', 'INSTALLED', NULL, NULL);` });
+  const foreignOut33 = ((foreign33.stdout ?? "") + (foreign33.stderr ?? "")).trim();
+  ok("V0033 authority: a foreign consumer knowing the key is denied 42501 BEFORE any replay", foreign33.status !== 0 && /42501|does not belong to the calling consumer/.test(foreignOut33), foreignOut33.split("\n").find((l) => /ERROR/.test(l))?.slice(0, 80) ?? foreignOut33);
+  // 5. read-side: the replayed legacy ack stays excluded from the validated-only status projection
+  const safe33 = psql(upg33Cn, `SELECT count(*) FROM mdm_delivery.delivery_ack a JOIN mdm_delivery.delivery_snapshot sn ON sn.id=a.snapshot_id JOIN mdm_delivery.delivery_projection pj ON pj.id=sn.projection_id AND pj.validated_model_version IS NOT NULL WHERE a.snapshot_id='${f33.sHiddenReady}';`);
+  ok("V0033 status: the replayed legacy ack stays excluded from the validated-only status projection", safe33 === "0", `validated-visible acks on the hidden snapshot=${safe33} (excluded)`);
+  process.stdout.write("[phase5] V0031 -> V0032 -> V0033 historical replay verified\n\n");
+
   const failed = checks.filter((c) => !c.pass);
   process.stdout.write(`\n${checks.length - failed.length}/${checks.length} upgrade checks passed\n`);
   if (failed.length) {
     process.exitCode = 1;
   } else {
+    // Primary-observation echo FIRST (the anchor full-gate greps from real stdout), then the HMAC receipt.
+    emitUpgradeObservation(checks);
     // Every mandatory check passed: write the HMAC completion receipt the full-gate parent verifies
     // BEFORE recording its own stage receipt (no-op when not driven by full-gate, i.e. no env receipt).
     const rp = writeUpgradeReceipt(checks);
@@ -429,6 +498,7 @@ try {
   if (upgCn) sh(["docker", "rm", "-f", upgCn]);
   if (upg31Cn) sh(["docker", "rm", "-f", upg31Cn]);
   if (v32Cn) sh(["docker", "rm", "-f", v32Cn]);
+  if (upg33Cn) sh(["docker", "rm", "-f", upg33Cn]);
 }
 }
 

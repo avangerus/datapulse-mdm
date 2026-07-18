@@ -591,6 +591,65 @@ original-набора перед удалением журнала и печат
   ручная правка CI: шаг `node tools/delivery-v0030-upgrade.mjs` в job `probes` рядом с
   `node tools/upgrade-probe.mjs`.
 
+### P3-I3-S3a-C3 — честный root of trust child-proof + concurrent ACK-recovery mandatory-проводка
+
+Независимая приёмка 38cbbfb выявила: child-proof **самоподписывается родителем**. `full-gate` сам
+генерирует run-secret и run-challenge и передаёт их ребёнку; migration-oracle digest — чистая функция
+файлов, `MANDATORY_CHECK_NAMES` — читаемая константа. Для симметричного HMAC verify-capability ≡
+forge-capability: родитель вычисляет валидную расписку по формуле самого ребёнка и пишет её БЕЗ запуска
+ребёнка — `verifyBarrierReceipt`/`verifyDeliveryUpgradeReceipt` возвращают `ok:true`. Расписка — не
+якорь; якорь — **первичное наблюдение** внешнего frozen-runner'а над реальным spawn'ом.
+
+**full-gate.mjs:**
+1. Новый `runTrackedCapture` захватывает РЕАЛЬНЫЙ stdout ребёнка (не `stdio:"inherit"`). Общий
+   `runChildProofStage(stage, probe, receipt, verify, env)` — единая OBSERVED-приёмка child-proof стадий:
+   (a) захватывает реальный stdout; (b) требует строку первичного наблюдения ребёнка
+   `<observeMark> <protocol> <observeNonce> <resultsDigest>` с nonce ЭТОГО прогона, который ребёнок печатает
+   ТОЛЬКО после всех реальных проверок на живой throwaway-БД; (c) независимо верифицирует child-расписку;
+   (d) пишет stage-расписку, ПРИВЯЗАННУЮ к proof. Расписка, вычисленная без реального spawn'а, не имеет
+   наблюдаемой nonce-строки → стадия не принимается. `deliveryUpgradeReceipt`/`barrierReceipt`/
+   новый `ackRecoveryReceipt` несут `observeNonce`/`observeMark`.
+2. Новая ОБЯЗАТЕЛЬНАЯ стадия `stageAckRecovery()` (`5e/7 ack-recovery`) прогоняет
+   `tools/delivery-ack-recovery-barrier.mjs` тем же OBSERVED-паттерном — детерминированная (pg_locks,
+   без sleep) двухпроцессная проба durable pending-ack конкурентности reference consumer'а (только один
+   install выигрывает на meta-lock, второй не перезаписывает; insert-only pending; compare-and-delete
+   clear; durable same-key recovery через процессы).
+
+**quality-gate.mjs:**
+3. `gateChildProofObservation` (`CHILD_PROOF_OBSERVATION`): доказывает, что `runChildProofStage`
+   несёт OBSERVED-дисциплину (captured stdout + требование observeNonce + verify + bound appendReceipt),
+   а `runTrackedCapture` реально захватывает байты. Снятие наблюдения → красный.
+4. `gateAckRecoveryWired` (`ACK_RECOVERY`) + `"ack-recovery"` в `MANDATORY_STAGE_NAMES`/`CHILD_PROOF_STAGES`;
+   sha-пин `ACK_RECOVERY_PROBE_SHA256`. Общий `checkChildProofStage` требует ИМЕННО observed-вызов
+   `runChildProofStage(<stage>, <probe>, <receiptVar>, <verifier>, childProofEnv(<receiptVar>, <envPrefix>, …))`
+   с observeNonce/observeMark в конфиге — unobserved spawn / саморасписка / gutted-проба краснеют.
+   `BARRIER_PROBE_SHA256`/`DELIVERY_UPGRADE_PROBE_SHA256` перепинены (оба файла получили observe-строку +
+   digest покрыл V0033).
+5. `gateChildProofForgeryEvidence` (`FORGERY_EVIDENCE`): committed `tools/delivery-gate-proof-mutation-battery.mjs`
+   должен существовать, быть sha-пиннутым и содержать ТОЧНУЮ parent-forgery P1 (валидная расписка из
+   статических входов БЕЗ запуска ребёнка верифицируется, но primary-observation приёмка её ОТКЛОНЯЕТ) —
+   закрывает слепое пятно батареи, где `M1` тестировал лишь ОТСУТСТВУЮЩИЙ файл.
+
+**pre-tool.mjs:** `tools/delivery-ack-recovery-barrier.mjs` и `tools/delivery-gate-proof-mutation-battery.mjs`
+добавлены в `PROTECTED_PATHS`, `PROTECTED_NAME_PATTERN` и Bash-allowlist (канонические exec-формы).
+
+**Два независимых класса (Sol §3):** (a) изменение child/quality-stage → runtime RED через первичное
+наблюдение (нет наблюдаемой nonce-строки реального прогона); (b) изменение самого outer root
+(`full-gate`/`quality-gate`/`pre-tool`, установка на не-reviewed коммите) → verify-bundle MANIFEST /
+reviewed-HEAD-sha / sha-пин / поведенческий HOOK_INTEGRITY / INSTALL_JOURNAL RED ДО запуска. **Остаточная
+граница (Sol §6):** никакой in-repo HMAC/freeze не якорь — кто пишет репозиторий, пишет и секрет/пины;
+истинный якорь внешний: reviewed-commit + pinned bundle + человек и enforcement вне рабочей копии.
+
+**Blocker B (V0033):** `record_delivery_ack` (append-only V0033) после authority и ДО deliverability-гейта
+воспроизводит committed idempotent replay из immutable `command_receipt` (исходный resultId, ноль новых
+side effects); другой hash того же key → 409; отсутствие receipt → актуальная deliverability policy;
+lock-order SNAP<IDEM<GOLD сохранён (pre-read без advisory-lock). Оракул `delivery-v0030-upgrade.mjs` PHASE 5
+доказывает populated V0031→V0032→V0033.
+
+**Blocker A (reference consumer):** решение об отсутствии pending принимается ВНУТРИ install-транзакции
+после meta FOR UPDATE (pending-guard 55000), pending — insert-only (не ON CONFLICT UPDATE), clear —
+compare-and-delete по key+snapshot+subscription+body.
+
 **Проверка ЭТОЙ ревизии bundle (до коммита):** синтаксис всех правленых `.mjs` (`node --check`);
 поведенческая проверка предложенного `pre-tool.mjs` живыми PreToolUse-payload'ами (deny
 Edit/Write/Bash-write обоих новых замороженных файлов, allow их канонических exec-форм, allow

@@ -100,6 +100,7 @@ import { dirname, extname, join, relative, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { verifyDeliveryUpgradeReceipt } from "./delivery-v0030-upgrade.mjs";
 import { verifyBarrierReceipt } from "./delivery-ack-gc-barrier.mjs";
+import { verifyAckRecoveryReceipt } from "./delivery-ack-recovery-barrier.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 const failures = [];
@@ -421,6 +422,7 @@ function gateHookIntegrity() {
     "tools/quality-gate.mjs", "tools/full-gate.mjs", "tools/render-contracts.mjs", "tools/migration-checksum.mjs",
     "tools/e2e-phase1.mjs", "tools/probe-runner.mjs", "tools/probe-concurrency.mjs", "tools/upgrade-probe.mjs",
     "tools/delivery-v0030-upgrade.mjs", "tools/delivery-reference-consumer.mjs", "tools/delivery-ack-gc-barrier.mjs",
+    "tools/delivery-ack-recovery-barrier.mjs", "tools/delivery-gate-proof-mutation-battery.mjs",
     "tools/numeric-boundary-corpus.mjs", "tools/numeric-golden-vectors.json",
     "tools/probes-v14.sql", "tools/probes-v15.sql", "tools/probes-v16.sql",
     "database/verify-invariants.sql", ".github/workflows/quality-gates.yml",
@@ -489,7 +491,7 @@ function spawnsAsSubprocess(source, filename) {
 // probe (tools/delivery-v0030-upgrade.mjs; clean V0001..V0030 install + populated V0029 -> V0030 upgrade with
 // backfill byte-identity, end-to-end reclaim tombstone and child-delete guard), recorded by full-gate's
 // stageDeliveryUpgrade() with the same HMAC receipt discipline as "upgrade".
-const MANDATORY_STAGE_NAMES = ["probes", "probe-concurrency", "upgrade", "delivery-upgrade", "barrier", "e2e", "numeric-corpus"];
+const MANDATORY_STAGE_NAMES = ["probes", "probe-concurrency", "upgrade", "delivery-upgrade", "barrier", "ack-recovery", "e2e", "numeric-corpus"];
 const receiptsPathForRun = (runId) => join(tmpdir(), `datapulse-full-gate-receipts-${runId}.json`);
 
 // P3-I3-S3a-C2: child-proof stages. Their stage receipt is not self-attestable — it must be CAUSALLY
@@ -501,6 +503,7 @@ const receiptsPathForRun = (runId) => join(tmpdir(), `datapulse-full-gate-receip
 const CHILD_PROOF_STAGES = {
   "delivery-upgrade": { verify: verifyDeliveryUpgradeReceipt, env: "DELIVERY_UPGRADE_RECEIPT" },
   "barrier": { verify: verifyBarrierReceipt, env: "DELIVERY_BARRIER_RECEIPT" },
+  "ack-recovery": { verify: verifyAckRecoveryReceipt, env: "DELIVERY_ACK_RECOVERY_RECEIPT" },
 };
 
 function gateMandatoryStagesPresent() {
@@ -514,7 +517,13 @@ function gateMandatoryStagesPresent() {
   // only to the numeric-corpus wiring and the pre-tool protection markers (gateNumericBoundaryWired /
   // gateHookIntegrity), where a commented mention would otherwise be a genuine false PASS.
   const fullGate = read("tools/full-gate.mjs");
-  const requiredSpawnTargets = ["tools/e2e-phase1.mjs", "tools/probe-runner.mjs", "tools/probe-concurrency.mjs", "tools/upgrade-probe.mjs", "tools/delivery-v0030-upgrade.mjs", "tools/delivery-ack-gc-barrier.mjs"];
+  // The delivery child-proof probes (delivery-v0030-upgrade / delivery-ack-gc-barrier /
+  // delivery-ack-recovery-barrier) are NOT listed here: they are spawned through the shared, OBSERVED
+  // runChildProofStage() wrapper and enforced far more strongly by gateDeliveryUpgradeWired /
+  // gateBarrierWired / gateAckRecoveryWired (exact observed call + sha-pin + observeNonce anchor) and by
+  // gateChildProofObservation (the wrapper's capture+observation discipline). Listing them in this generic
+  // subprocess-token tripwire would be weaker, not stronger.
+  const requiredSpawnTargets = ["tools/e2e-phase1.mjs", "tools/probe-runner.mjs", "tools/probe-concurrency.mjs", "tools/upgrade-probe.mjs"];
   for (const target of requiredSpawnTargets) {
     const filename = target.split("/").pop();
     if (!spawnsAsSubprocess(fullGate, filename)) {
@@ -660,81 +669,92 @@ function gateNumericBoundaryWired() {
 // check runs on the COMMENT-STRIPPED source, so a commented / stubbed / descriptive mention cannot satisfy
 // it, and the probe file itself is sha-pinned so a gutted probe (fewer mandatory checks, weakened
 // migration-oracle digest, hollowed receipt logic) turns this red regardless of internal self-consistency.
-const DELIVERY_UPGRADE_PROBE_SHA256 = "3b07b102903c57117b30cec22a5bc1981dd465bd909a81c52e22c73ba18f149c";
+// P3-I3-S3a-C3 (root of trust): each child-proof probe file is sha-pinned so a gutted/stubbed probe
+// (fewer mandatory checks, weakened oracle digest, hollowed receipt/observation) reddens regardless of
+// internal self-consistency; the frozen full-gate spawns only these pinned bytes.
+const DELIVERY_UPGRADE_PROBE_SHA256 = "edd1b5907676dd34e2c6766a3104b8a0377a870801368ffbac387ba2e8b089af";
+const BARRIER_PROBE_SHA256 = "7f81233c9b563f6596e0b09b8e94c11815b15a0eab31a4f4d4f27e1752e44a06";
+const ACK_RECOVERY_PROBE_SHA256 = "a1cc9cee4bea076a71be3c96af57f20ed602eb4f68f7cd0cb925129480d0fe45";
+const GATE_PROOF_BATTERY_SHA256 = "a80ac5148ce1ed59ca2002a9eb110046f6fe043f3621877a0509b405a9dcfa1e";
 
-function gateDeliveryUpgradeWired() {
-  const probe = "tools/delivery-v0030-upgrade.mjs";
-  if (!existsSync(join(root, probe))) {
-    fail("DELIVERY_UPGRADE", `${probe} is missing`);
-  } else {
-    const actual = createHash("sha256").update(readFileSync(join(root, probe))).digest("hex");
-    if (actual !== DELIVERY_UPGRADE_PROBE_SHA256) {
-      fail("DELIVERY_UPGRADE", `${probe} does not match the pinned probe sha256 (expected ${DELIVERY_UPGRADE_PROBE_SHA256}, got ${actual}) — the delivery-upgrade probe (its mandatory check set / migration-oracle digest / receipt logic) was tampered`);
-    }
-  }
-  // Strip comments so a commented-out call or a descriptive "spawn" comment cannot satisfy any tripwire below.
+// P3-I3-S3a-C3: the honest root of trust for a child-proof stage is the OUTER RUNNER's PRIMARY
+// OBSERVATION of a real spawn — NOT a symmetric-MAC receipt the parent could compute from static
+// inputs it already holds. This one-time check proves full-gate's shared runChildProofStage() carries
+// that observation discipline: it (a) captures the child's real stdout (runTrackedCapture), (b) requires
+// the child's own observation line carrying THIS run's observeNonce before proceeding, (c) independently
+// verifies the child receipt, and (d) records the stage receipt BOUND to the verified proof. Removing
+// the observation requirement or reverting to an uncaptured spawn reddens here. Runs on comment-stripped
+// source so a descriptive mention cannot satisfy it.
+function gateChildProofObservation() {
   const fullGate = stripComments(read("tools/full-gate.mjs"));
-  // (1) full-gate must IMPORT the child's receipt verifier from the probe module...
-  if (!/import\s*\{[^}]*\bverifyDeliveryUpgradeReceipt\b[^}]*\}\s*from\s*["']\.\/delivery-v0030-upgrade\.mjs["']/.test(fullGate)) {
-    fail("DELIVERY_UPGRADE", "tools/full-gate.mjs does not import verifyDeliveryUpgradeReceipt from ./delivery-v0030-upgrade.mjs");
+  const body = (fullGate.match(/async function runChildProofStage\s*\([^)]*\)\s*\{[\s\S]*?\n\}/) || [])[0] || "";
+  if (!body) { fail("CHILD_PROOF_OBSERVATION", "tools/full-gate.mjs has no runChildProofStage() — the primary-observation acceptance is missing"); return; }
+  if (!/runTrackedCapture\s*\(/.test(body)) fail("CHILD_PROOF_OBSERVATION", "runChildProofStage does not CAPTURE the child's stdout (runTrackedCapture) — acceptance would rely on a forgeable receipt, not observation");
+  if (!/observeNonce/.test(body) || !/observeMark/.test(body)) fail("CHILD_PROOF_OBSERVATION", "runChildProofStage does not require the child's observation line (observeMark + observeNonce) in the captured stdout");
+  if (!/throw new Error\([^)]*observ/i.test(body)) fail("CHILD_PROOF_OBSERVATION", "runChildProofStage does not FAIL when the primary-observation line is absent (a computed receipt without a real spawn must be rejected)");
+  if (!/\bverify\s*\(\s*\{[^}]*receiptPath[^}]*\}\s*\)/.test(body)) fail("CHILD_PROOF_OBSERVATION", "runChildProofStage does not independently verify the child-produced receipt");
+  if (!/appendReceipt\s*\(\s*stage\s*,\s*[A-Za-z_.]*proof\s*\)/.test(body)) fail("CHILD_PROOF_OBSERVATION", "runChildProofStage does not record the stage receipt BOUND to the verified child proof");
+  // runTrackedCapture must actually pipe+capture stdout (not stdio:"inherit", which discards it).
+  const capBody = (fullGate.match(/function runTrackedCapture\s*\([^)]*\)\s*\{[\s\S]*?\n\}/) || [])[0] || "";
+  if (!/stdout\.on\s*\(\s*["']data["']/.test(capBody) || !/captured\s*\+?=/.test(capBody)) {
+    fail("CHILD_PROOF_OBSERVATION", "runTrackedCapture does not capture the child's real stdout bytes");
   }
-  // (2) ...and SPAWN the probe as a real tracked child (not merely mention it in a comment)...
-  if (!/\brunTracked\s*\([^;]*delivery-v0030-upgrade\.mjs[^;]*;/s.test(fullGate)) {
-    fail("DELIVERY_UPGRADE", "tools/full-gate.mjs does not spawn tools/delivery-v0030-upgrade.mjs via a real tracked child call (a commented or descriptive mention does not count)");
-  }
-  // (3) ...handing the child THIS run's receipt challenge and secret, so the CHILD (not the parent) must
-  // produce the HMAC receipt — a self-issued parent receipt cannot pass verification...
-  if (!/DELIVERY_UPGRADE_RECEIPT_CHALLENGE\s*:/.test(fullGate) || !/DELIVERY_UPGRADE_RECEIPT_SECRET\s*:/.test(fullGate)) {
-    fail("DELIVERY_UPGRADE", "tools/full-gate.mjs does not pass the run's receipt challenge/secret to the delivery-upgrade child; the child cannot produce a verifiable completion receipt");
-  }
-  // (4) ...independently VERIFY that child-produced receipt (runtime proof, not just a call)...
-  if (!/\bverifyDeliveryUpgradeReceipt\s*\(/.test(fullGate)) {
-    fail("DELIVERY_UPGRADE", "tools/full-gate.mjs does not call verifyDeliveryUpgradeReceipt (a child spawn without receipt verification is not proof of execution)");
-  }
-  // (5) ...and record the mandatory "delivery-upgrade" stage receipt CAUSALLY BOUND to the verified
-  // child proof (appendReceipt("delivery-upgrade", <proof>)). A bare self-issued appendReceipt with no
-  // proof no longer satisfies this — the binding argument is mandatory.
-  if (!/appendReceipt\s*\(\s*["']delivery-upgrade["']\s*,/.test(fullGate)) {
-    fail("DELIVERY_UPGRADE", "tools/full-gate.mjs does not record the \"delivery-upgrade\" stage receipt BOUND to the verified child proof (appendReceipt(\"delivery-upgrade\", <proof>))");
-  }
-  if (!failures.some((entry) => entry.startsWith("DELIVERY_UPGRADE:"))) ok("DELIVERY_UPGRADE");
+  if (!failures.some((e) => e.startsWith("CHILD_PROOF_OBSERVATION:"))) ok("CHILD_PROOF_OBSERVATION");
 }
 
-// P3-I3-S3a-C2: prove the deterministic ACK<->GC barrier is a genuinely WIRED mandatory stage whose
-// CHILD-produced HMAC receipt is independently verified and whose stage receipt is BOUND to that
-// child proof — the SAME anti-false-green discipline as gateDeliveryUpgradeWired. Closes Blocker 4A:
-// the barrier used to be run by NOTHING mandatory (its silent removal left every gate green). Every
-// check runs on comment-stripped source, and the probe file is sha-pinned so a gutted barrier (fewer
-// mandatory checks, weakened oracle digest, hollowed receipt) reddens regardless of self-consistency.
-const BARRIER_PROBE_SHA256 = "26872e22bc0a02badd08c190bcb7c7e6b895172236af15b696c7a57879f5272e";
-
-function gateBarrierWired() {
-  const probe = "tools/delivery-ack-gc-barrier.mjs";
+// A wired mandatory child-proof stage: the probe is sha-pinned, full-gate imports its receipt verifier,
+// and the stage invokes the shared runChildProofStage() with the probe path, that verifier, and a
+// receipt config carrying the observeNonce/observeMark this run hands the child. Reverting the stage to
+// an unobserved spawn, self-issuing the receipt, or gutting the probe reddens this gate.
+function checkChildProofStage(gateName, { probe, pin, verifier, stageName, receiptVar, envPrefix }) {
   if (!existsSync(join(root, probe))) {
-    fail("BARRIER", `${probe} is missing`);
+    fail(gateName, `${probe} is missing`);
   } else {
     const actual = createHash("sha256").update(readFileSync(join(root, probe))).digest("hex");
-    if (actual !== BARRIER_PROBE_SHA256) {
-      fail("BARRIER", `${probe} does not match the pinned probe sha256 (expected ${BARRIER_PROBE_SHA256}, got ${actual}) — the ACK<->GC barrier (its mandatory check set / migration-oracle digest / receipt logic) was tampered`);
-    }
+    if (actual !== pin) fail(gateName, `${probe} does not match the pinned probe sha256 (expected ${pin}, got ${actual}) — the probe (its mandatory check set / oracle digest / receipt/observation logic) was tampered`);
   }
   const fullGate = stripComments(read("tools/full-gate.mjs"));
-  if (!/import\s*\{[^}]*\bverifyBarrierReceipt\b[^}]*\}\s*from\s*["']\.\/delivery-ack-gc-barrier\.mjs["']/.test(fullGate)) {
-    fail("BARRIER", "tools/full-gate.mjs does not import verifyBarrierReceipt from ./delivery-ack-gc-barrier.mjs");
+  const probeBase = probe.split("/").pop().replace(/\./g, "\\.");
+  if (!new RegExp(`import\\s*\\{[^}]*\\b${verifier}\\b[^}]*\\}\\s*from`).test(fullGate)) {
+    fail(gateName, `tools/full-gate.mjs does not import ${verifier}`);
   }
-  if (!/\brunTracked\s*\([^;]*delivery-ack-gc-barrier\.mjs[^;]*;/s.test(fullGate)) {
-    fail("BARRIER", "tools/full-gate.mjs does not spawn tools/delivery-ack-gc-barrier.mjs via a real tracked child call (a commented or descriptive mention does not count)");
+  // The stage must route through the OBSERVED acceptance: runChildProofStage(<stageName>, <probe>, <receiptVar>, <verifier>, childProofEnv(<receiptVar>, <envPrefix>, ...)).
+  const call = new RegExp(`runChildProofStage\\s*\\(\\s*["']${stageName}["']\\s*,\\s*["'][^"']*${probeBase}["']\\s*,\\s*${receiptVar}\\s*,\\s*${verifier}\\s*,\\s*childProofEnv\\s*\\(\\s*${receiptVar}\\s*,\\s*["']${envPrefix}["']`, "s");
+  if (!call.test(fullGate)) {
+    fail(gateName, `tools/full-gate.mjs does not run ${probe} through the observed runChildProofStage(${stageName}, …, ${verifier}, childProofEnv(${receiptVar}, ${envPrefix}, …)) — an unobserved spawn or self-issued receipt does not satisfy the primary-observation anchor`);
   }
-  if (!/DELIVERY_BARRIER_RECEIPT_CHALLENGE\s*:/.test(fullGate) || !/DELIVERY_BARRIER_RECEIPT_SECRET\s*:/.test(fullGate)) {
-    fail("BARRIER", "tools/full-gate.mjs does not pass the run's receipt challenge/secret to the barrier child; the child cannot produce a verifiable completion receipt");
+  // The receipt config must carry the observation nonce + mark the child echoes (the acceptance anchor).
+  const cfg = new RegExp(`const ${receiptVar}\\s*=\\s*\\{[\\s\\S]*?observeNonce[\\s\\S]*?observeMark[\\s\\S]*?\\}`);
+  if (!cfg.test(read("tools/full-gate.mjs"))) {
+    fail(gateName, `tools/full-gate.mjs's ${receiptVar} does not carry observeNonce/observeMark — there is no primary-observation to anchor acceptance on`);
   }
-  if (!/\bverifyBarrierReceipt\s*\(/.test(fullGate)) {
-    fail("BARRIER", "tools/full-gate.mjs does not call verifyBarrierReceipt (a child spawn without receipt verification is not proof of execution)");
-  }
-  if (!/appendReceipt\s*\(\s*["']barrier["']\s*,/.test(fullGate)) {
-    fail("BARRIER", "tools/full-gate.mjs does not record the \"barrier\" stage receipt BOUND to the verified child proof (appendReceipt(\"barrier\", <proof>))");
-  }
-  if (!failures.some((entry) => entry.startsWith("BARRIER:"))) ok("BARRIER");
+  if (!failures.some((e) => e.startsWith(`${gateName}:`))) ok(gateName);
+}
+
+function gateDeliveryUpgradeWired() {
+  checkChildProofStage("DELIVERY_UPGRADE", { probe: "tools/delivery-v0030-upgrade.mjs", pin: DELIVERY_UPGRADE_PROBE_SHA256, verifier: "verifyDeliveryUpgradeReceipt", stageName: "delivery-upgrade", receiptVar: "deliveryUpgradeReceipt", envPrefix: "DELIVERY_UPGRADE" });
+}
+function gateBarrierWired() {
+  checkChildProofStage("BARRIER", { probe: "tools/delivery-ack-gc-barrier.mjs", pin: BARRIER_PROBE_SHA256, verifier: "verifyBarrierReceipt", stageName: "barrier", receiptVar: "barrierReceipt", envPrefix: "DELIVERY_BARRIER" });
+}
+function gateAckRecoveryWired() {
+  checkChildProofStage("ACK_RECOVERY", { probe: "tools/delivery-ack-recovery-barrier.mjs", pin: ACK_RECOVERY_PROBE_SHA256, verifier: "verifyAckRecoveryReceipt", stageName: "ack-recovery", receiptVar: "ackRecoveryReceipt", envPrefix: "DELIVERY_ACK_RECOVERY" });
+}
+
+// P3-I3-S3a-C3: the committed parent-forgery mutation battery must exist, be sha-pinned, and actually
+// exercise the EXACT parent-forgery Sol flagged as the blind spot — a receipt computed from static
+// inputs WITHOUT a real spawn verifies (ok:true) yet the primary-observation acceptance REJECTS it. A
+// silent removal or gutting of this committed evidence reddens the gate.
+function gateChildProofForgeryEvidence() {
+  const battery = "tools/delivery-gate-proof-mutation-battery.mjs";
+  if (!existsSync(join(root, battery))) { fail("FORGERY_EVIDENCE", `${battery} is missing`); return; }
+  const actual = createHash("sha256").update(readFileSync(join(root, battery))).digest("hex");
+  if (actual !== GATE_PROOF_BATTERY_SHA256) fail("FORGERY_EVIDENCE", `${battery} does not match the pinned sha256 (expected ${GATE_PROOF_BATTERY_SHA256}, got ${actual}) — the committed parent-forgery evidence was tampered`);
+  const src = stripComments(read(battery));
+  if (!/observedAcceptance\s*\(/.test(src)) fail("FORGERY_EVIDENCE", `${battery} does not exercise the primary-observation acceptance (observedAcceptance)`);
+  if (!/forgeReceipt\s*\(/.test(src)) fail("FORGERY_EVIDENCE", `${battery} does not construct a from-static-inputs forged receipt (forgeReceipt)`);
+  if (!/P1 exact parent-forgery/.test(read(battery))) fail("FORGERY_EVIDENCE", `${battery} does not contain the exact parent-forgery (P1) case`);
+  if (!failures.some((e) => e.startsWith("FORGERY_EVIDENCE:"))) ok("FORGERY_EVIDENCE");
 }
 
 function gateSecretsAndPins() {
@@ -802,8 +822,11 @@ gateInstallJournal();
 gateHookIntegrity();
 gateMandatoryStagesPresent();
 gateNumericBoundaryWired();
+gateChildProofObservation();
 gateDeliveryUpgradeWired();
 gateBarrierWired();
+gateAckRecoveryWired();
+gateChildProofForgeryEvidence();
 
 for (const gate of pass) console.log(`PASS ${gate}`);
 if (failures.length) {

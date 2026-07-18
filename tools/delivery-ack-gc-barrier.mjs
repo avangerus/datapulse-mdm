@@ -56,7 +56,7 @@ const BARRIER_RECEIPT_PROTOCOL = "datapulse-delivery-ack-gc-barrier/1";
 // any of them changes the digest and reddens the gate; the value is also re-derived by quality-gate.
 export function barrierOracleDigest(root) {
   const dir = join(root, "database", "migrations");
-  const files = readdirSync(dir).filter((f) => /^V00(28|29|30|31|32)__.*\.sql$/u.test(f)).sort();
+  const files = readdirSync(dir).filter((f) => /^V00(28|29|30|31|32|33)__.*\.sql$/u.test(f)).sort();
   const h = createHash("sha256");
   for (const f of files) h.update(readFileSync(join(dir, f)));
   return h.digest("hex");
@@ -107,6 +107,20 @@ export function verifyBarrierReceipt({ root, receiptPath, challenge, secret }) {
   for (let i = 0; i < expected.length; i++) diff |= expected.charCodeAt(i) ^ receipt.hmac.charCodeAt(i);
   if (diff !== 0) return { ok: false, reason: "receipt hmac does not verify under this run's secret" };
   return { ok: true, reason: "ok", proof: receipt.hmac };
+}
+
+// The primary-observation line the OUTER RUNNER greps out of this child's REAL stdout (C3 root of
+// trust). A symmetric HMAC over parent-known inputs is forgeable by the parent, so the receipt alone is
+// NOT the anchor: after every mandatory check passes on a real throwaway database, this child echoes a
+// ROOT-CHOSEN nonce (DELIVERY_BARRIER_RECEIPT_OBSERVE_NONCE) into its real stdout, bound to a digest of
+// the real per-check results. full-gate captures that real stdout and requires the nonce line before
+// recording the stage — a receipt computed WITHOUT a real spawn has no such observed line.
+const BARRIER_OBSERVE_MARK = "[ack-gc-barrier-observed]";
+function emitObservation(checks) {
+  const nonce = process.env.DELIVERY_BARRIER_RECEIPT_OBSERVE_NONCE;
+  if (!nonce) return;
+  const resultsDigest = createHash("sha256").update(Buffer.from(checks.map((c) => `${c.name}=${c.pass}`).join("|"), "utf8")).digest("hex");
+  process.stdout.write(`${BARRIER_OBSERVE_MARK} ${BARRIER_RECEIPT_PROTOCOL} ${nonce} ${resultsDigest}\n`);
 }
 
 function writeBarrierReceipt(checks) {
@@ -348,6 +362,8 @@ try {
 const passed = checks.filter((c) => c.pass).length;
 process.stdout.write(`\n${passed}/${checks.length} ACK<->GC deterministic-barrier checks passed\n`);
 if (passed === checks.length && checks.length > 0) {
+  // Primary-observation echo FIRST (the anchor full-gate greps from real stdout), then the HMAC receipt.
+  emitObservation(checks);
   // Every mandatory check passed: write the HMAC completion receipt the full-gate parent verifies
   // AND binds its "barrier" stage receipt to (no-op when not driven by full-gate, i.e. no env receipt).
   const rp = writeBarrierReceipt(checks);
