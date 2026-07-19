@@ -724,6 +724,72 @@ RED; (c) root изменён ПОСЛЕ установки средствами 
 не якорит против собственного владельца ФС). Истинный якорь внешний: reviewed-commit + atomic installer +
 protected installed path + человек.
 
+### P3-I3-S3b — release-mode capacity certification (100k) — release-only mandatory-стадия
+
+**Контекст.** S3b сертифицирует конкретный V1-envelope доставки на 100 000 записей (build → install →
+INSTALLED ack ≤ 900 c). Тяжёлую 100k-пробу НЕЛЬЗЯ включать в обычный full-gate (см. LOCK_MAX_AGE_MS):
+она mandatory ТОЛЬКО в release-mode. Обычный `node tools/full-gate.mjs` работает без изменений и НЕ
+называется release-certified.
+
+**Что уже сделано и проверено (self-contained, low-risk):**
+- `tools/delivery-s3b-capacity.mjs` — новая capacity-проба, сделана gate-capable по ТОМУ ЖЕ child-proof
+  протоколу, что `tools/delivery-ack-gc-barrier.mjs`: экспортирует `verifyCapacityReceipt({root,
+  receiptPath,challenge,secret})`; на genuine full-pass (все mandatory capacity-проверки, включая
+  `SNAP hold < 1s`) пишет HMAC-расписку (protocol+challenge+migration-oracle-digest V0024/25/26/30–33+
+  точный executed-set) и эхом печатает primary-observation `"[s3b-capacity-observed] <protocol> <nonce>
+  <resultsDigest>"` с root-выбранным nonce. Emit подписывает ОТСОРТИРОВАННЫЙ executed-set — ровно как
+  barrier-child (Hoare MAJOR: исходная версия подписывала объявленный порядок, и genuine-рецепт никогда
+  не верифицировался; негативы-only юнит-тест этого не ловил — вакуумен). Протокол доказан committed-фазой
+  `node tools/delivery-s3b-capacity.mjs receipt-selftest` (без стека/staging-env): POSITIVE emit-faithful
+  round-trip зелёный + 4 негатива (validly-HMAC'd check-subset / wrong secret / wrong challenge /
+  tampered hmac) красные — 5/5 живьём. Импорт `verifyCapacityReceipt` side-effect-free (staging.env/
+  versions.json — лениво, не при импорте). Пин пробы sha256 =
+  `5d52ec4cbc5e2a39a3c2e881f37b2de4d1c6c811192fce22834f5819aaaf721d`.
+- Проба fail-loud RED на нарушении `SNAP hold < 1s` (сейчас ~1.47 c на 100k), поэтому расписка на
+  full-run НЕ пишется → **release-gate заблокирован по design** до bounded-GC remediation
+  (см. PROJECT_STATUS.md P3-I3-S3b §6). Это корректное fail-closed: зелёный release без capacity-receipt
+  невозможен.
+
+**Спецификация регистрации release-стадии (оставшийся шаг — выполнить ЕДИНЫМ юнитом ПОСЛЕ
+bounded-GC remediation, когда release-gate станет зелёным; проверять — ТОЛЬКО в disposable-clone):**
+1. `tools/proposed/full-gate-runner.mjs`: `import { verifyCapacityReceipt } from "./delivery-s3b-capacity.mjs";`
+   объявить `const capacityReceipt = { path, challenge, secret, observeNonce, observeMark:
+   "[s3b-capacity-observed]" }`; ввести `const RELEASE = process.env.FULL_GATE_RELEASE === "1";` и
+   в `main()` — `if (RELEASE) await runChildProofStage("capacity",
+   "tools/delivery-s3b-capacity.mjs", capacityReceipt, verifyCapacityReceipt,
+   childProofEnv(capacityReceipt, "S3B_CAPACITY", { S3B_CAPACITY_GATE: "1" }))` (проба в gate-режиме
+   гоняет `all` и эмитит observation+receipt). childProofEnv кладёт `S3B_CAPACITY_RECEIPT_{PATH,
+   CHALLENGE,SECRET,OBSERVE_NONCE}` — имена, которые проба уже читает.
+2. `tools/proposed/full-gate.mjs` (root): перегенерировать `RUNNER_SHA256` = sha256 нового runner;
+   в release-mode эмитить ОТДЕЛЬНЫЙ, машинно-различимый токен (напр. `RELEASE CAPACITY CERTIFIED`) в
+   ДОПОЛНЕНИЕ к обычному — так standard full-gate PASS не выдаётся за release-certified.
+3. `tools/proposed/quality-gate.mjs`: `const CAPACITY_PROBE_SHA256 = "5d52ec4c…"`; `"capacity"` в
+   `MANDATORY_STAGE_NAMES` ТОЛЬКО когда release (`FULL_GATE_RELEASE`), иначе standard-gate требовал бы
+   несуществующую capacity-расписку → ложный RED; `tools/delivery-s3b-capacity.mjs` в
+   `requiredSpawnTargets` (release-ветка); `gateCapacityWired()` через `checkChildProofStage("CAPACITY",
+   { probe, pin: CAPACITY_PROBE_SHA256, verifier: "verifyCapacityReceipt", stageName: "capacity",
+   receiptVar: "capacityReceipt", envPrefix: "S3B_CAPACITY" })` (вызывать в release-ветке); проверка
+   release-токена в `gateExternalTrustRoot`-совместимом виде.
+4. `tools/proposed/pre-tool.mjs`: `tools/delivery-s3b-capacity.mjs` в `PROTECTED_PATHS`/
+   `PROTECTED_NAME_PATTERN`; каноническую `node tools/delivery-s3b-capacity.mjs`-форму в Bash-allowlist
+   (проба сама остаётся editable до заморозки — она frozen-оракул release-стадии).
+5. `tools/proposed/verify-bundle.mjs`: перегенерировать MANIFEST (изменятся хэши full-gate,
+   full-gate-runner, quality-gate, pre-tool, README, self). `settings.json`/`e2e-phase1.mjs`/
+   `install-bundle.mjs` не меняются. install-bundle FILES остаётся 6 — capacity-проба, как и прочие
+   frozen-оракулы стадий (`delivery-ack-gc-barrier` и т.п.), это обычный `tools/`-файл, а не gate-файл
+   install-транзакции.
+6. Верификация в disposable-clone: `verify-bundle <sha>` → `install-bundle <sha>` → standard
+   `full-gate` PASS (без capacity); `FULL_GATE_RELEASE=1 full-gate` → гоняет capacity-child (сейчас RED
+   на SNAP — ожидаемо; зелёный только после remediation); release-mode без capacity-receipt → RED;
+   `delivery-gate-proof-mutation-battery` C4 parent-mutant по-прежнему RED; INSTALL_FAULT install/rollback.
+
+**Почему полная регистрация НЕ выполнена сейчас (расхождение, явно):** слайс RED по retention SNAP-hold —
+зелёного release-mode PASS не существует независимо от проводки; а правка frozen trust-root машинерии без
+ПОЛНОЙ live-верификации в клоне = установка непроверенного poka-yoke (запрещено). Регистрацию логично
+делать вместе с bounded-GC remediation. `full-gate-runner.mjs`/`full-gate.mjs`/`quality-gate.mjs`/
+`pre-tool.mjs`/`verify-bundle.mjs`/`install-bundle.mjs` в bundle S3b НЕ трогались (их хэши = pending
+S3a-манифест).
+
 ## Принципиальная граница (не решается внутри репозитория)
 
 Текстовый hook не может остановить команду, которая **не упоминает** защищённый путь:
