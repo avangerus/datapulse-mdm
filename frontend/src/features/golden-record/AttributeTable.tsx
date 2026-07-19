@@ -1,11 +1,13 @@
 import type { AttributeProvenance } from "../../shared/api-types";
 import { Badge, EmptyState, TechnicalDetails } from "../../shared/ui/primitives";
-import { attributeLabel, confidenceLabel, selectionRuleLabel } from "../../shared/i18n";
+import { confidenceLabel, selectionRuleLabel } from "../../shared/i18n";
 import { formatDateTime, formatPercent, formatValue } from "../../shared/format";
 
 export type AttributeTableProps = Readonly<{
   provenance: readonly AttributeProvenance[];
   payload: Record<string, unknown>;
+  /** Model-driven attribute label (S1 presentation contract), passed by the owning screen. */
+  attributeLabel: (pathOrName: string) => string;
 }>;
 
 function sourceText(entry: AttributeProvenance): string {
@@ -44,7 +46,7 @@ export function AttributeTable(props: AttributeTableProps) {
               const value = entry.selectedValue ?? props.payload[pathKey];
               return (
                 <tr key={`${entry.attributePath}-${entry.sourceRecordVersionId}`}>
-                  <td>{attributeLabel(entry.attributePath)}</td>
+                  <td>{props.attributeLabel(entry.attributePath)}</td>
                   <td>
                     <b>{formatValue(value)}</b>
                   </td>
@@ -73,11 +75,11 @@ export function AttributeTable(props: AttributeTableProps) {
       <TechnicalDetails
         title="Технические сведения (пути, правила, источники значений)"
         entries={props.provenance.flatMap((entry) => [
-          { label: `Путь · ${attributeLabel(entry.attributePath)}`, value: entry.attributePath },
-          { label: `Правило · ${attributeLabel(entry.attributePath)}`, value: entry.selectionRuleId },
-          { label: `Достоверность · ${attributeLabel(entry.attributePath)}`, value: formatPercent(entry.confidence) },
-          { label: `Версия источника · ${attributeLabel(entry.attributePath)}`, value: entry.sourceRecordVersionId },
-          { label: `Выбрано · ${attributeLabel(entry.attributePath)}`, value: formatDateTime(entry.selectedAt) },
+          { label: `Путь · ${props.attributeLabel(entry.attributePath)}`, value: entry.attributePath },
+          { label: `Правило · ${props.attributeLabel(entry.attributePath)}`, value: entry.selectionRuleId },
+          { label: `Достоверность · ${props.attributeLabel(entry.attributePath)}`, value: formatPercent(entry.confidence) },
+          { label: `Версия источника · ${props.attributeLabel(entry.attributePath)}`, value: entry.sourceRecordVersionId },
+          { label: `Выбрано · ${props.attributeLabel(entry.attributePath)}`, value: formatDateTime(entry.selectedAt) },
         ])}
       />
     </>

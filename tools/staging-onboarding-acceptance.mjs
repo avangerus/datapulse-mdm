@@ -55,12 +55,15 @@ async function ensureModel(tok) {
   const list = await api(tok, "GET", "/models");
   const existing = (list.body?.items ?? []).find((m) => m.modelId === "supplier");
   if (existing && existing.status === "published") return;
+  // S1-conformant fixture: presentation + attribute labels are part of the published model, so a
+  // fresh staging gets the same model-driven labels the S2 UI renders.
   const definition = {
     apiVersion: "datapulse.io/v1", domain: "procurement", entityType: "supplier", version: 1,
     attributes: [
-      { name: "legalName", type: "string", required: true, classification: "internal", searchable: true },
-      { name: "taxId", type: "string", required: true, classification: "confidential", searchable: true },
+      { name: "legalName", type: "string", required: true, classification: "internal", searchable: true, label: "Юридическое наименование" },
+      { name: "taxId", type: "string", required: true, classification: "confidential", searchable: true, label: "ИНН" },
     ],
+    presentation: { domainLabel: "Закупки", singularLabel: "Поставщик", pluralLabel: "Поставщики", titleAttribute: "legalName", listAttributes: ["taxId"] },
     matching: { blockingKeys: [["taxId"]], features: [{ id: "taxIdExact", version: 1, kind: "exact", weight: 70 }, { id: "legalNameSimilarity", version: 1, kind: "similarity", weight: 30 }], maxClusterSize: 10, decision: { autoMatchAt: 100, reviewAt: 65, conflictFeatures: [] } },
     survivorship: { legalName: { id: "legalNameRecent", version: 1, kind: "mostRecent" }, taxId: { id: "taxIdRecent", version: 1, kind: "mostRecent" } },
     quality: [

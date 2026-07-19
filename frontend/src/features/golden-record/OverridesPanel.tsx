@@ -5,13 +5,14 @@ import type { AcceptedCommand, ManualOverridePage } from "../../shared/api-types
 import { useApiMutation, useApiQuery } from "../../shared/use-api";
 import { EmptyState, Field, MutationStatus, Panel, QueryView, ReasonField, TechnicalDetails } from "../../shared/ui/primitives";
 import { SchemaField, inferFieldType } from "../../shared/ui/SchemaField";
-import { attributeLabel } from "../../shared/i18n";
 import { formatDateTime, formatValue } from "../../shared/format";
 
 export type OverridesPanelProps = Readonly<{
   entityType: string;
   entityId: string;
   payload: Record<string, unknown>;
+  /** Model-driven attribute label (S1 presentation contract), passed by the owning screen. */
+  attributeLabel: (pathOrName: string) => string;
   onChanged?: () => void;
 }>;
 
@@ -106,7 +107,7 @@ export function OverridesPanel(props: OverridesPanelProps) {
                   <tbody>
                     {page.items.map((item) => (
                       <tr key={item.overrideId}>
-                        <td>{attributeLabel(item.attributePath)}</td>
+                        <td>{props.attributeLabel(item.attributePath)}</td>
                         <td>{formatValue(item.value)}</td>
                         <td>{item.lockedBy}</td>
                         <td>{item.reason}</td>
@@ -147,7 +148,7 @@ export function OverridesPanel(props: OverridesPanelProps) {
             <select value={attribute} onChange={(event) => setAttribute(event.target.value)}>
               {attributes.map((key) => (
                 <option key={key} value={key}>
-                  {attributeLabel(key)}
+                  {props.attributeLabel(key)}
                 </option>
               ))}
             </select>
@@ -156,7 +157,7 @@ export function OverridesPanel(props: OverridesPanelProps) {
             <SchemaField
               type={inferFieldType(props.payload[attribute])}
               value={rawValue}
-              ariaLabel={`Значение для «${attributeLabel(attribute)}»`}
+              ariaLabel={`Значение для «${props.attributeLabel(attribute)}»`}
               onChange={setRawValue}
             />
           </Field>

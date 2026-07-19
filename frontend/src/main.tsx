@@ -15,6 +15,7 @@ import { OnboardingScreen } from "./features/onboarding/OnboardingScreen";
 import { beginLogin, completeLogin, isAuthenticated, logout } from "./platform/auth";
 import { canConfigureSources, sessionIdentity } from "./platform/session";
 import { translateMessage } from "./shared/i18n";
+import { useModelCatalog } from "./shared/model-presentation";
 
 type NavItem = Readonly<{ hash: string; title: string; match: string }>;
 type NavGroup = Readonly<{ title: string; items: readonly NavItem[] }>;
@@ -128,6 +129,15 @@ function Workspace() {
   const match = activeMatch(route);
   const identity = sessionIdentity();
   const userName = identity === undefined ? "—" : identity.displayName;
+  const catalog = useModelCatalog();
+
+  // Context-aware breadcrumb: on an entity route the crumb names the record's published domain and
+  // plural type label (S1 presentation contract); elsewhere it stays domain-neutral.
+  const entityType = route.segments[0] === "entities" ? route.segments[1] : undefined;
+  const crumbContext =
+    entityType === undefined
+      ? "Корпоративные данные"
+      : `${catalog.domainLabel(entityType) ?? "Корпоративные данные"} / ${catalog.typePlural(entityType)}`;
 
   return (
     <div className="dp-app">
@@ -138,7 +148,7 @@ function Workspace() {
           </div>
           <div>
             <b>DataPulse MDM</b>
-            <small>Поставщики</small>
+            <small>Мастер-данные</small>
           </div>
         </div>
         {navGroups().map((group) => (
@@ -157,14 +167,14 @@ function Workspace() {
           </nav>
         ))}
         <div className="dp-side-note">
-          <b>Домен: Поставщики</b>
+          <b>Корпоративные мастер-данные</b>
           <p>Рабочее место ответственного за данные. Единые мастер-записи, разбор дублей и согласование изменений.</p>
         </div>
       </aside>
       <div className="dp-workspace">
         <header className="dp-topbar">
           <div className="dp-crumb">
-            Поставщики <span aria-hidden="true">/</span> <b>{TITLES[match] ?? "Обзор"}</b>
+            {crumbContext} <span aria-hidden="true">/</span> <b>{TITLES[match] ?? "Обзор"}</b>
           </div>
           <div className="dp-topbar-actions">
             <span className="dp-user" title={userName}>

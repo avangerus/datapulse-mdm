@@ -1,5 +1,5 @@
 import type { MappingRow } from "../../shared/api-types";
-import { attributeLabel } from "../../shared/i18n";
+import { humanizeAttribute } from "../../shared/model-presentation";
 import { applyTransform, type TransformId } from "./transforms";
 
 // Sentinel target: the source column that carries the record's external identifier (the ingestion key).
@@ -7,7 +7,7 @@ import { applyTransform, type TransformId } from "./transforms";
 export const EXTERNAL_ID_TARGET = "__externalId__";
 export const EXTERNAL_ID_LABEL = "Внешний ID (ключ записи)";
 
-export type ModelAttribute = Readonly<{ name: string; type: string; required: boolean }>;
+export type ModelAttribute = Readonly<{ name: string; type: string; required: boolean; label?: string }>;
 
 export function modelAttributes(definition: Record<string, unknown>): readonly ModelAttribute[] {
   const attrs = definition["attributes"];
@@ -18,14 +18,22 @@ export function modelAttributes(definition: Record<string, unknown>): readonly M
       name: typeof attr["name"] === "string" ? attr["name"] : "",
       type: typeof attr["type"] === "string" ? attr["type"] : "string",
       required: attr["required"] === true,
+      ...(typeof attr["label"] === "string" && attr["label"].trim() !== "" ? { label: attr["label"] } : {}),
     }))
     .filter((attr) => attr.name !== "");
 }
 
-export function targetLabel(target: string | undefined): string {
+// The human name of a model attribute: the model's own label (S1 presentation contract) with a
+// mechanical humanise fallback — no hard-coded business dictionary.
+export function modelAttributeLabel(attributes: readonly ModelAttribute[], name: string): string {
+  const declared = attributes.find((attribute) => attribute.name === name);
+  return declared?.label ?? humanizeAttribute(name);
+}
+
+export function targetLabel(target: string | undefined, attributes: readonly ModelAttribute[]): string {
   if (target === undefined || target === "") return "—";
   if (target === EXTERNAL_ID_TARGET) return EXTERNAL_ID_LABEL;
-  return attributeLabel(target);
+  return modelAttributeLabel(attributes, target);
 }
 
 export type MappingValidation = Readonly<{ errors: readonly string[]; warnings: readonly string[] }>;
@@ -44,7 +52,7 @@ export function validateMapping(
   const targets = active.map((row) => row.targetAttribute ?? "");
   const seen = new Set<string>();
   for (const target of targets) {
-    if (seen.has(target)) errors.push(`Целевой атрибут «${targetLabel(target)}» сопоставлен дважды`);
+    if (seen.has(target)) errors.push(`Целевой атрибут «${targetLabel(target, attributes)}» сопоставлен дважды`);
     seen.add(target);
   }
 
@@ -54,7 +62,7 @@ export function validateMapping(
 
   for (const attribute of attributes) {
     if (attribute.required && !targets.includes(attribute.name)) {
-      errors.push(`Обязательный атрибут «${attributeLabel(attribute.name)}» не сопоставлен`);
+      errors.push(`Обязательный атрибут «${modelAttributeLabel(attributes, attribute.name)}» не сопоставлен`);
     }
   }
 
@@ -68,10 +76,10 @@ export function validateMapping(
     const numericLike = attribute.type === "number" || attribute.type === "integer";
     const dateLike = attribute.type === "date" || attribute.type === "datetime";
     if (numericLike && transform !== "number") {
-      warnings.push(`«${attributeLabel(target)}» ожидает число — выберите преобразование «Число»`);
+      warnings.push(`«${modelAttributeLabel(attributes, target)}» ожидает число — выберите преобразование «Число»`);
     }
     if (dateLike && transform !== "date") {
-      warnings.push(`«${attributeLabel(target)}» ожидает дату — выберите преобразование «Дата»`);
+      warnings.push(`«${modelAttributeLabel(attributes, target)}» ожидает дату — выберите преобразование «Дата»`);
     }
   }
 
@@ -106,7 +114,7 @@ export function buildRecord(
     const raw = values[row.sourceColumn] ?? "";
     const result = applyTransform((row.transform ?? "none") as TransformId, raw, row.params);
     if (result.error !== undefined) {
-      fieldErrors.push({ field: targetLabel(target), message: result.error });
+      fieldErrors.push({ field: targetLabel(target, attributes), message: result.error });
       continue;
     }
     if (target === EXTERNAL_ID_TARGET) {
@@ -124,7 +132,7 @@ export function buildRecord(
   if (fieldErrors.length > 0 || externalId === "" || missingRequired.length > 0) {
     status = "rejected";
     for (const attribute of missingRequired) {
-      fieldErrors.push({ field: attributeLabel(attribute.name), message: "обязательное значение пустое" });
+      fieldErrors.push({ field: modelAttributeLabel(attributes, attribute.name), message: "обязательное значение пустое" });
     }
     if (externalId === "") fieldErrors.push({ field: EXTERNAL_ID_LABEL, message: "пустой ключ записи" });
   }

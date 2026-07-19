@@ -6,7 +6,7 @@ import type { ChangeRequestPage, MatchCasePage, ModelPage } from "../../shared/a
 import { useApiQuery } from "../../shared/use-api";
 import type { QueryState } from "../../shared/use-api";
 import { Panel } from "../../shared/ui/primitives";
-import { entityTypeLabel } from "../../shared/i18n";
+import { useModelCatalog } from "../../shared/model-presentation";
 import { formatDateTime, formatScore, humanActor } from "../../shared/format";
 
 export type OverviewScreenProps = Readonly<{ route: Route }>;
@@ -16,6 +16,7 @@ function count(state: QueryState<{ items: readonly unknown[] }>): string {
 }
 
 export function OverviewScreen(_props: OverviewScreenProps) {
+  const catalog = useModelCatalog();
   const modelsQuery = useApiQuery(() => invoke<ModelPage>("listModels", readContext(), {}), []);
   const duplicatesQuery = useApiQuery(
     () => invoke<MatchCasePage>("listMatchCases", readContext(), { query: { status: "open", pageSize: 50 } }),
@@ -37,14 +38,14 @@ export function OverviewScreen(_props: OverviewScreenProps) {
       <div className="dp-page-head">
         <div>
           <div className="dp-eyebrow">Рабочее место ответственного за данные</div>
-          <h1>Поставщики</h1>
+          <h1>Корпоративные мастер-данные</h1>
           <p>
-            Контролируйте мастер-данные поставщиков, разбирайте спорные дубли и проводите изменения через
-            согласование.
+            Контролируйте эталонные записи всех подключённых доменов, разбирайте спорные дубли и проводите
+            изменения через согласование.
           </p>
         </div>
         <button className="dp-button" type="button" onClick={() => navigate("/entities")}>
-          Найти поставщика
+          Найти запись
         </button>
       </div>
 
@@ -100,7 +101,7 @@ export function OverviewScreen(_props: OverviewScreenProps) {
                   <div className="dp-task-main">
                     <b>Возможный дубль · балл совпадения {formatScore(item.score)}</b>
                     <small>
-                      Тип: {entityTypeLabel(item.entityType)} · создан {formatDateTime(item.createdAt)}
+                      Тип: {catalog.typeLabel(item.entityType)} · создан {formatDateTime(item.createdAt)}
                     </small>
                   </div>
                   <button

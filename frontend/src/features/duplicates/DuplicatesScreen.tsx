@@ -6,7 +6,8 @@ import type { QueryParams } from "../../platform/http";
 import { readContext } from "../../platform/session";
 import type { MatchCasePage, MatchCaseStatus, MatchCaseSummary } from "../../shared/api-types";
 import { useApiQuery } from "../../shared/use-api";
-import { entityTypeLabel, label } from "../../shared/i18n";
+import { label } from "../../shared/i18n";
+import { useModelCatalog } from "../../shared/model-presentation";
 import { Badge, EmptyState, Field, Panel, QueryView, TechnicalDetails, statusTone } from "../../shared/ui/primitives";
 import { EntityTypeSelect } from "../../shared/ui/selectors";
 import { formatDateTime, formatScore } from "../../shared/format";
@@ -47,6 +48,7 @@ function DuplicatesList(
   props: Readonly<{ initialEntityType: string; entityId: string; entityName: string }>,
 ) {
   const scoped = props.entityId !== "";
+  const catalog = useModelCatalog();
   const initial: Filters = { entityType: props.initialEntityType, status: "open", minScore: "" };
   const [filters, setFilters] = useState<Filters>(initial);
   const [applied, setApplied] = useState<Filters>(initial);
@@ -164,7 +166,7 @@ function DuplicatesList(
                         className="clickable"
                         onClick={() => navigate(`/duplicates/${item.matchCaseId}`)}
                       >
-                        <td>{entityTypeLabel(item.entityType)}</td>
+                        <td>{catalog.typeLabel(item.entityType)}</td>
                         <td>
                           <Badge tone={statusTone(item.decision)}>{label("matchDecision", item.decision)}</Badge>
                         </td>

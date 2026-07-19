@@ -5,9 +5,11 @@ import { invoke, invokeWithMeta } from "../../platform/http";
 import { readContext } from "../../platform/session";
 import type { ChangeRequestPage, GoldenRecord } from "../../shared/api-types";
 import { useApiQuery } from "../../shared/use-api";
-import { entityTypeLabel, label } from "../../shared/i18n";
+import { label } from "../../shared/i18n";
+import { useEntityPresentation } from "../../shared/model-presentation";
+import type { EntityPresentation } from "../../shared/model-presentation";
 import { Badge, EmptyState, Panel, QueryView, TechnicalDetails, statusTone } from "../../shared/ui/primitives";
-import { formatDateTime, formatPercent, formatValue, humanActor } from "../../shared/format";
+import { formatDateTime, formatPercent, humanActor } from "../../shared/format";
 import { AttributeTable } from "./AttributeTable";
 import { SourcesPanel } from "./SourcesPanel";
 import { HistoryPanel } from "./HistoryPanel";
@@ -29,16 +31,32 @@ const TABS: readonly (readonly [Tab, string])[] = [
   ["requests", "Заявки"],
 ];
 
-function pickString(payload: Record<string, unknown>, key: string): string | undefined {
+function pickScalar(payload: Record<string, unknown>, key: string | undefined): string | undefined {
+  if (key === undefined) return undefined;
   const value = payload[key];
-  return typeof value === "string" && value.trim() !== "" ? value : undefined;
+  if (typeof value === "string") return value.trim() === "" ? undefined : value;
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  return undefined;
 }
 
-function businessTitle(payload: Record<string, unknown>): string {
-  const named = pickString(payload, "legalName") ?? pickString(payload, "name") ?? pickString(payload, "fullName");
-  if (named !== undefined) return named;
-  const first = Object.values(payload)[0];
-  return first === undefined ? "Без названия" : formatValue(first);
+// Record title from the model's declared title attribute (S1 presentation contract) — no
+// hard-coded business-field guessing. A legacy model without presentation gets an honest
+// generic fallback.
+function businessTitle(payload: Record<string, unknown>, presentation: EntityPresentation): string {
+  const titled = pickScalar(payload, presentation.titleAttribute);
+  if (titled !== undefined) return titled;
+  return "Без названия";
+}
+
+// Subtitle chips: the declared list attributes with their model labels («ИНН 7707…» for supplier,
+// «Подразделение R&D» for position) — generic, ordered as the model declares.
+function subtitleValues(
+  payload: Record<string, unknown>,
+  presentation: EntityPresentation,
+): readonly { label: string; value: string }[] {
+  return presentation.listColumns
+    .map((column) => ({ label: column.label, value: pickScalar(payload, column.attribute) }))
+    .filter((entry): entry is { label: string; value: string } => entry.value !== undefined);
 }
 
 export function GoldenRecordScreen(props: GoldenRecordScreenProps) {
@@ -56,6 +74,7 @@ type BodyProps = Readonly<{ entityType: string; entityId: string }>;
 
 function GoldenRecordScreenBody(props: BodyProps) {
   const [tab, setTab] = useState<Tab>("overview");
+  const presentation = useEntityPresentation(props.entityType);
 
   const goldenQuery = useApiQuery(
     () =>
@@ -84,8 +103,8 @@ function GoldenRecordScreenBody(props: BodyProps) {
       <QueryView state={goldenQuery.state}>
         {(result) => {
           const golden = result.body;
-          const title = businessTitle(golden.payload);
-          const taxId = pickString(golden.payload, "taxId");
+          const title = businessTitle(golden.payload, presentation);
+          const subtitle = subtitleValues(golden.payload, presentation);
           return (
             <>
               <Panel>
@@ -98,9 +117,12 @@ function GoldenRecordScreenBody(props: BodyProps) {
                       <div className="dp-eyebrow">Эталонная запись · версия {golden.version}</div>
                       <h2>{title}</h2>
                       <div className="dp-entity-sub">
-                        {taxId === undefined ? null : <span>ИНН {taxId}</span>}
-                        <span>·</span>
-                        <span>{entityTypeLabel(golden.entityType)}</span>
+                        {subtitle.map((entry) => (
+                          <span key={entry.label}>
+                            {entry.label} {entry.value} <span aria-hidden="true">·</span>
+                          </span>
+                        ))}
+                        <span>{presentation.singular}</span>
                         <span>·</span>
                         <Badge tone={statusTone(golden.lifecycleState)}>
                           {label("lifecycleState", golden.lifecycleState)}
@@ -148,7 +170,11 @@ function GoldenRecordScreenBody(props: BodyProps) {
                       <small>Для каждого значения показано, из какой системы оно взято и по какому правилу выбрано.</small>
                     </div>
                   </div>
-                  <AttributeTable provenance={golden.provenance} payload={golden.payload} />
+                  <AttributeTable
+                    provenance={golden.provenance}
+                    payload={golden.payload}
+                    attributeLabel={presentation.attributeLabel}
+                  />
                 </Panel>
               ) : null}
 
@@ -157,7 +183,12 @@ function GoldenRecordScreenBody(props: BodyProps) {
               ) : null}
 
               {tab === "quality" ? (
-                <QualityPanel entityType={props.entityType} entityId={props.entityId} onChanged={goldenQuery.reload} />
+                <QualityPanel
+                  entityType={props.entityType}
+                  entityId={props.entityId}
+                  attributeLabel={presentation.attributeLabel}
+                  onChanged={goldenQuery.reload}
+                />
               ) : null}
 
               {tab === "duplicates" ? (
@@ -255,6 +286,7 @@ function GoldenRecordScreenBody(props: BodyProps) {
                     entityId={props.entityId}
                     baseVersion={golden.version}
                     payload={golden.payload}
+                    attributeLabel={presentation.attributeLabel}
                     onCreated={() => {
                       goldenQuery.reload();
                       requestsQuery.reload();
@@ -274,6 +306,7 @@ function GoldenRecordScreenBody(props: BodyProps) {
                       entityType={props.entityType}
                       entityId={props.entityId}
                       payload={golden.payload}
+                      attributeLabel={presentation.attributeLabel}
                       onChanged={goldenQuery.reload}
                     />
                   </details>

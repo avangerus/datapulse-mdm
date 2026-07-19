@@ -1,14 +1,19 @@
 import type { SourceRecordPreview } from "../../shared/api-types";
 import { Badge, EmptyState } from "../../shared/ui/primitives";
-import { attributeLabel } from "../../shared/i18n";
 import { formatValue } from "../../shared/format";
 
 export type ComparisonMatrixProps = Readonly<{
   left: SourceRecordPreview;
   right: SourceRecordPreview;
+  /** Model-driven attribute label (S1 presentation contract), passed by the owning screen. */
+  attributeLabel: (pathOrName: string) => string;
 }>;
 
-function attributeKeys(left: Record<string, unknown>, right: Record<string, unknown>): readonly string[] {
+function attributeKeys(
+  left: Record<string, unknown>,
+  right: Record<string, unknown>,
+  attributeLabel: (name: string) => string,
+): readonly string[] {
   const keys = new Set<string>([...Object.keys(left), ...Object.keys(right)]);
   return Array.from(keys).sort((a, b) => attributeLabel(a).localeCompare(attributeLabel(b), "ru"));
 }
@@ -17,7 +22,7 @@ function attributeKeys(left: Record<string, unknown>, right: Record<string, unkn
 // «совпадает / различие» verdict. Records are identified by their source system (the raw external id
 // stays out of the main view). Feature names / weights / scores are shown separately in a technical block.
 export function ComparisonMatrix(props: ComparisonMatrixProps) {
-  const keys = attributeKeys(props.left.payload, props.right.payload);
+  const keys = attributeKeys(props.left.payload, props.right.payload, props.attributeLabel);
 
   if (keys.length === 0) {
     return <EmptyState message="Атрибуты не найдены" />;
@@ -53,7 +58,7 @@ export function ComparisonMatrix(props: ComparisonMatrixProps) {
 
           return (
             <tr key={key}>
-              <td>{attributeLabel(key)}</td>
+              <td>{props.attributeLabel(key)}</td>
               <td className={cellClass}>{leftPresent ? leftText : "—"}</td>
               <td className={cellClass}>{rightPresent ? rightText : "—"}</td>
               <td>{verdict}</td>
