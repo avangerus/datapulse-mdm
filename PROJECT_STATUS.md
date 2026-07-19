@@ -20,11 +20,16 @@
 - OWNER DECISION: Consumer Delivery V1 назначен текущей итерацией **`P3-I3` (IN PROGRESS)**;
   Release Candidate перенесён на `P3-I4`, Production rollout — на `P3-I5`.
 - `P2-I1` — PARTIAL/DEFERRED: Synology Git Server даёт только bare git (нет PR/required CI).
-- Текущая итерация: `P3-I3` — Consumer Delivery V1; **S1 = ACCEPT / DONE (baseline `2ce7450`)**,
-  **S2 = ACCEPT / DONE (baseline `1173f9a`)**; текущий slice — **S3** (retention/GC и capacity
-  certification, сейчас — read-only blueprint round, реализация не начата). `P2-I4`
-  (operations readiness) и `P2-I5` (NFR/security) остаются PLANNED и являются обязательными
-  prerequisites до Release Candidate.
+- Текущая итерация: `P3-I3` — Consumer Delivery V1 (IN PROGRESS); **S1 = ACCEPT / DONE (baseline
+  `2ce7450`)**, **S2 = ACCEPT / DONE (baseline `1173f9a`)**, **S3a = ACCEPT / DONE (baseline
+  `763118f`)** — retention/GC принят владельцем окончательно (см. ACCEPT-баннер в разделе S3a).
+  Текущий slice — **S3b**: capacity certification Consumer Delivery V1 — 100 000 projected
+  records / 15 минут на зафиксированном локальном стенде; сертификация НЕ заявляется выше 100k и
+  не распространяется на произвольный byte-volume. Предложенный обязательный bundle
+  (`tools/proposed/*`, состояние C4 @ `763118f`) НЕ установлен: S3b добавит финальную
+  release-capacity wiring, и единственная human-install будет выполнена один раз после принятия
+  S3b. `P2-I4` (operations readiness) и `P2-I5` (NFR/security) остаются PLANNED и являются
+  обязательными prerequisites до Release Candidate.
 - До production: эксплуатационная готовность (`P2-I4`), NFR/security (`P2-I5`), UAT/pilot,
   Release Candidate (`P3-I4`) и контролируемый rollout (`P3-I5`).
 
@@ -63,7 +68,7 @@ Exit gate: ...
 | `P2-I5` | NFR и security | Load/soak, concurrency, tenant penetration, dependency/license checks | PLANNED |
 | `P3-I1` | Supplier Stewardship vertical slice | Рабочий контур ответственного за данные (Обзор, Мастер-данные, Проверка дублей, Заявки, Качество) на реальных API; два раунда независимого UX-аудита пройдены (R1, R2); Публикации и онбординг источников вынесены в P3-I2 | ACCEPT |
 | `P3-I2` | Source onboarding & mapping vertical slice | Контур интеграционного специалиста: источник → CSV → объект → сопоставление → dry run → активация → реальная загрузка через конвейер → мастер-записи; V0018 Control Plane, роль mdm:configure | DONE (CSV) |
-| `P3-I3` | Consumer delivery V1 | Внешний потребитель безопасно обновляет свою локальную реплику периодическим immutable snapshot только явно опубликованного current state | IN PROGRESS (S1 = ACCEPT @ `2ce7450`; S2 = ACCEPT/DONE @ `1173f9a`; S3 = текущий slice) |
+| `P3-I3` | Consumer delivery V1 | Внешний потребитель безопасно обновляет свою локальную реплику периодическим immutable snapshot только явно опубликованного current state | IN PROGRESS (S1 = ACCEPT @ `2ce7450`; S2 = ACCEPT/DONE @ `1173f9a`; S3a = ACCEPT/DONE @ `763118f`; S3b = текущий slice — capacity certification 100k/15 мин) |
 | `P3-I4` | Release Candidate | Freeze, tag `v0.1.0-rc.1`, SBOM, pinned/signed images, upgrade rehearsal; prerequisites: `P2-I4`, `P2-I5` | PLANNED |
 | `P3-I5` | Production rollout | Backup, миграция, canary, go/no-go и проверенный rollback | PLANNED |
 | `P4-I1` | Post-release stabilization | 24–72 часа наблюдения, triage и подтверждённые SLO | PLANNED |
@@ -1536,6 +1541,24 @@ acknowledgement-контур, delivery status/quarantine HTTP-поверхнос
 Bundle не устанавливался; git add/commit не выполнялись (оставлено в рабочем дереве). Статус —
 **READY FOR REVIEW, не самопринято**: `commit` делает координатор после независимых вердиктов
 Codd/Hoare; приёмка UX/безопасности/инвариантов — отдельным независимым проходом.
+
+> **P3-I3-S3a — ACCEPT / DONE (baseline `763118f`).** Владелец принял S3a окончательно. Принятая
+> цепочка: `c3b3088` (snapshot retention & GC — RECLAIMED tombstone, worker-driven reclaim,
+> retention guarantee, owner-410/foreign-404) → `758077d` (C1 — exact-current reclaim, ACK/GC
+> serialization + lock-class ordering, retention SLA floor, gate-integrity receipt) → `38cbbfb`
+> (C2 — overflow-safe janitor, deliverability-gated ack, durable ack recovery, mandatory
+> child-proof barrier) → `cf12842` (C3 — concurrent ACK-recovery, historical idempotent replay,
+> non-self-attesting child-proof) → `763118f` (C4 — external trust root: pinned root + inner
+> runner, гейт EXTERNAL_ROOT). Приняты: retention/GC, tombstone, owner-410/foreign-404, ACK↔GC,
+> durable ack recovery, historical replay и external trust root. Независимо подтверждено: Codd
+> PASS, Euclid PASS, Hoare PASS; live-линейка на чистом стенде — S1 23/23, S2 14/14, S3a 12/12,
+> mutation battery 6/6. Не переоткрывать S3a без нового исполняемого контрпримера. Предложенный
+> обязательный bundle (`tools/proposed/*`) НЕ установлен: S3b добавит финальную release-capacity
+> wiring, единственная human-install выполняется один раз после принятия S3b. Текущий slice —
+> **S3b** (capacity certification: 100 000 projected records / 15 минут на зафиксированном
+> локальном стенде; сертификация НЕ заявляется выше 100k и не распространяется на произвольный
+> byte-volume). Подраздел ниже — историческая READY-FOR-REVIEW запись первого прохода S3a;
+> корректирующие раунды C1–C4 задокументированы в `tools/proposed/README.md` и сообщениях коммитов.
 
 ### P3-I3-S3a — Snapshot retention & garbage collection (READY FOR REVIEW, не самопринято)
 
