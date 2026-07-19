@@ -31,12 +31,16 @@ public class PersistenceConfig {
             @Value("${datapulse.db-worker.url}") String workerUrl,
             @Value("${datapulse.db-worker.user}") String workerUser,
             @Value("${datapulse.db-worker.password}") String workerPassword,
-            @Value("${datapulse.db-worker.pool-size}") int workerPoolSize
+            @Value("${datapulse.db-worker.pool-size}") int workerPoolSize,
+            @Value("${datapulse.delivery.retention.cleanup-chunk-rows}") int deliveryCleanupChunkRows,
+            @Value("${datapulse.delivery.retention.cleanup-max-chunks-per-tick}") int deliveryCleanupMaxChunksPerTick
     ) {
         // Two least-privilege pools: app_runtime for tenant-scoped commands, app_worker for
         // the global cross-tenant pipeline claim/expire functions (V0014 REVOKEs those from
-        // app_runtime).
-        return PersistenceFactory.create(url, user, password, poolSize, workerUrl, workerUser, workerPassword, workerPoolSize);
+        // app_runtime). The delivery retention cleanup chunk size / per-tick chunk cap (P3-I3-S3c)
+        // bound the advisory-lock-free payload-delete sweep the app_worker pool drives each tick.
+        return PersistenceFactory.create(url, user, password, poolSize, workerUrl, workerUser, workerPassword, workerPoolSize,
+                deliveryCleanupChunkRows, deliveryCleanupMaxChunksPerTick);
     }
 
     @Bean

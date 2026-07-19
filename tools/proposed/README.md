@@ -790,6 +790,45 @@ bounded-GC remediation, когда release-gate станет зелёным; п�
 `pre-tool.mjs`/`verify-bundle.mjs`/`install-bundle.mjs` в bundle S3b НЕ трогались (их хэши = pending
 S3a-манифест).
 
+### P3-I3-S3c — bounded-GC remediation ВЫПОЛНЕНА; release-регистрация проведена
+
+Remediation по V0034 (split reclaim: `mdm_api.reclaim_one_delivery_snapshot` — tombstone под units-of-ms
+SNAP hold; `mdm_api.cleanup_reclaimed_delivery_payload` — advisory-lock-free chunked cleanup) сделала
+retention-секцию capacity GREEN (tombstone SNAP hold MAX ≈ 9 ms из 5 замеров @100k против 1.47 c RED). После
+этого регистрация из спецификации S3b проведена ЕДИНЫМ юнитом в `tools/proposed/*`:
+
+- **Новый STANDARD child-proof стейдж** `bounded-gc-barrier` (`tools/delivery-bounded-gc-barrier.mjs`,
+  G1–G8; G8 — контрпример Codd «конкурентный cleanup + abort → невидимый орфан», закрытый V0035): в
+  `full-gate-runner.mjs` (`stageBoundedGcBarrier` через observed `runChildProofStage`), в
+  `quality-gate.mjs` (`MANDATORY_STAGE_NAMES` + `CHILD_PROOF_STAGES` + `gateBoundedGcBarrierWired`, пин
+  `BOUNDED_GC_BARRIER_PROBE_SHA256`), в `pre-tool.mjs` (PROTECTED + allowlist).
+- **Новый STANDARD child-proof стейдж** `delivery-v0034-upgrade` (`tools/delivery-v0034-upgrade.mjs`):
+  populated-upgrade оракул V0033→V0034→V0035 (clean-install least privilege, byte-identity, V0035
+  orphan-repair, tombstone/cleanup end-to-end) по прецеденту `delivery-v0030-upgrade`; зарегистрирован
+  теми же тремя точками (runner `stageDeliveryV34Upgrade`, quality-gate пин
+  `DELIVERY_V34_UPGRADE_PROBE_SHA256` + mandatory + child-proof, pre-tool PROTECTED + allowlist).
+- **RELEASE-only стейдж** `capacity` (`tools/delivery-s3b-capacity.mjs`): `const RELEASE =
+  process.env.FULL_GATE_RELEASE === "1"` в обоих; `if (RELEASE) await stageCapacity()` в runner; `capacity`
+  в `MANDATORY_STAGE_NAMES` ТОЛЬКО под RELEASE, `gateCapacityWired()` вызывается только под RELEASE; пин
+  `CAPACITY_PROBE_SHA256`. Root `full-gate.mjs` в release-mode печатает ОТДЕЛЬНЫЙ токен `RELEASE CAPACITY
+  CERTIFIED` в дополнение к `ALL QUALITY GATES PASSED` (standard PASS не выдаётся за release-certified).
+- **Пины пересчитаны согласованно** (после correction-pass C1–C4: V0035, G8, v34-upgrade стейдж):
+  `RUNNER_SHA256` (root) = sha нового runner; `BOUNDED_GC_BARRIER_PROBE_SHA256 = 077e7313…`;
+  `DELIVERY_V34_UPGRADE_PROBE_SHA256 = 5827a263…` (после MINOR-2: чек №5 пинует schema-инвариант 14
+  таблиц mdm_delivery / 21 колонка delivery_snapshot вместо вакуумного non-empty; негатив доказан
+  временным ADD COLUMN-мутантом — чек красный, cols=22/21); `CAPACITY_PROBE_SHA256 = 76a021fb…` (проба переработана
+  в S3c — retention-секция bounded-GC + oracle digest V0024–V0035 — поэтому пин ≠ старый `5d52ec4c…`);
+  MANIFEST в `verify-bundle.mjs` пересчитан (full-gate/full-gate-runner/quality-gate/pre-tool/README/self).
+  `settings.json`/`e2e-phase1.mjs`/`install-bundle.mjs` НЕ менялись.
+- **Anti-false-green сохранён:** standard `full-gate` работает БЕЗ capacity и НЕ печатает release-токен;
+  release-mode без валидной capacity-расписки → RED (fail-closed); удалённая/gutted проба → нет
+  observe-nonce/receipt → RED; C4 parent-mutant по-прежнему RED по хешу.
+- **Live-верификация — в disposable clone** (по прецеденту C1–C4): `verify-bundle <sha>` → `install-bundle
+  <sha>` → standard `full-gate` PASS (без capacity, без release-токена) → `FULL_GATE_RELEASE=1 full-gate`
+  гоняет capacity-child (теперь GREEN) и печатает release-токен → release-mode без capacity-receipt RED →
+  `delivery-gate-proof-mutation-battery` C4 parent-mutant RED → INSTALL_FAULT install/rollback. Bundle НЕ
+  устанавливается этим проходом.
+
 ## Принципиальная граница (не решается внутри репозитория)
 
 Текстовый hook не может остановить команду, которая **не упоминает** защищённый путь:

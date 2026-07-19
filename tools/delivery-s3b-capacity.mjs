@@ -511,29 +511,73 @@ async function phaseFaults() {
   } finally { teardownConsumerDb(container); }
 }
 
-// Time reclaim(1) inside ONE isolated transaction. The config lower to protected=2 is written UNCOMMITTED,
-// so the live PipelineWorker (a separate transaction, polling every 1s) reads the still-shielded committed
-// value via MVCC and never races us; our own reclaim(1) inside the transaction sees protected=2 (its own
-// write) and reclaims the single lapsed candidate. psql \timing gives the exact reclaim statement duration =
-// the SNAP advisory-lock hold for tombstoning + deleting one 100k generation's items + parts.
-function timedIsolatedReclaim(protectedRestore) {
+// Measure ONE bounded TOMBSTONE (transaction A, mdm_api.reclaim_one_delivery_snapshot) inside an isolated
+// transaction. The config lower to protected=2 is written UNCOMMITTED, so the live PipelineWorker (a
+// separate transaction) reads the still-shielded committed value via MVCC and never races us; our own
+// reclaim_one() inside the transaction sees protected=2 (its own write) and tombstones the single oldest
+// lapsed candidate. psql \timing gives the exact reclaim_one statement duration = the SNAP advisory-lock
+// hold for tombstoning ONE 100k generation — a one-row UPDATE + one audit + one outbox; the heavy payload
+// DELETE is DEFERRED to cleanup (transaction B), so this hold is bounded to units-to-tens of ms.
+function timedIsolatedTombstone(protectedRestore) {
   const script = `\\timing on
 BEGIN;
 UPDATE mdm_delivery.delivery_config SET retention_protected_generations=2;
-SELECT 'RECLAIM_RESULT='||mdm_api.reclaim_delivery_snapshots(1);
+SELECT 'TOMBSTONE_ID='||coalesce(mdm_api.reclaim_one_delivery_snapshot()::text,'NULL');
 UPDATE mdm_delivery.delivery_config SET retention_protected_generations=${protectedRestore};
 COMMIT;
 `;
   const r = compose(["exec", "-T", "database", "psql", "-U", "postgres", "-d", "datapulse", "-v", "ON_ERROR_STOP=1"], { input: script });
   const out = ((r.stdout ?? "") + (r.stderr ?? ""));
-  if (r.status !== 0) fail(`isolated reclaim failed: ${out.slice(-500)}`);
+  if (r.status !== 0) fail(`isolated tombstone failed: ${out.slice(-500)}`);
   const lines = out.split(/\r?\n/);
-  const idx = lines.findIndex((l) => l.includes("RECLAIM_RESULT="));
-  if (idx < 0) fail(`isolated reclaim: no RECLAIM_RESULT in output: ${out.slice(-400)}`);
-  const reclaimed = Number(lines[idx].split("RECLAIM_RESULT=")[1].trim());
+  const idx = lines.findIndex((l) => l.includes("TOMBSTONE_ID="));
+  if (idx < 0) fail(`isolated tombstone: no TOMBSTONE_ID in output: ${out.slice(-400)}`);
+  const reclaimedId = lines[idx].split("TOMBSTONE_ID=")[1].trim();
   const timeLine = lines.slice(idx).find((l) => /^Time:\s/.test(l.trim()));
-  const snapHoldMs = timeLine ? Number(timeLine.trim().replace(/^Time:\s*/, "").replace(/\s*ms.*$/, "")) : null;
-  return { reclaimed, snapHoldMs };
+  const tombstoneHoldMs = timeLine ? Number(timeLine.trim().replace(/^Time:\s*/, "").replace(/\s*ms.*$/, "")) : null;
+  return { reclaimedId, tombstoneHoldMs };
+}
+
+// Prove the cleanup unit (transaction B) holds ZERO advisory locks: run one chunk in an OPEN transaction
+// and, in the SAME backend, count this backend's advisory locks (must be 0 — cleanup never takes SNAP),
+// then roll back so nothing is consumed.
+function cleanupAdvisoryLockCount(chunkRows) {
+  const out = dbQuery(`BEGIN; SELECT mdm_api.cleanup_reclaimed_delivery_payload(${chunkRows}); SELECT 'ADV='||count(*) FROM pg_locks WHERE locktype='advisory' AND pid=pg_backend_pid(); ROLLBACK;`, { allowFail: true });
+  return Number((out.match(/ADV=(\d+)/) || [])[1] ?? "-1");
+}
+
+// Drain ALL dirty tombstones with the production cleanup unit in bounded chunks, each its OWN transaction
+// holding NO advisory lock. Captures per-chunk SQL \timing max and the end-to-end wall time.
+function timedCleanup(chunkRows) {
+  const perChunk = []; let calls = 0; let totalRows = 0; const start = nowMs();
+  for (;;) {
+    const r = compose(["exec", "-T", "database", "psql", "-U", "postgres", "-d", "datapulse", "-v", "ON_ERROR_STOP=1"],
+      { input: `\\timing on\nSELECT 'CLEAN='||mdm_api.cleanup_reclaimed_delivery_payload(${chunkRows});` });
+    const out = ((r.stdout ?? "") + (r.stderr ?? ""));
+    if (r.status !== 0) fail(`cleanup failed: ${out.slice(-400)}`);
+    const del = Number((out.match(/CLEAN=(\d+)/) || [])[1] ?? "0");
+    const tl = out.split(/\r?\n/).find((l) => /^Time:\s/.test(l.trim()));
+    if (tl && del > 0) perChunk.push(Number(tl.trim().replace(/^Time:\s*/, "").replace(/\s*ms.*$/, "")));
+    calls++; totalRows += del;
+    if (del === 0) break;
+    if (calls > 5000) fail("cleanup did not converge in 5000 calls");
+  }
+  return { cleanupTotalMs: nowMs() - start, cleanupPerChunkMaxMs: perChunk.length ? Math.max(...perChunk) : 0, cleanupCalls: calls, cleanupRows: totalRows };
+}
+
+// Async payload drain (a single psql session running many autocommit cleanup statements, each its own
+// transaction) used to run cleanup CONCURRENTLY with a build so the build can be shown not to starve.
+function cleanupDrainAsync(chunkRows, maxCalls = 400) {
+  return new Promise((res, rej) => {
+    const cid = dbContainerName();
+    const script = Array.from({ length: maxCalls }, () => `SELECT mdm_api.cleanup_reclaimed_delivery_payload(${chunkRows});`).join("\n") + "\n";
+    const child = spawn("docker", ["exec", "-i", cid, "psql", "-tA", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "datapulse"], { encoding: "utf8" });
+    let out = ""; let err = "";
+    child.stdout.on("data", (d) => { out += d; });
+    child.stderr.on("data", (d) => { err += d; });
+    child.on("close", (code) => (code === 0 ? res({ out }) : rej(new Error(`cleanup drain exit ${code}: ${err.slice(-300)}`))));
+    child.stdin.end(script);
+  });
 }
 
 async function phaseReclaim() {
@@ -542,54 +586,104 @@ async function phaseReclaim() {
   const sub = st.subscriptionId;
   const saved = dbQuery("SELECT retention_min_hours||','||retention_freshness_multiplier||','||retention_protected_generations FROM mdm_delivery.delivery_config LIMIT 1;");
   const savedProtected = saved.split(",")[2];
+  const expectedParts = Math.ceil(ITEM_TARGET / 1000);
+  const chunkRows = Number(process.env.S3B_CLEANUP_CHUNK || 5000);
+  const SAMPLES = 5;
+  const NGEN = SAMPLES + 3; // 5 lapsed-eligible (measured) + current + 2 protected previous
+  const SHIELD = 1000000;
   // Shield against the live worker sweep during setup: raise protected_generations huge (never lowers the floor).
-  dbQuery("UPDATE mdm_delivery.delivery_config SET retention_protected_generations=1000000;");
+  // Each isolated tombstone measurement lowers protected to 2 UNCOMMITTED and restores to SHIELD (not the saved
+  // value), so BETWEEN samples the committed value stays SHIELD and the live worker never tombstones our lapsed
+  // generations out from under the next sample. The finally block restores the real saved config.
+  dbQuery(`UPDATE mdm_delivery.delivery_config SET retention_protected_generations=${SHIELD};`);
   const built = [];
   try {
-    // Build 4 generations of the SAME 100k dataset so the oldest is beyond current + 2 previous.
-    for (let i = 0; i < 4; i++) {
+    // Build NGEN generations of the SAME 100k dataset so the oldest SAMPLES are beyond current + 2 previous.
+    for (let i = 0; i < NGEN; i++) {
       const b = await api("POST", `/delivery/subscriptions/${sub}/snapshots`, consumerTok, {}, 202);
       const m = await pollReady(b.body.commandId, consumerTok, 800_000);
       built.push({ snapshotId: m.snapshotId, generation: m.generation, itemCount: m.itemCount, byteCount: m.byteCount });
     }
-    const oldest = built[0], current = built[3];
-    if (snapItemCount(oldest.snapshotId) !== ITEM_TARGET) fail(`reclaim precondition: oldest gen not 100k (${snapItemCount(oldest.snapshotId)})`);
-    // Backdate ONLY the oldest snapshot's pinned guarantee into the past (session_replication_role bypasses the
-    // immutability trigger for this single fixture UPDATE — never lowers the 24/2/2 floor). Same idiom as S3a makeLapsed.
-    dbQuery(`SET session_replication_role = replica; UPDATE mdm_delivery.delivery_snapshot SET retained_at_least_until = now() - interval '3600 seconds' WHERE tenant_id='${T1}' AND id='${oldest.snapshotId}'; SET session_replication_role = DEFAULT;`);
+    const lapsed = built.slice(0, SAMPLES);        // oldest SAMPLES generations -> eligible once backdated
+    const protectedGens = built.slice(SAMPLES);    // current + 2 previous, must stay READY/downloadable
+    for (const g of lapsed) if (snapItemCount(g.snapshotId) !== ITEM_TARGET) fail(`reclaim precondition: gen ${g.generation} not 100k (${snapItemCount(g.snapshotId)})`);
+    // Backdate the pinned guarantee of the oldest SAMPLES snapshots into the past (session_replication_role
+    // bypasses the immutability trigger for these fixture UPDATEs only — never lowers the 24/2/2 floor).
+    dbQuery(`SET session_replication_role = replica; UPDATE mdm_delivery.delivery_snapshot SET retained_at_least_until = now() - interval '3600 seconds' WHERE tenant_id='${T1}' AND id IN (${lapsed.map((g) => `'${g.snapshotId}'`).join(",")}); SET session_replication_role = DEFAULT;`);
 
-    const storageBefore = deliveryStorageBytes();
-    const oldestBytesBefore = snapPartBytes(oldest.snapshotId);
+    const physicalRelSizeBefore = deliveryStorageBytes();
+    let logicalFreedBytes = 0;
 
-    // Deterministic SNAP-hold measurement (worker-race-free; see timedIsolatedReclaim).
-    const { reclaimed, snapHoldMs } = timedIsolatedReclaim(savedProtected);
+    // ---- 5-SAMPLE bounded-tombstone SNAP-hold measurement (MVCC-shielded, worker-race-free) ----
+    const holds = []; const reclaimedIds = []; const evidenceOk = []; const metadataOk = [];
+    for (let s = 0; s < SAMPLES; s++) {
+      // timedIsolatedTombstone measures reclaim_one under SNAP; the RECLAIMED tombstone is UNCOMMITTED
+      // during the isolated tx, so the live worker cannot delete its payload before COMMIT — the SNAP-hold
+      // time therefore reflects tombstone-only work (payload retention under SNAP is proven deterministically
+      // by the bounded-GC barrier G1). It restores protected to SHIELD (not the saved value) so the next
+      // sample's lapsed candidate is not reclaimed by the live worker between samples.
+      const { reclaimedId, tombstoneHoldMs } = timedIsolatedTombstone(SHIELD);
+      if (!/^[0-9a-f-]{36}$/.test(reclaimedId)) fail(`sample ${s}: reclaim_one returned ${reclaimedId} (expected a tombstoned generation)`);
+      holds.push(tombstoneHoldMs); reclaimedIds.push(reclaimedId);
+      if (snapState(reclaimedId) !== "RECLAIMED") fail(`sample ${s}: state ${snapState(reclaimedId)} != RECLAIMED`);
+      // audit/outbox (written once by reclaim_one, never re-emitted by cleanup) and immutable tombstone
+      // metadata are worker-race-free.
+      const auditN = Number(dbQuery(`SELECT count(*) FROM mdm_audit.audit_event WHERE tenant_id='${T1}' AND action='delivery-snapshot.reclaimed' AND object_id='${reclaimedId}';`));
+      const outboxN = Number(dbQuery(`SELECT count(*) FROM mdm_delivery.outbox_event WHERE tenant_id='${T1}' AND event_type='delivery-snapshot.reclaimed.v1' AND aggregate_id='${reclaimedId}';`));
+      const freed = Number(dbQuery(`SELECT coalesce((SELECT (details->>'freedBytes')::bigint FROM mdm_audit.audit_event WHERE tenant_id='${T1}' AND action='delivery-snapshot.reclaimed' AND object_id='${reclaimedId}' LIMIT 1),0);`));
+      evidenceOk.push(auditN === 1 && outboxN === 1);
+      const g = lapsed.find((x) => x.snapshotId === reclaimedId);
+      const tomb = dbQuery(`SELECT generation||'|'||item_count||'|'||coalesce(stream_sha256,'-') FROM mdm_delivery.delivery_snapshot WHERE tenant_id='${T1}' AND id='${reclaimedId}';`);
+      metadataOk.push(g ? tomb.startsWith(`${g.generation}|${ITEM_TARGET}|`) : false);
+      logicalFreedBytes += freed;
+    }
+    const tombstoneSnapHoldMaxMs = Math.max(...holds);
+    const reclaimedCount = Number(dbQuery(`SELECT count(*) FROM mdm_delivery.delivery_snapshot WHERE tenant_id='${T1}' AND subscription_id='${sub}' AND state='RECLAIMED';`));
+    const onePerCall = new Set(reclaimedIds).size === SAMPLES && reclaimedCount === SAMPLES;
+    const protectionOk = protectedGens.every((g) => snapState(g.snapshotId) === "READY" && snapPartCount(g.snapshotId) === expectedParts);
+    const evidenceAll = evidenceOk.every(Boolean);
+    const metadataAll = metadataOk.every(Boolean);
 
-    if (reclaimed !== 1) fail(`reclaim: expected exactly 1 reclaimed, got ${reclaimed}`);
-    if (snapState(oldest.snapshotId) !== "RECLAIMED") fail(`reclaim: oldest state ${snapState(oldest.snapshotId)} != RECLAIMED`);
-    if (snapItemCount(oldest.snapshotId) !== 0 || snapPartCount(oldest.snapshotId) !== 0) fail(`reclaim: payload not freed (items=${snapItemCount(oldest.snapshotId)} parts=${snapPartCount(oldest.snapshotId)})`);
-    // Tombstone metadata preserved (immutable): generation/item_count/stream_sha256 kept on the RECLAIMED row.
-    const tomb = dbQuery(`SELECT generation||'|'||item_count||'|'||coalesce(stream_sha256,'-') FROM mdm_delivery.delivery_snapshot WHERE tenant_id='${T1}' AND id='${oldest.snapshotId}';`);
-    if (!tomb.startsWith(`${oldest.generation}|${ITEM_TARGET}|`)) fail(`reclaim: tombstone metadata not preserved (${tomb})`);
-    // current + previous protected & still fully downloadable (parts present).
-    if (snapState(current.snapshotId) !== "READY" || snapPartCount(current.snapshotId) !== Math.ceil(ITEM_TARGET / 1000)) fail("reclaim: current generation not fully retained/downloadable");
-    for (const g of [built[1], built[2]]) if (snapState(g.snapshotId) !== "READY" || snapPartCount(g.snapshotId) < 1) fail(`reclaim: protected previous gen ${g.generation} not retained`);
-    // audit + outbox tombstone evidence
-    const auditN = Number(dbQuery(`SELECT count(*) FROM mdm_audit.audit_event WHERE tenant_id='${T1}' AND action='delivery-snapshot.reclaimed' AND object_id='${oldest.snapshotId}';`));
-    const outboxN = Number(dbQuery(`SELECT count(*) FROM mdm_delivery.outbox_event WHERE tenant_id='${T1}' AND event_type='delivery-snapshot.reclaimed.v1' AND aggregate_id='${oldest.snapshotId}';`));
-    if (auditN !== 1 || outboxN !== 1) fail(`reclaim: audit/outbox evidence ${auditN}/${outboxN} != 1/1`);
-    const storageAfter = deliveryStorageBytes();
+    // ---- cleanup: advisory-lock-free + concurrent build does not starve ----
+    const advDuringCleanup = cleanupAdvisoryLockCount(chunkRows); // must be 0 (cleanup never takes SNAP)
+    // Run the payload drain of all SAMPLES tombstones CONCURRENTLY with a fresh build of the SAME
+    // subscription; the build must complete within the SLA because the heavy DELETE no longer holds SNAP.
+    const drainPromise = cleanupDrainAsync(chunkRows);
+    const tBuild0 = nowMs();
+    const cb = await api("POST", `/delivery/subscriptions/${sub}/snapshots`, consumerTok, {}, 202);
+    const cbm = await pollReady(cb.body.commandId, consumerTok, 800_000);
+    const concurrentBuildMs = nowMs() - tBuild0;
+    await drainPromise;
+    if (cbm.itemCount !== ITEM_TARGET) fail(`concurrent build itemCount ${cbm.itemCount} != ${ITEM_TARGET}`);
+    // any remaining dirty tombstones (the live worker + our async drain race the same SKIP-LOCKED queue) -> finish deterministically
+    const cleanupMetrics = timedCleanup(chunkRows);
+    const drained = lapsed.every((g) => snapItemCount(g.snapshotId) === 0 && snapPartCount(g.snapshotId) === 0);
+    const metadataAfterDrain = lapsed.every((g) => dbQuery(`SELECT generation||'|'||item_count FROM mdm_delivery.delivery_snapshot WHERE tenant_id='${T1}' AND id='${g.snapshotId}';`) === `${g.generation}|${ITEM_TARGET}`);
+    const concurrentBuildOk = concurrentBuildMs <= SLA_SECONDS * 1000 && cbm.itemCount === ITEM_TARGET;
+
+    const physicalRelSizeAfterCleanup = deliveryStorageBytes();
+    dbQuery(`VACUUM mdm_delivery.delivery_snapshot_item; VACUUM mdm_delivery.delivery_snapshot_part;`, { allowFail: true });
+    const physicalRelSizeAfterVacuum = deliveryStorageBytes();
 
     const rec = {
-      generations: built.map((b) => b.generation), reclaimedGeneration: oldest.generation,
-      reclaimedItems: ITEM_TARGET, snapHoldMs, reclaimStatementMs: snapHoldMs,
-      oldestFreedBytes: oldestBytesBefore, storageBeforeBytes: storageBefore, storageAfterBytes: storageAfter,
-      storageReductionBytes: storageBefore - storageAfter, auditN, outboxN,
-      snapHoldUnder1s: snapHoldMs !== null && snapHoldMs < 1000,
+      samples: SAMPLES, generations: built.map((b) => b.generation), reclaimedGenerations: reclaimedIds.length,
+      reclaimedItemsEach: ITEM_TARGET,
+      tombstoneSnapHoldSamplesMs: holds, tombstoneSnapHoldMaxMs,
+      cleanupTotalMs: cleanupMetrics.cleanupTotalMs, cleanupPerChunkMaxMs: cleanupMetrics.cleanupPerChunkMaxMs,
+      cleanupChunkRows: chunkRows, cleanupCalls: cleanupMetrics.cleanupCalls, advisoryLocksDuringCleanup: advDuringCleanup,
+      concurrentBuildMs, logicalFreedBytes,
+      physicalRelSizeBefore, physicalRelSizeAfterCleanup, physicalRelSizeAfterVacuum,
+      // exact PASS/RED fields
+      onePerCallAndProtection: onePerCall && protectionOk,
+      tombstoneSnapHoldMaxUnder1s: tombstoneSnapHoldMaxMs < 1000,
+      auditOutboxOneEachAndMetadata: evidenceAll && metadataAll,
+      cleanupNoAdvisoryAndBuildNotStarved: advDuringCleanup === 0 && concurrentBuildOk,
+      cleanupDrainedToZeroMetadataPreserved: drained && metadataAfterDrain,
     };
     saveState({ reclaim: rec });
-    log(`RECLAIM: reclaimed gen ${oldest.generation} (${ITEM_TARGET} items) with SNAP hold ${snapHoldMs}ms (isolated); ${(oldestBytesBefore / 1e6).toFixed(1)}MB of LOGICAL part payload deleted (sum of part byte_count — the product's own outbox freedBytes measure; NOT an immediate disk saving: physical relation size is unchanged until VACUUM, and the on-disk part payload is TOAST-compressed to a fraction of this); current+2 previous retained; audit/outbox 1/1; SNAP<1s=${rec.snapHoldUnder1s}`);
-    if (!rec.snapHoldUnder1s) {
-      log(`*** RETENTION DESIGN-BOUND VIOLATED: SNAP hold ${snapHoldMs}ms >= 1000ms at ${ITEM_TARGET} items. Reclaim correctness holds, but the single-transaction tombstone+bulk-delete blocks a concurrent same-subscription build for ~${(snapHoldMs / 1000).toFixed(2)}s. S3b must NOT be declared a clean PASS on retention/GC; see PROJECT_STATUS.md for the bounded-GC remediation proposal. ***`);
+    log(`RECLAIM (bounded GC): ${SAMPLES} tombstones of ${ITEM_TARGET}-item generations; tombstone SNAP hold MAX=${tombstoneSnapHoldMaxMs.toFixed(2)}ms (samples ${holds.map((h) => h.toFixed(1)).join("/")}; bound <1000ms=${rec.tombstoneSnapHoldMaxUnder1s}); cleanup advisory-locks=${advDuringCleanup}; concurrent build ${(concurrentBuildMs / 1000).toFixed(1)}s (<SLA=${concurrentBuildOk}); cleanup per-chunk MAX=${cleanupMetrics.cleanupPerChunkMaxMs.toFixed(1)}ms over ${cleanupMetrics.cleanupCalls} calls, total ${(cleanupMetrics.cleanupTotalMs / 1000).toFixed(1)}s; logical freed ${(logicalFreedBytes / 1e6).toFixed(1)}MB; physical items+parts ${(physicalRelSizeBefore / 1e6).toFixed(1)}->${(physicalRelSizeAfterCleanup / 1e6).toFixed(1)}MB (unchanged until VACUUM) ->${(physicalRelSizeAfterVacuum / 1e6).toFixed(1)}MB after VACUUM; drained-to-zero=${drained} metadata-preserved=${metadataAfterDrain}`);
+    if (!rec.tombstoneSnapHoldMaxUnder1s) {
+      log(`*** RETENTION DESIGN-BOUND VIOLATED: tombstone SNAP hold MAX ${tombstoneSnapHoldMaxMs}ms >= 1000ms at ${ITEM_TARGET} items. ***`);
     }
     return rec;
   } finally {
@@ -607,9 +701,10 @@ async function phaseReclaim() {
 // the release runner exactly like verifyBarrierReceipt.
 const CAPACITY_RECEIPT_PROTOCOL = "datapulse-delivery-s3b-capacity/1";
 const CAPACITY_OBSERVE_MARK = "[s3b-capacity-observed]";
-// The COMPLETE set of mandatory capacity checks — exactly this set. The final check is the retention
-// SNAP-hold design-bound; it is currently RED at 100k, so no release receipt is producible until the
-// bounded-GC remediation lands (this is intentional: the release gate must fail-closed on it).
+// The COMPLETE set of mandatory capacity checks — exactly this set. The retention block is the P3-I3-S3c
+// bounded-GC set (replacing the S3b single "SNAP hold < 1s"): the SNAP-holding TOMBSTONE hold MAX over 5
+// samples must be < 1s, the heavy payload DELETE must run advisory-lock-free without starving a concurrent
+// build, and cleanup must drain to zero resumably. A run that fails any of them produces no release receipt.
 const CAPACITY_MANDATORY_CHECKS = [
   "cold: T_e2e<=900s", "cold: manifest itemCount==100000", "cold: current PUBLISH==100000",
   "cold: replica rows==100000", "cold: partCount==100", "cold: part identity/order/sha/header verified",
@@ -619,12 +714,15 @@ const CAPACITY_MANDATORY_CHECKS = [
   "fault: tampered part REJECTED at byte-level (disable->installs)",
   "fault: kill/error inside atomic install rolled back, no INSTALLED ack",
   "fault: deadline/start-window REJECTED, no ack (disable->installs)",
-  "reclaim: exactly 1 eligible generation reclaimed, items/parts freed, current+2 previous retained, audit/outbox 1/1",
-  "reclaim: SNAP hold < 1s",
+  "reclaim: exactly one generation tombstoned per reclaim_one call; current+2 previous retained",
+  "reclaim: tombstone SNAP hold MAX < 1s over 5 samples @100k (no single multi-generation transaction)",
+  "reclaim: audit/outbox exactly 1/1 per reclaimed generation; tombstone metadata preserved",
+  "reclaim: cleanup is advisory-lock-free and a concurrent build does not starve",
+  "reclaim: cleanup chunked and resumable — payload drained to zero, metadata preserved",
 ];
 function capacityOracleDigest(rootDir) {
   const dir = join(rootDir, "database", "migrations");
-  const files = readdirSync(dir).filter((f) => /^V00(24|25|26|30|31|32|33)__.*\.sql$/u.test(f)).sort();
+  const files = readdirSync(dir).filter((f) => /^V00(24|25|26|30|31|32|33|34|35)__.*\.sql$/u.test(f)).sort();
   const h = createHash("sha256");
   for (const f of files) h.update(readFileSync(join(dir, f)));
   return h.digest("hex");
@@ -756,26 +854,28 @@ async function main() {
       const repeat = await phaseRepeat();
       const faults = await phaseFaults();
       const reclaim = await phaseReclaim();
-      const receipt = { hardware: hw, stackUpMs: upMs, seed, cold, repeat, faults, reclaim, project: PROJECT, itemTarget: ITEM_TARGET };
-      const receiptPath = join(ROOT, "tools", `s3b-capacity-receipt.json`);
-      writeFileSync(receiptPath, JSON.stringify(receipt, null, 2));
+      const report = { schemaVersion: 2, status: "GREEN", hardware: hw, stackUpMs: upMs, seed, cold, repeat, faults, reclaim, project: PROJECT, itemTarget: ITEM_TARGET };
+      const reportPath = join(ROOT, "tools", `s3b-capacity-report.json`);
+      writeFileSync(reportPath, JSON.stringify(report, null, 2));
       log(`\n=== S3B CAPACITY CERTIFICATION SUMMARY ===`);
       log(`cold   T_e2e=${(cold.timings.T_e2e / 1000).toFixed(1)}s  repeat T_e2e=${(repeat.timings.T_e2e / 1000).toFixed(1)}s  (SLA ${SLA_SECONDS}s)`);
       log(`items=${cold.itemCount} parts=${cold.partCount} bytes=${cold.byteCount} streamSha=${cold.streamSha256}`);
       log(`profile p50/p95/max item bytes = ${cold.profile.p50ItemBytes}/${cold.profile.p95ItemBytes}/${cold.profile.maxItemBytes}, stream ${cold.profile.streamBytes} bytes`);
-      log(`reclaim SNAP hold ~${reclaim.snapHoldMs}ms (<1s=${reclaim.snapHoldUnder1s}); logical payload deleted ${(reclaim.oldestFreedBytes / 1e6).toFixed(1)}MB (not an immediate disk saving; see RECLAIM line)`);
-      log(`receipt -> ${receiptPath}`);
+      log(`reclaim (bounded GC): tombstone SNAP hold MAX=${reclaim.tombstoneSnapHoldMaxMs.toFixed(2)}ms (<1s=${reclaim.tombstoneSnapHoldMaxUnder1s}); cleanup advisory-locks=${reclaim.advisoryLocksDuringCleanup}; concurrent build ${(reclaim.concurrentBuildMs / 1000).toFixed(1)}s; cleanup per-chunk MAX=${reclaim.cleanupPerChunkMaxMs.toFixed(1)}ms; logical freed ${(reclaim.logicalFreedBytes / 1e6).toFixed(1)}MB`);
+      log(`report -> ${reportPath}`);
       // Disposable cleanup runs on PASS as well as on fault/timeout.
       stackDown();
-      // The delivery envelope (build->install->ack <= 900s, faults, determinism) is certified, but the
-      // retention/GC SNAP-hold design-bound (< 1s) is authoritative for the slice: a violation is a
-      // fail-loud RED (the slice must NOT be declared PASS), not a warning. Gate/release use the same exit.
-      if (!reclaim.snapHoldUnder1s) {
+      // The retention/GC bounded set is authoritative for the slice: a violation of ANY retention mandatory
+      // check is a fail-loud RED (the slice must NOT be declared PASS), not a warning.
+      const retentionGreen = reclaim.onePerCallAndProtection && reclaim.tombstoneSnapHoldMaxUnder1s
+        && reclaim.auditOutboxOneEachAndMetadata && reclaim.cleanupNoAdvisoryAndBuildNotStarved
+        && reclaim.cleanupDrainedToZeroMetadataPreserved;
+      if (!retentionGreen) {
         clearTimeout(watchdog);
-        log(`S3B CAPACITY: delivery envelope CERTIFIED, but retention SNAP-hold ${reclaim.snapHoldMs}ms >= 1000ms -> slice RED (bounded-GC remediation required).`);
+        log(`S3B CAPACITY: delivery envelope certified, but a retention/bounded-GC mandatory check is RED (tombstoneMax<1s=${reclaim.tombstoneSnapHoldMaxUnder1s}, onePerCall+protection=${reclaim.onePerCallAndProtection}, evidence+meta=${reclaim.auditOutboxOneEachAndMetadata}, cleanup-no-advisory+build=${reclaim.cleanupNoAdvisoryAndBuildNotStarved}, drained+meta=${reclaim.cleanupDrainedToZeroMetadataPreserved}) -> slice RED.`);
         process.exit(3);
       }
-      // Genuine full pass (incl. SNAP<1s): emit the release child-proof observation + HMAC receipt.
+      // Genuine full pass (incl. bounded-GC retention set): emit the release child-proof observation + HMAC receipt.
       emitCapacityProof();
       log(`ALL S3B CAPACITY PHASES PASSED`);
     } else if (phase === "up") { await stackUp(); }

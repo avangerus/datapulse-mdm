@@ -9,11 +9,13 @@ public final class PersistenceFactory {
 
     public static Persistence create(
             String url, String user, String password, int poolSize,
-            String workerUrl, String workerUser, String workerPassword, int workerPoolSize) {
+            String workerUrl, String workerUser, String workerPassword, int workerPoolSize,
+            int deliveryCleanupChunkRows, int deliveryCleanupMaxChunksPerTick) {
         Db db = null;
         try {
             db = new Db(url, user, password, poolSize);
-            return new Persistence(db, new Db(workerUrl, workerUser, workerPassword, workerPoolSize));
+            return new Persistence(db, new Db(workerUrl, workerUser, workerPassword, workerPoolSize),
+                    deliveryCleanupChunkRows, deliveryCleanupMaxChunksPerTick);
         } catch (RuntimeException failure) {
             if (db != null) {
                 db.close();

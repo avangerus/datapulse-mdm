@@ -1,0 +1,70 @@
+{
+  "schemaVersion": 1,
+  "report": "s3b-capacity",
+  "status": "RED",
+  "verdict": "delivery envelope certified (100k build->install->ack, faults, determinism); retention/GC SNAP-hold design-bound (< 1s) VIOLATED at 100k -> slice RED",
+  "baselineCommit": "3adfeed",
+  "sliceContext": "P3-I3-S3b capacity certification (single-transaction retention janitor mdm_api.reclaim_delivery_snapshots)",
+  "dataset": {
+    "oracle": "delivery build/retention migrations V0024,V0025,V0026,V0030,V0031,V0032,V0033",
+    "oracleDigestSha256": "f92dada5cdb644ab0b11e47175d485c8dc98feae3f9ce4d28d70ac319e42c075",
+    "itemTarget": 100000
+  },
+  "hardware": {
+    "hostCpus": "24",
+    "hostMemGB": "103",
+    "node": "v22.18.0",
+    "dockerServer": "29.5.3",
+    "dockerNCPU": 24,
+    "dockerMemBytes": 50514231296,
+    "postgres": "18.4",
+    "java": "25"
+  },
+  "envelope": {
+    "itemCount": 100000,
+    "partCount": 100,
+    "byteCount": 27688895,
+    "streamSha256": "cda39bb6cbd34df1c3b073999c1f4cdab65e2d62a2dea464cd4d30343350ead6",
+    "itemBytes": { "min": 273, "p50": 277, "p95": 277, "max": 278 }
+  },
+  "timingsMs": {
+    "stackUp": 23956,
+    "seed": 12146,
+    "cold_T_e2e": 10620,
+    "cold_T_build": 6316,
+    "cold_T_download": 792,
+    "cold_T_atomic_install": 2709,
+    "cold_T_ack": 17,
+    "repeat_T_e2e": 9521
+  },
+  "checks": {
+    "cold_T_e2e_under_900s": { "pass": true, "value_ms": 10620 },
+    "cold_itemCount_100000": { "pass": true },
+    "cold_currentPublish_100000": { "pass": true },
+    "cold_replicaRows_100000": { "pass": true },
+    "cold_partCount_100": { "pass": true },
+    "cold_streamSha_matches_manifest": { "pass": true },
+    "cold_exactly_1_installed_0_failed": { "pass": true },
+    "cold_status_FRESH": { "pass": true },
+    "cold_staging_empty_after_commit": { "pass": true },
+    "repeat_T_e2e_under_900s": { "pass": true, "value_ms": 9521 },
+    "repeat_streamSha_deterministic": { "pass": true },
+    "fault_tampered_part_rejected_byte_level": { "pass": true },
+    "fault_kill_rollback_no_installed_ack": { "pass": true },
+    "fault_deadline_startwindow_rejected": { "pass": true },
+    "reclaim_exactly_1_reclaimed_protection_audit_outbox_1_1": { "pass": true },
+    "reclaim_snap_hold_under_1s": {
+      "pass": false,
+      "snapHoldMs": 1466.007,
+      "bound_ms": 1000,
+      "rootCause": "single-transaction reclaim_delivery_snapshots(1) holds the per-subscription SNAP advisory lock through the entire 100k-item tombstone+bulk-delete; ~89% of the hold is the per-row child-delete guard running under SNAP",
+      "reclaimedGeneration": 5,
+      "reclaimedItems": 100000,
+      "logicalFreedBytes": 27688895,
+      "physicalRelSizeBeforeBytes": 374956032,
+      "physicalRelSizeAfterBytes": 374956032,
+      "note": "physical relation size unchanged until VACUUM; logicalFreedBytes is the product's own outbox freedBytes measure"
+    }
+  },
+  "remediation": "P3-I3-S3c bounded GC (V0034): split reclaim into a units-of-ms tombstone (mdm_api.reclaim_one_delivery_snapshot, SNAP-held) + an advisory-lock-free chunked cleanup (mdm_api.cleanup_reclaimed_delivery_payload); see tools/s3b-capacity-report.json for the GREEN certification once run in the disposable clone."
+}

@@ -33,6 +33,8 @@
     "database/migrations/V0030__consumer_delivery_retention_reclaim.sql": "046fd94e6f6b65c626823966c178b556c3b5385d8b75075d33e4471b5af352f1",
     "database/migrations/V0031__consumer_delivery_retention_reclaim_correction.sql": "f578e9a6576ec5cc1d6839d6cf6c90f791dc1665120abc294bfb3e44957d5c56",
     "database/migrations/V0032__consumer_delivery_retention_ack_correction.sql": "d2d1be9bb7923f0177e8dbc2aacd26d48b9258b0baf3f50164b5f30fad546bdd",
-    "database/migrations/V0033__consumer_delivery_ack_historical_replay.sql": "00bfe2d216a4194406b938fdeb2a385766c8c735f31c7ed8f126f0ec726e81af"
+    "database/migrations/V0033__consumer_delivery_ack_historical_replay.sql": "00bfe2d216a4194406b938fdeb2a385766c8c735f31c7ed8f126f0ec726e81af",
+    "database/migrations/V0034__consumer_delivery_bounded_gc.sql": "a264e563a6c591a89769aed3e4abd844b519b4e228886cd8e060c1ac6cace88a",
+    "database/migrations/V0035__consumer_delivery_bounded_gc_correction.sql": "b1799acc276b51ff6869ae4804c2bb4a6b6255022868c83f08ea00d49f789170"
   }
 }

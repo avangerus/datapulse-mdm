@@ -1,4 +1,6 @@
 {
+  "schemaVersion": 2,
+  "status": "GREEN",
   "hardware": {
     "hostCpus": "24",
     "hostMemGB": "103",
@@ -9,35 +11,35 @@
     "postgres": "18.4",
     "java": "25"
   },
-  "stackUpMs": 23956,
+  "stackUpMs": 23915,
   "seed": {
-    "seedMs": 12146,
+    "seedMs": 12030,
     "masters": 100000,
     "goldens": 100000,
     "pubs": 100000
   },
   "cold": {
     "label": "COLD",
-    "snapshotId": "0b214d67-5689-4db8-b13d-e34b3420abdf",
+    "snapshotId": "062fb609-6eea-4944-ba2d-208b838ff64f",
     "generation": 1,
     "itemCount": 100000,
     "partCount": 100,
     "byteCount": 27688895,
     "streamSha256": "cda39bb6cbd34df1c3b073999c1f4cdab65e2d62a2dea464cd4d30343350ead6",
     "timings": {
-      "T_build": 6316,
-      "T_manifest": 22,
-      "T_download": 792,
-      "T_byte_verify": 150,
-      "T_structural_verify": 110,
-      "T_atomic_install": 2709,
-      "T_ack": 17,
-      "T_e2e": 10620
+      "T_build": 6332,
+      "T_manifest": 21,
+      "T_download": 852,
+      "T_byte_verify": 156,
+      "T_structural_verify": 129,
+      "T_atomic_install": 2703,
+      "T_ack": 16,
+      "T_e2e": 10709
     },
     "passList": {
       "replicaRows": 100000,
       "staging": 0,
-      "meta": "0b214d67-5689-4db8-b13d-e34b3420abdf|1|supplier|6fbee1b3-5d01-4543-9064-b924b7f701af",
+      "meta": "062fb609-6eea-4944-ba2d-208b838ff64f|1|supplier|2dcc083e-ca05-4e90-b69e-b687a02e4974",
       "acksInstalled": 1,
       "acksFailed": 0,
       "status": "FRESH",
@@ -55,26 +57,26 @@
   },
   "repeat": {
     "label": "REPEAT",
-    "snapshotId": "c9c40822-2e3f-49ad-8f67-2c0bc333547e",
+    "snapshotId": "52c60616-643c-4817-a7dd-d1a300b8f210",
     "generation": 2,
     "itemCount": 100000,
     "partCount": 100,
     "byteCount": 27688895,
     "streamSha256": "cda39bb6cbd34df1c3b073999c1f4cdab65e2d62a2dea464cd4d30343350ead6",
     "timings": {
-      "T_build": 5363,
-      "T_manifest": 12,
-      "T_download": 647,
-      "T_byte_verify": 144,
+      "T_build": 5465,
+      "T_manifest": 13,
+      "T_download": 682,
+      "T_byte_verify": 150,
       "T_structural_verify": 127,
-      "T_atomic_install": 2747,
-      "T_ack": 12,
-      "T_e2e": 9521
+      "T_atomic_install": 2670,
+      "T_ack": 11,
+      "T_e2e": 9585
     },
     "passList": {
       "replicaRows": 100000,
       "staging": 0,
-      "meta": "c9c40822-2e3f-49ad-8f67-2c0bc333547e|2|supplier|6fbee1b3-5d01-4543-9064-b924b7f701af",
+      "meta": "52c60616-643c-4817-a7dd-d1a300b8f210|2|supplier|2dcc083e-ca05-4e90-b69e-b687a02e4974",
       "acksInstalled": 1,
       "acksFailed": 0,
       "status": "FRESH",
@@ -109,23 +111,42 @@
     }
   },
   "reclaim": {
+    "samples": 5,
     "generations": [
       5,
       6,
       7,
-      8
+      8,
+      9,
+      10,
+      11,
+      12
     ],
-    "reclaimedGeneration": 5,
-    "reclaimedItems": 100000,
-    "snapHoldMs": 1466.007,
-    "reclaimStatementMs": 1466.007,
-    "oldestFreedBytes": 27688895,
-    "storageBeforeBytes": 374956032,
-    "storageAfterBytes": 374956032,
-    "storageReductionBytes": 0,
-    "auditN": 1,
-    "outboxN": 1,
-    "snapHoldUnder1s": false
+    "reclaimedGenerations": 5,
+    "reclaimedItemsEach": 100000,
+    "tombstoneSnapHoldSamplesMs": [
+      10.002,
+      8.778,
+      8.76,
+      8.552,
+      8.79
+    ],
+    "tombstoneSnapHoldMaxMs": 10.002,
+    "cleanupTotalMs": 227,
+    "cleanupPerChunkMaxMs": 0,
+    "cleanupChunkRows": 5000,
+    "cleanupCalls": 1,
+    "advisoryLocksDuringCleanup": 0,
+    "concurrentBuildMs": 7271,
+    "logicalFreedBytes": 138444475,
+    "physicalRelSizeBefore": 560234496,
+    "physicalRelSizeAfterCleanup": 607289344,
+    "physicalRelSizeAfterVacuum": 607289344,
+    "onePerCallAndProtection": true,
+    "tombstoneSnapHoldMaxUnder1s": true,
+    "auditOutboxOneEachAndMetadata": true,
+    "cleanupNoAdvisoryAndBuildNotStarved": true,
+    "cleanupDrainedToZeroMetadataPreserved": true
   },
   "project": "datapulse-s3b-cap",
   "itemTarget": 100000
