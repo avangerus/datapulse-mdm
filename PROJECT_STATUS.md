@@ -20,16 +20,17 @@
 - OWNER DECISION: Consumer Delivery V1 назначен текущей итерацией **`P3-I3` (IN PROGRESS)**;
   Release Candidate перенесён на `P3-I4`, Production rollout — на `P3-I5`.
 - `P2-I1` — PARTIAL/DEFERRED: Synology Git Server даёт только bare git (нет PR/required CI).
-- Текущая итерация: `P3-I3` — Consumer Delivery V1 (IN PROGRESS); **S1 = ACCEPT / DONE (baseline
+- Текущая итерация: `P3-I3` — Consumer Delivery V1; **S1 = ACCEPT / DONE (baseline
   `2ce7450`)**, **S2 = ACCEPT / DONE (baseline `1173f9a`)**, **S3a = ACCEPT / DONE (baseline
   `763118f`)** — retention/GC принят владельцем окончательно (см. ACCEPT-баннер в разделе S3a).
-  Текущий slice — **S3b**: capacity certification Consumer Delivery V1 — 100 000 projected
-  records / 15 минут на зафиксированном локальном стенде; сертификация НЕ заявляется выше 100k и
-  не распространяется на произвольный byte-volume. Предложенный обязательный bundle
-  (`tools/proposed/*`, состояние C4 @ `763118f`) НЕ установлен: S3b добавит финальную
-  release-capacity wiring, и единственная human-install будет выполнена один раз после принятия
-  S3b. `P2-I4` (operations readiness) и `P2-I5` (NFR/security) остаются PLANNED и являются
-  обязательными prerequisites до Release Candidate.
+  **S3b** (capacity certification 100k): delivery-envelope сертифицирован PASS, retention
+  SNAP-hold — RED (см. раздел S3b). **S3c** (bounded-GC remediation + green capacity +
+  release wiring): RED снят — SNAP hold MAX 9.2–10.4 мс против бюджета 1000 мс (три независимых
+  набора замеров), release full-gate с genuine 100k capacity доказан в disposable clone; статус —
+  **READY FOR OWNER ACCEPTANCE / WAITING FOR HUMAN INSTALL (код @ `c1dbd8d`)**, не самопринято.
+  Предложенный bundle (`tools/proposed/*`) НЕ установлен: единственная human-install команда —
+  в разделе P3-I3-S3c §8. `P2-I4` (operations readiness) и `P2-I5` (NFR/security) остаются
+  PLANNED и являются обязательными prerequisites до Release Candidate.
 - До production: эксплуатационная готовность (`P2-I4`), NFR/security (`P2-I5`), UAT/pilot,
   Release Candidate (`P3-I4`) и контролируемый rollout (`P3-I5`).
 
@@ -68,7 +69,7 @@ Exit gate: ...
 | `P2-I5` | NFR и security | Load/soak, concurrency, tenant penetration, dependency/license checks | PLANNED |
 | `P3-I1` | Supplier Stewardship vertical slice | Рабочий контур ответственного за данные (Обзор, Мастер-данные, Проверка дублей, Заявки, Качество) на реальных API; два раунда независимого UX-аудита пройдены (R1, R2); Публикации и онбординг источников вынесены в P3-I2 | ACCEPT |
 | `P3-I2` | Source onboarding & mapping vertical slice | Контур интеграционного специалиста: источник → CSV → объект → сопоставление → dry run → активация → реальная загрузка через конвейер → мастер-записи; V0018 Control Plane, роль mdm:configure | DONE (CSV) |
-| `P3-I3` | Consumer delivery V1 | Внешний потребитель безопасно обновляет свою локальную реплику периодическим immutable snapshot только явно опубликованного current state | IN PROGRESS (S1 = ACCEPT @ `2ce7450`; S2 = ACCEPT/DONE @ `1173f9a`; S3a = ACCEPT/DONE @ `763118f`; S3b = текущий slice — capacity certification 100k/15 мин) |
+| `P3-I3` | Consumer delivery V1 | Внешний потребитель безопасно обновляет свою локальную реплику периодическим immutable snapshot только явно опубликованного current state | READY FOR OWNER ACCEPTANCE (S1 = ACCEPT @ `2ce7450`; S2 = ACCEPT/DONE @ `1173f9a`; S3a = ACCEPT/DONE @ `763118f`; S3b = envelope PASS / retention RED; S3c = bounded GC + release capacity GREEN @ `c1dbd8d` — WAITING FOR HUMAN INSTALL) |
 | `P3-I4` | Release Candidate | Freeze, tag `v0.1.0-rc.1`, SBOM, pinned/signed images, upgrade rehearsal; prerequisites: `P2-I4`, `P2-I5` | PLANNED |
 | `P3-I5` | Production rollout | Backup, миграция, canary, go/no-go и проверенный rollback | PLANNED |
 | `P4-I1` | Post-release stabilization | 24–72 часа наблюдения, triage и подтверждённые SLO | PLANNED |
@@ -1807,6 +1808,10 @@ Bundle не устанавливался; git add/commit не выполняли
 
 ## P3-I3-S3b — Consumer Delivery V1 capacity certification (100k) (RED на retention SNAP-hold, не самопринято; поверх b19d2f9)
 
+> **RED этого раздела снят в P3-I3-S3c** (bounded-GC remediation: SNAP hold 1466 мс → MAX 9.2–10.4 мс,
+> release-capacity GREEN в disposable clone) — см. раздел P3-I3-S3c @ `c1dbd8d`. Раздел сохранён как
+> историческое evidence; RED-report закоммичен как `tools/s3b-capacity-red-report.json`.
+
 **Статус: RED (частично).** Delivery-конверт (build → download → byte/structural verify → atomic install →
 INSTALLED ack за ≤ 900 с, детерминизм, три fail-closed сценария) СЕРТИФИЦИРОВАН на зафиксированном
 локальном disposable-стенде. НО принятый design-bound retention/GC «SNAP hold < 1 c» на 100k payload
@@ -2028,6 +2033,138 @@ Production diff по `database/`, `backend/`, контрактам (OpenAPI/Asyn
 Bundle НЕ устанавливался; NAS push НЕ выполнялся; git add/commit/push в main НЕ выполнялись (оставлено в
 рабочем дереве — делает координатор после независимых вердиктов). Статус — **RED (retention SNAP-hold), не
 самопринято**; delivery-envelope-часть — доказанный PASS, retention/GC — RED с измерениями и remediation.
+
+## P3-I3-S3c — Bounded GC, green capacity certification, release wiring (READY FOR OWNER ACCEPTANCE / WAITING FOR HUMAN INSTALL; код @ `c1dbd8d`, поверх 3adfeed)
+
+**Статус: READY FOR OWNER ACCEPTANCE / WAITING FOR HUMAN INSTALL — не самопринято.** S3b-RED
+(retention SNAP-hold ~1.5 c, batch-амплификация до ~37 c) снят bounded-GC remediation. Маршрут:
+Scout → Sol (read-only дизайн) → Terra (единственный write-agent) → независимые Codd/Euclid/Hoare →
+correction (C1 MAJOR) → delta-ревью (все APPROVE) → MINOR-2 fix → финальная сертификация в
+disposable clone на реальном коммите — PASS 7/7.
+
+### 1. Выбранная GC-модель
+
+- **V0034** (`V0034__consumer_delivery_bounded_gc.sql`): `mdm_api.reclaim_one_delivery_snapshot()` —
+  транзакция A под SNAP: lock-free номинация ОДНОГО кандидата предикатом, байт-идентичным V0032
+  (retention floor + current+N через `ranked_ready_snapshots` + latest-INSTALLED protection), SNAP
+  xact-lock тем же ключом, re-check + `FOR UPDATE` под локом, tombstone READY→RECLAIMED, ровно один
+  audit + один outbox (`freedBytes` до удаления, байт-совместим); **payload не удаляется**.
+  `mdm_api.cleanup_reclaimed_delivery_payload(p_max_rows)` — транзакция B **без каких-либо
+  advisory-локов**: discovery грязного tombstone по `EXISTS(part)` (плоское чтение), chunk-DELETE
+  items→parts через `ctid` + `FOR UPDATE SKIP LOCKED`. `EXECUTE` — только `app_worker`;
+  `reclaim_delivery_snapshots` (V0032) байт-идентична — её используют frozen-оракулы S3a.
+- **V0035** (`V0035__consumer_delivery_bounded_gc_correction.sql`, по Codd MAJOR-1): parts-фаза
+  гейтится plain `EXISTS(items)` БЕЗ SKIP LOCKED («0 удалено» ≠ «items нет» под конкуренцией; под
+  READ COMMITTED незакоммиченный чужой delete видим, INSERT-гварды V0024 делают `EXISTS=false`
+  перманентным) + one-time repair орфанов `items>0/parts=0` на populated upgrade. Отдельная
+  миграция, а не правка V0034: frozen checksums-хук запрещает менять существующую пару (append-only
+  прецедент V0031–V0033). В заголовке V0035 задокументирован transient starvation trade-off (C4).
+- **Worker** (`JdbcDeliveryReadPort.reclaimEligibleSnapshots`): две петли, каждая итерация —
+  собственная `workerDb`-транзакция: transition (до `batch-size`, NULL→break) затем cleanup каждый
+  тик (до `cleanup-max-chunks-per-tick`=40 × `cleanup-chunk-rows`=5000, 0→break; ресумабельность
+  после краша). Никакой транзакции на 25 поколений; SNAP освобождается между tombstone — ожидающий
+  build проходит (G3). Новые параметры `datapulse.delivery.retention.cleanup-*` в application.yaml.
+- **Per-row guard** `guard_snapshot_child_mutation` сохранён байт-идентично: измеренная цена
+  (~20–48 мс на чанк 5000) вне critical section; statement-level вариант не потребовался. Ключ и
+  порядок SNAP<IDEM<GOLD байт-идентичны; нового lock class нет; row-lock только после SNAP.
+
+### 2. Ревью и корректировки
+
+- **Раунд 1**: Euclid — APPROVE (живой parity-тест: RECLAIMED-uncleaned окно байт-в-байт
+  неотличимо от полностью очищенного для consumer read-path/410/late-ACK; READY-чтение при
+  cleanup корректно; outbox-формат неизменен). Hoare — APPROVE (anti-false-green матрица 8/8
+  live-RED, installer crash/rollback live, evidence без секретов). Codd — CONCERNS: **MAJOR-1,
+  живой контрпример** — конкурентный cleanup (SKIP LOCKED «0 удалено» при чужих row-locks →
+  преждевременная parts-фаза) + rollback держателя → вечный орфан `RECLAIMED|items>0|parts=0`,
+  невидимый discovery.
+- **Correction**: V0035 (§1) + барьер G8 = точный контрпример Codd; C2 — утечка контейнеров
+  upgrade-оракула (`process.exit` до `finally`) устранена, перепроверена на green- и red-path;
+  C3 — upgrade-оракул подключён standard child-proof стадией; C4 — документация transient
+  starvation (DESC discovery O(recent); слив 200k строк/тик кратно выше реального притока).
+- **Delta**: Codd — APPROVE (контрпример не воспроизводится; 3 дополнительные bypass-пробы чистые;
+  MVCC-аргумент permanence замкнут guard'ами V0024/V0030; repair идемпотентен). Hoare — APPROVE +
+  MINOR-2: вакуумный чек №5 upgrade-пробы → исправлен (пиновый инвариант «14 таблиц mdm_delivery /
+  21 колонка delivery_snapshot», негативно доказан временной V9999-пробой: `cols=22/21` → RED).
+
+### 3. Измерения SNAP hold (bound: MAX < 1000 мс, не среднее; 100k items/generation)
+
+| Источник | Результат |
+|---|---|
+| S3b RED (до remediation) | 1445–1644 мс одногенерационно; `reclaim(25)` до ~37 c |
+| Terra, authoritative run (5 замеров) | **MAX 10.0 мс** |
+| Codd, независимо на V0035 (6 замеров) | **MAX 10.352 мс** |
+| Release-gate genuine run в клоне (5 замеров) | **MAX 9.238 мс** |
+
+Cleanup: ~20–48 мс/чанк 5000 строк, **ноль advisory-локов** в открытой cleanup-транзакции
+(pg_locks, G2); конкурентный same-subscription build во время полного reclaim-тика: 6.9–7.3 c —
+не голодает; batch=25 без общей транзакции (G3), без N×hold; SKIP-LOCKED eventual completion
+доказан дренажем 683 700 строк до нуля.
+
+### 4. Барьеры и upgrade-оракул
+
+- `tools/delivery-bounded-gc-barrier.mjs` — **G1–G8, 21/21**, state-based (pg_locks
+  wait-observation, sentinel-маркеры, контролируемые коммиты; никаких таймингов): G1 короткий SNAP
+  tombstone; G2 cleanup держит ноль advisory + конкурентный ack завершается при открытой
+  cleanup-tx; G3 ровно одна generation на транзакцию; G4 exactly-once при двух janitors
+  (audit/outbox 1/1); G5 protection re-check под SNAP; G6 crash-safe resumable drain без
+  дублирования evidence; G7 late tombstone-ACK + отсутствие deadlock с cleanup; G8 контрпример
+  Codd (load-bearing: на V0034-коде красный). Standard child-proof стадия гейта.
+- `tools/delivery-v0034-upgrade.mjs` — **11/11**: clean V0001..V0035 (least privilege, пиновый
+  schema-инвариант 14/21); populated V0033→V0034→V0035 (byte-identity, orphan-repair
+  `3|3|0 → 3|0|0` без новой evidence, historical clean tombstone intact, protected READY
+  нетронуты). Standard child-proof стадия (5c2/7).
+
+### 5. Финальная сертификация @ `c1dbd8d` (disposable clone, Hoare)
+
+`verify-bundle` GREEN (9/9 MANIFEST) → `install-bundle` атомарно + post-verify 24 гейта →
+**standard full-gate PASS (451 c)** — без capacity, без release-токена → **release full-gate
+(`FULL_GATE_RELEASE=1`) PASS (664 c, wall-clock 11.1 мин)** с genuine 100k capacity child
+(стек 28.9 c, seed 11.9 c, COLD T_e2e **11.9 c** / REPEAT **9.6 c** при SLA 900 c, streamSha256
+`cda39bb6…` детерминирован во всех прогонах/стендах, faults fail-closed, SNAP MAX 9.238 мс),
+verified receipt текущего запуска, оба токена: `ALL QUALITY GATES PASSED` +
+`RELEASE CAPACITY CERTIFIED`. Installer crash-sim (kill после копии root+runner) → открытый
+журнал → ordinary gate RED (partial install не может быть green) → идемпотентное recovery.
+Anti-false-green: removed/stub/subset/wrong-digest/stale/wrong-secret/tampered-hmac/runner-мутация
+→ RED live; C4 parent-mutant battery нетронута (`6f90c2ac…`).
+
+### 6. Регрессия (всё зелёное)
+
+S1 acceptance **23/23**; S2 **14/14**; S3a acceptance **12/12** + mutation **6/6**;
+ack-gc-barrier **10/10**; ack-recovery **9/9**; delivery-upgrade + historical replay **28/28**;
+bounded-gc-barrier **21/21**; capacity cold/repeat/faults; clean 35 миграций + populated upgrade;
+backend build + tests; standard и release full-gate в клоне.
+
+### 7. Evidence-файлы
+
+- `tools/s3b-capacity-red-report.json` — исторический RED-report (baseline 3adfeed, SNAP 1466 мс,
+  oracle digest V0024–V0033), без секретов;
+- `tools/s3b-capacity-report.json` — authoritative GREEN-report (migration context V0024–V0035);
+- runtime HMAC receipts (challenge/secret) — только temp, под git отсутствуют; release-gate
+  проверяет receipt ТЕКУЩЕГО запуска, не исторический report.
+
+### 8. Human install — единственный оставшийся шаг
+
+```text
+node tools/proposed/verify-bundle.mjs c1dbd8dedfdc1cde3891001a734d68ca0bb3d09a
+node tools/proposed/install-bundle.mjs c1dbd8dedfdc1cde3891001a734d68ca0bb3d09a
+```
+
+После установки: активируются reviewed root+runner+quality-gate+pre-tool+settings+e2e; standard
+full-gate получает стадии `bounded-gc-barrier` и `delivery-v0034-upgrade` (24 гейта, ~7.5 мин,
+без тяжёлой capacity); release-режим (`FULL_GATE_RELEASE=1`) требует genuine 100k capacity
+(~11 мин wall-clock). Установка транзакционна (journal/backup/rollback доказаны). **Bundle в main
+НЕ установлен; NAS push НЕ выполнялся; ACCEPT/DONE от имени владельца НЕ записан.**
+
+### 9. Открытые заметки владельцу (не блокеры)
+
+1. Системный класс, вне slice: на машине накопилось ~762 анонимных docker-тома — gate-инструменты
+   сносят throwaway-postgres `docker rm -f` без `-v`. Кандидат в hygiene-слайс: добавить `-v` +
+   разовая чистка dangling-томов.
+2. Transient starvation старейшего грязного tombstone под устойчивой перегрузкой — задокументирован
+   в V0035; Codd подтвердил честность аргументации (эффективный слив ~50–70k строк/с кратно выше
+   реального притока; конфиг масштабируется).
+3. Blocked cleanup-вызов возвращает 0 и завершает cleanup-петлю тика раньше времени — transient by
+   design, возобновление следующим тиком (Codd NOTE-A).
 
 ## Правило завершения итерации
 
