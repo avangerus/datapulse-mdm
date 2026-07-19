@@ -859,7 +859,11 @@ async function stageBoundedGcBarrier() {
 // bounded-GC retention set), emits the primary-observation line + HMAC receipt this stage anchors on.
 async function stageCapacity() {
   log("release/capacity", "100k capacity certification (tools/delivery-s3b-capacity.mjs) — release-only mandatory stage");
-  await runChildProofStage("capacity", "tools/delivery-s3b-capacity.mjs", capacityReceipt, verifyCapacityReceipt, childProofEnv(capacityReceipt, "S3B_CAPACITY", { S3B_CAPACITY_GATE: "1" }));
+  // S3B_ITEMS is FORCE-PINNED to the approved release envelope here: childProofEnv spreads `extra`
+  // LAST, so this override beats any ambient S3B_ITEMS in the runner's environment (an inherited
+  // dev-sized override must never reach the release certification child; the child additionally
+  // hard-pins the target and fails loud on a conflicting ambient value — defense in depth).
+  await runChildProofStage("capacity", "tools/delivery-s3b-capacity.mjs", capacityReceipt, verifyCapacityReceipt, childProofEnv(capacityReceipt, "S3B_CAPACITY", { S3B_CAPACITY_GATE: "1", S3B_ITEMS: "100000" }));
 }
 
 function stageComposeSmoke() {

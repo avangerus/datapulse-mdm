@@ -63,8 +63,16 @@ function versions() {
 function consumerImage() { return `postgres:${versions().postgres}-alpine${versions().alpine}`; }
 
 const T1 = STAGING.tenant1;
-const ITEM_TARGET = Number(process.env.S3B_ITEMS || 100000);
+// GATE MODE (S3B_CAPACITY_GATE=1, set by the release runner): the certified envelope is HARD-PINNED to
+// 100 000 items / 100 parts — the ambient S3B_ITEMS override is IGNORED for the target and, if present
+// with any other value, the run fails loud before any phase (an underfilled dataset must never be signed
+// as the approved envelope). Standalone/dev (no S3B_CAPACITY_GATE) stays parameterisable via S3B_ITEMS
+// but NEVER emits a release receipt/observation (see emitCapacityProof).
+const GATE_MODE = process.env.S3B_CAPACITY_GATE === "1";
+const ITEM_TARGET = GATE_MODE ? 100000 : Number(process.env.S3B_ITEMS || 100000);
+const PART_TARGET = Math.ceil(ITEM_TARGET / 1000);
 const SLA_SECONDS = 900;
+const LOCK_BOUND_MS = 1000;
 // Fixed, deterministic timestamps -> a byte-reproducible NDJSON stream and streamSha256.
 const FIXED_TS = "2026-01-01 00:00:00+00";
 const SEED_ACTOR = "s3b-seed";
@@ -511,31 +519,94 @@ async function phaseFaults() {
   } finally { teardownConsumerDb(container); }
 }
 
-// Measure ONE bounded TOMBSTONE (transaction A, mdm_api.reclaim_one_delivery_snapshot) inside an isolated
-// transaction. The config lower to protected=2 is written UNCOMMITTED, so the live PipelineWorker (a
-// separate transaction) reads the still-shielded committed value via MVCC and never races us; our own
-// reclaim_one() inside the transaction sees protected=2 (its own write) and tombstones the single oldest
-// lapsed candidate. psql \timing gives the exact reclaim_one statement duration = the SNAP advisory-lock
-// hold for tombstoning ONE 100k generation — a one-row UPDATE + one audit + one outbox; the heavy payload
-// DELETE is DEFERRED to cleanup (transaction B), so this hold is bounded to units-to-tens of ms.
-function timedIsolatedTombstone(protectedRestore) {
-  const script = `\\timing on
-BEGIN;
-UPDATE mdm_delivery.delivery_config SET retention_protected_generations=2;
-SELECT 'TOMBSTONE_ID='||coalesce(mdm_api.reclaim_one_delivery_snapshot()::text,'NULL');
-UPDATE mdm_delivery.delivery_config SET retention_protected_generations=${protectedRestore};
-COMMIT;
-`;
-  const r = compose(["exec", "-T", "database", "psql", "-U", "postgres", "-d", "datapulse", "-v", "ON_ERROR_STOP=1"], { input: script });
-  const out = ((r.stdout ?? "") + (r.stderr ?? ""));
-  if (r.status !== 0) fail(`isolated tombstone failed: ${out.slice(-500)}`);
-  const lines = out.split(/\r?\n/);
-  const idx = lines.findIndex((l) => l.includes("TOMBSTONE_ID="));
-  if (idx < 0) fail(`isolated tombstone: no TOMBSTONE_ID in output: ${out.slice(-400)}`);
-  const reclaimedId = lines[idx].split("TOMBSTONE_ID=")[1].trim();
-  const timeLine = lines.slice(idx).find((l) => /^Time:\s/.test(l.trim()));
-  const tombstoneHoldMs = timeLine ? Number(timeLine.trim().replace(/^Time:\s*/, "").replace(/\s*ms.*$/, "")) : null;
-  return { reclaimedId, tombstoneHoldMs };
+// Persistent interactive psql session against THIS project's database container (the barrier Session
+// idiom): statements are sent in stages and each stage is awaited on a sentinel `\echo` marker, so
+// psql's output genuinely flushes between stages and the OBSERVATION TIME of each marker is a real
+// wall-clock fact, not a post-hoc parse.
+class DbSession {
+  constructor(name) {
+    this.name = name; this.out = ""; this.err = "";
+    const cid = dbContainerName();
+    this.child = spawn("docker", ["exec", "-i", cid, "psql", "-U", "postgres", "-d", "datapulse", "-v", "ON_ERROR_STOP=1", "-tA"], { stdio: ["pipe", "pipe", "pipe"] });
+    this.child.stdout.on("data", (d) => { this.out += d.toString(); });
+    this.child.stderr.on("data", (d) => { this.err += d.toString(); });
+    this.send(`SET application_name = '${name}';`);
+  }
+  send(sql) { this.child.stdin.write(sql.trim() + "\n"); }
+  mark(m) { this.send(`\\echo ${m}`); }
+  // Completion barrier: resolves with performance.now() AT THE MOMENT the marker line is observed.
+  async waitFor(marker, ms = 60000) {
+    const t0 = Date.now();
+    while (!this.out.includes(marker)) {
+      if (Date.now() - t0 > ms) throw new Error(`${this.name}: TIMEOUT (${ms}ms) waiting for ${marker}\n stdout: ${this.out.slice(-400)}\n stderr: ${this.err.slice(-400)}`);
+      await asleep(10);
+    }
+    return performance.now();
+  }
+  all() { return this.out + this.err; }
+  close() { try { this.child.stdin.end("\\q\n"); } catch { /* gone */ } }
+}
+
+// MEASURE THE ADVISORY-LOCK LIFETIME ENVELOPE of one bounded tombstone (transaction A). The prior
+// \timing-based measure timed ONLY the SELECT statement: the config-restore UPDATE and the COMMIT that
+// actually RELEASES the pg_advisory_xact_lock were an unmeasured tail of the lock's life. This measure
+// bounds the WHOLE lifetime from OUTSIDE: LOCK_T0 is observed BEFORE the reclaim_one call (before the
+// lock can be acquired) and LOCK_T1 AFTER the COMMIT is confirmed (after the lock is provably released),
+// each timestamped by performance.now() at line observation — so envelope = t1 - t0 is a strict SUPERSET
+// of the advisory-lock hold (it additionally includes client round-trips; conservative, never under).
+// The config lower to protected=2 stays UNCOMMITTED inside the transaction (MVCC-shielded from the live
+// worker) and is restored to `shield` before COMMIT. `injectSleepMs` exists ONLY for the committed
+// negative self-proof (a deliberate pg_sleep between the SELECT and the COMMIT must inflate the envelope
+// while the old statement-timer stays green — proving the statement-timer was not a lock bound).
+async function measureLockEnvelope(shield, { injectSleepMs = 0 } = {}) {
+  const s = new DbSession("s3b-lock-envelope");
+  try {
+    s.send("BEGIN;");
+    s.send("UPDATE mdm_delivery.delivery_config SET retention_protected_generations=2;");
+    s.mark("LOCK_T0");
+    const t0 = await s.waitFor("LOCK_T0");
+    s.send("\\timing on");
+    s.send("SELECT 'TOMBSTONE_ID='||coalesce(mdm_api.reclaim_one_delivery_snapshot()::text,'NULL');");
+    s.send("\\timing off");
+    if (injectSleepMs > 0) s.send(`SELECT pg_sleep(${(injectSleepMs / 1000).toFixed(3)});`);
+    s.send(`UPDATE mdm_delivery.delivery_config SET retention_protected_generations=${shield};`);
+    s.send("COMMIT;");
+    s.mark("LOCK_T1");
+    const t1 = await s.waitFor("LOCK_T1");
+    const outText = s.all();
+    const reclaimedId = (outText.match(/TOMBSTONE_ID=([0-9a-fA-F-]+|NULL)/) || [])[1] ?? null;
+    // SECONDARY DIAGNOSTIC ONLY: the SELECT's own SQL time (\timing). This is the statement cost, NOT
+    // a lock-lifetime bound — the envelope above is the gated metric.
+    const timeLine = outText.split(/\r?\n/).find((l) => /^Time:\s/.test(l.trim()));
+    const statementMs = timeLine ? Number(timeLine.trim().replace(/^Time:\s*/, "").replace(/\s*ms.*$/, "")) : null;
+    return { reclaimedId, envelopeMs: t1 - t0, statementMs };
+  } finally {
+    s.close();
+  }
+}
+
+// CORROBORATION (existence/release only, NOT a metric — it pauses the session mid-transaction, so its
+// own timings are meaningless): with the tombstone transaction held OPEN after reclaim_one, a second
+// backend must SEE >=1 advisory lock owned by the session's backend; after COMMIT it must see 0.
+async function corroborateAdvisoryLifecycle(shield) {
+  const s = new DbSession("s3b-lock-corroborate");
+  try {
+    s.send("BEGIN;");
+    s.send("UPDATE mdm_delivery.delivery_config SET retention_protected_generations=2;");
+    s.send("SELECT 'TOMBSTONE_ID='||coalesce(mdm_api.reclaim_one_delivery_snapshot()::text,'NULL');");
+    s.mark("MID_OPEN");
+    await s.waitFor("MID_OPEN");
+    const held = Number(dbQuery(`SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid=l.pid WHERE l.locktype='advisory' AND a.application_name='s3b-lock-corroborate';`));
+    s.send(`UPDATE mdm_delivery.delivery_config SET retention_protected_generations=${shield};`);
+    s.send("COMMIT;");
+    s.mark("DONE");
+    await s.waitFor("DONE");
+    const released = Number(dbQuery(`SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid=l.pid WHERE l.locktype='advisory' AND a.application_name='s3b-lock-corroborate';`));
+    const reclaimedId = (s.all().match(/TOMBSTONE_ID=([0-9a-fA-F-]+|NULL)/) || [])[1] ?? null;
+    return { held, released, reclaimedId };
+  } finally {
+    s.close();
+  }
 }
 
 // Prove the cleanup unit (transaction B) holds ZERO advisory locks: run one chunk in an OPEN transaction
@@ -565,6 +636,33 @@ function timedCleanup(chunkRows) {
   return { cleanupTotalMs: nowMs() - start, cleanupPerChunkMaxMs: perChunk.length ? Math.max(...perChunk) : 0, cleanupCalls: calls, cleanupRows: totalRows };
 }
 
+// NON-VACUOUS per-chunk cleanup measurement: run a FIXED number of cleanup chunks inside ONE OPEN,
+// NEVER-COMMITTED transaction and capture each statement's \timing. Because the deletes stay
+// uncommitted, (a) the live worker's own cleanup SKIP LOCKED skips the locked rows and its EXISTS gate
+// returns 0 without touching parts (race-free — the V0035 invariant), and (b) the ROLLBACK returns the
+// whole payload to the real drain afterwards. Successive chunks inside the same transaction do not see
+// their own deleted rows, so each chunk measures a genuine next-N-rows delete with the per-row guard.
+// Executed BEFORE cleanupDrainAsync, so the async drain (the anti-starvation proof) still has real work.
+function timedCleanupIsolated(chunkRows, maxChunks) {
+  const stmts = Array.from({ length: maxChunks }, () => `SELECT 'DEL='||mdm_api.cleanup_reclaimed_delivery_payload(${chunkRows});`).join("\n");
+  const script = `\\timing on\nBEGIN;\n${stmts}\nROLLBACK;\n`;
+  const r = compose(["exec", "-T", "database", "psql", "-U", "postgres", "-d", "datapulse", "-v", "ON_ERROR_STOP=1"], { input: script });
+  const out = ((r.stdout ?? "") + (r.stderr ?? ""));
+  if (r.status !== 0) fail(`isolated cleanup measurement failed: ${out.slice(-400)}`);
+  const samples = [];
+  let pendingDel = null;
+  for (const line of out.split(/\r?\n/)) {
+    const del = line.match(/DEL=(\d+)/);
+    if (del) { pendingDel = Number(del[1]); continue; }
+    const tm = line.trim().match(/^Time:\s*([\d.]+)\s*ms/);
+    if (tm && pendingDel !== null) {
+      if (pendingDel > 0) samples.push({ rows: pendingDel, ms: Number(tm[1]) });
+      pendingDel = null;
+    }
+  }
+  return { samples, perChunkIsolatedMaxMs: samples.length ? Math.max(...samples.map((s) => s.ms)) : null };
+}
+
 // Async payload drain (a single psql session running many autocommit cleanup statements, each its own
 // transaction) used to run cleanup CONCURRENTLY with a build so the build can be shown not to starve.
 function cleanupDrainAsync(chunkRows, maxCalls = 400) {
@@ -589,7 +687,7 @@ async function phaseReclaim() {
   const expectedParts = Math.ceil(ITEM_TARGET / 1000);
   const chunkRows = Number(process.env.S3B_CLEANUP_CHUNK || 5000);
   const SAMPLES = 5;
-  const NGEN = SAMPLES + 3; // 5 lapsed-eligible (measured) + current + 2 protected previous
+  const NGEN = SAMPLES + 1 + 3; // 5 lapsed (envelope-measured) + 1 lapsed (pg_locks corroboration) + current + 2 protected previous
   const SHIELD = 1000000;
   // Shield against the live worker sweep during setup: raise protected_generations huge (never lowers the floor).
   // Each isolated tombstone measurement lowers protected to 2 UNCOMMITTED and restores to SHIELD (not the saved
@@ -604,8 +702,8 @@ async function phaseReclaim() {
       const m = await pollReady(b.body.commandId, consumerTok, 800_000);
       built.push({ snapshotId: m.snapshotId, generation: m.generation, itemCount: m.itemCount, byteCount: m.byteCount });
     }
-    const lapsed = built.slice(0, SAMPLES);        // oldest SAMPLES generations -> eligible once backdated
-    const protectedGens = built.slice(SAMPLES);    // current + 2 previous, must stay READY/downloadable
+    const lapsed = built.slice(0, SAMPLES + 1);        // oldest SAMPLES+1 generations -> eligible once backdated (5 measured + 1 corroboration)
+    const protectedGens = built.slice(SAMPLES + 1);    // current + 2 previous, must stay READY/downloadable
     for (const g of lapsed) if (snapItemCount(g.snapshotId) !== ITEM_TARGET) fail(`reclaim precondition: gen ${g.generation} not 100k (${snapItemCount(g.snapshotId)})`);
     // Backdate the pinned guarantee of the oldest SAMPLES snapshots into the past (session_replication_role
     // bypasses the immutability trigger for these fixture UPDATEs only — never lowers the 24/2/2 floor).
@@ -614,17 +712,16 @@ async function phaseReclaim() {
     const physicalRelSizeBefore = deliveryStorageBytes();
     let logicalFreedBytes = 0;
 
-    // ---- 5-SAMPLE bounded-tombstone SNAP-hold measurement (MVCC-shielded, worker-race-free) ----
-    const holds = []; const reclaimedIds = []; const evidenceOk = []; const metadataOk = [];
+    // ---- 5-SAMPLE advisory-lock LIFETIME ENVELOPE measurement (MVCC-shielded, worker-race-free) ----
+    // Each sample bounds the WHOLE lock life from outside (LOCK_T0 observed before the reclaim_one call,
+    // LOCK_T1 after COMMIT confirmation — see measureLockEnvelope): envelope >= true advisory-lock hold.
+    // The tombstone stays UNCOMMITTED until the same session's COMMIT and protected is restored to
+    // SHIELD (not the saved value) inside the transaction, so the live worker never races the samples.
+    const envelopes = []; const statements = []; const reclaimedIds = []; const evidenceOk = []; const metadataOk = [];
     for (let s = 0; s < SAMPLES; s++) {
-      // timedIsolatedTombstone measures reclaim_one under SNAP; the RECLAIMED tombstone is UNCOMMITTED
-      // during the isolated tx, so the live worker cannot delete its payload before COMMIT — the SNAP-hold
-      // time therefore reflects tombstone-only work (payload retention under SNAP is proven deterministically
-      // by the bounded-GC barrier G1). It restores protected to SHIELD (not the saved value) so the next
-      // sample's lapsed candidate is not reclaimed by the live worker between samples.
-      const { reclaimedId, tombstoneHoldMs } = timedIsolatedTombstone(SHIELD);
-      if (!/^[0-9a-f-]{36}$/.test(reclaimedId)) fail(`sample ${s}: reclaim_one returned ${reclaimedId} (expected a tombstoned generation)`);
-      holds.push(tombstoneHoldMs); reclaimedIds.push(reclaimedId);
+      const { reclaimedId, envelopeMs, statementMs } = await measureLockEnvelope(SHIELD);
+      if (!/^[0-9a-f-]{36}$/.test(reclaimedId ?? "")) fail(`sample ${s}: reclaim_one returned ${reclaimedId} (expected a tombstoned generation)`);
+      envelopes.push(envelopeMs); statements.push(statementMs); reclaimedIds.push(reclaimedId);
       if (snapState(reclaimedId) !== "RECLAIMED") fail(`sample ${s}: state ${snapState(reclaimedId)} != RECLAIMED`);
       // audit/outbox (written once by reclaim_one, never re-emitted by cleanup) and immutable tombstone
       // metadata are worker-race-free.
@@ -637,16 +734,33 @@ async function phaseReclaim() {
       metadataOk.push(g ? tomb.startsWith(`${g.generation}|${ITEM_TARGET}|`) : false);
       logicalFreedBytes += freed;
     }
-    const tombstoneSnapHoldMaxMs = Math.max(...holds);
+    const lockEnvelopeMaxMs = Math.max(...envelopes);
+    const statementMaxMs = Math.max(...statements.filter((x) => x !== null));
+    // pg_locks CORROBORATION (existence/release only, not a metric): the 6th lapsed generation's
+    // tombstone transaction is held open mid-flight — the advisory lock must be OBSERVED HELD, then
+    // OBSERVED GONE after COMMIT.
+    const corro = await corroborateAdvisoryLifecycle(SHIELD);
+    if (!/^[0-9a-f-]{36}$/.test(corro.reclaimedId ?? "")) fail(`corroboration: reclaim_one returned ${corro.reclaimedId}`);
+    const advisoryLifecycleOk = corro.held >= 1 && corro.released === 0;
+    // COMMITTED NEGATIVE SELF-PROOF of the measurement itself: a deliberate pg_sleep(1.2s) tail between
+    // the SELECT and the COMMIT (no eligible candidate remains, so nothing is tombstoned) MUST inflate
+    // the envelope to >= ~1200ms while the old statement-only timer stays small — proving a
+    // statement-return timer is NOT a lock-lifetime bound and the envelope is. Both facts are gated.
+    const neg = await measureLockEnvelope(SHIELD, { injectSleepMs: 1200 });
+    const negativeProvesEnvelope = neg.envelopeMs >= 1200 && neg.statementMs !== null && neg.statementMs < 100;
+    if (!negativeProvesEnvelope) fail(`lock-envelope negative self-proof failed: envelope=${neg.envelopeMs.toFixed(1)}ms (need >=1200), statement=${neg.statementMs}ms (need <100) — the measurement no longer distinguishes statement time from lock lifetime`);
     const reclaimedCount = Number(dbQuery(`SELECT count(*) FROM mdm_delivery.delivery_snapshot WHERE tenant_id='${T1}' AND subscription_id='${sub}' AND state='RECLAIMED';`));
-    const onePerCall = new Set(reclaimedIds).size === SAMPLES && reclaimedCount === SAMPLES;
+    const onePerCall = new Set(reclaimedIds).size === SAMPLES && reclaimedCount === SAMPLES + 1; // +1 = corroboration tombstone
     const protectionOk = protectedGens.every((g) => snapState(g.snapshotId) === "READY" && snapPartCount(g.snapshotId) === expectedParts);
     const evidenceAll = evidenceOk.every(Boolean);
     const metadataAll = metadataOk.every(Boolean);
 
-    // ---- cleanup: advisory-lock-free + concurrent build does not starve ----
+    // ---- cleanup: advisory-lock-free + NON-VACUOUS per-chunk timing + concurrent build does not starve ----
     const advDuringCleanup = cleanupAdvisoryLockCount(chunkRows); // must be 0 (cleanup never takes SNAP)
-    // Run the payload drain of all SAMPLES tombstones CONCURRENTLY with a fresh build of the SAME
+    // Per-chunk cost measured INSIDE one open, rolled-back transaction (race-free vs the live worker;
+    // see timedCleanupIsolated) BEFORE the real drain, so the drain still has its full workload.
+    const isolatedCleanup = timedCleanupIsolated(chunkRows, 8);
+    // Run the payload drain of all tombstones CONCURRENTLY with a fresh build of the SAME
     // subscription; the build must complete within the SLA because the heavy DELETE no longer holds SNAP.
     const drainPromise = cleanupDrainAsync(chunkRows);
     const tBuild0 = nowMs();
@@ -668,22 +782,30 @@ async function phaseReclaim() {
     const rec = {
       samples: SAMPLES, generations: built.map((b) => b.generation), reclaimedGenerations: reclaimedIds.length,
       reclaimedItemsEach: ITEM_TARGET,
-      tombstoneSnapHoldSamplesMs: holds, tombstoneSnapHoldMaxMs,
+      // PRIMARY gated metric: the advisory-lock lifetime envelope (observation-bounded, superset of the
+      // real lock hold — includes the COMMIT that releases pg_advisory_xact_lock).
+      lockEnvelopeSamplesMs: envelopes.map((x) => Number(x.toFixed(3))), lockEnvelopeMaxMs: Number(lockEnvelopeMaxMs.toFixed(3)),
+      // SECONDARY DIAGNOSTIC only: the reclaim_one SELECT's own SQL time (\timing) — statement cost,
+      // NOT a lock bound (the pg_sleep negative below proves the difference).
+      statementDiagnosticSamplesMs: statements, statementDiagnosticMaxMs: statementMaxMs,
+      lockNegativeSelfProof: { injectedSleepMs: 1200, envelopeMs: Number(neg.envelopeMs.toFixed(1)), statementMs: neg.statementMs, provesEnvelopeNotStatement: negativeProvesEnvelope },
+      advisoryLockCorroboration: { heldMidTx: corro.held, afterCommit: corro.released, ok: advisoryLifecycleOk },
       cleanupTotalMs: cleanupMetrics.cleanupTotalMs, cleanupPerChunkMaxMs: cleanupMetrics.cleanupPerChunkMaxMs,
+      cleanupPerChunkIsolatedSamples: isolatedCleanup.samples, cleanupPerChunkIsolatedMaxMs: isolatedCleanup.perChunkIsolatedMaxMs,
       cleanupChunkRows: chunkRows, cleanupCalls: cleanupMetrics.cleanupCalls, advisoryLocksDuringCleanup: advDuringCleanup,
       concurrentBuildMs, logicalFreedBytes,
       physicalRelSizeBefore, physicalRelSizeAfterCleanup, physicalRelSizeAfterVacuum,
       // exact PASS/RED fields
       onePerCallAndProtection: onePerCall && protectionOk,
-      tombstoneSnapHoldMaxUnder1s: tombstoneSnapHoldMaxMs < 1000,
+      lockEnvelopeMaxUnder1s: lockEnvelopeMaxMs < LOCK_BOUND_MS && advisoryLifecycleOk,
       auditOutboxOneEachAndMetadata: evidenceAll && metadataAll,
       cleanupNoAdvisoryAndBuildNotStarved: advDuringCleanup === 0 && concurrentBuildOk,
       cleanupDrainedToZeroMetadataPreserved: drained && metadataAfterDrain,
     };
     saveState({ reclaim: rec });
-    log(`RECLAIM (bounded GC): ${SAMPLES} tombstones of ${ITEM_TARGET}-item generations; tombstone SNAP hold MAX=${tombstoneSnapHoldMaxMs.toFixed(2)}ms (samples ${holds.map((h) => h.toFixed(1)).join("/")}; bound <1000ms=${rec.tombstoneSnapHoldMaxUnder1s}); cleanup advisory-locks=${advDuringCleanup}; concurrent build ${(concurrentBuildMs / 1000).toFixed(1)}s (<SLA=${concurrentBuildOk}); cleanup per-chunk MAX=${cleanupMetrics.cleanupPerChunkMaxMs.toFixed(1)}ms over ${cleanupMetrics.cleanupCalls} calls, total ${(cleanupMetrics.cleanupTotalMs / 1000).toFixed(1)}s; logical freed ${(logicalFreedBytes / 1e6).toFixed(1)}MB; physical items+parts ${(physicalRelSizeBefore / 1e6).toFixed(1)}->${(physicalRelSizeAfterCleanup / 1e6).toFixed(1)}MB (unchanged until VACUUM) ->${(physicalRelSizeAfterVacuum / 1e6).toFixed(1)}MB after VACUUM; drained-to-zero=${drained} metadata-preserved=${metadataAfterDrain}`);
-    if (!rec.tombstoneSnapHoldMaxUnder1s) {
-      log(`*** RETENTION DESIGN-BOUND VIOLATED: tombstone SNAP hold MAX ${tombstoneSnapHoldMaxMs}ms >= 1000ms at ${ITEM_TARGET} items. ***`);
+    log(`RECLAIM (bounded GC): ${SAMPLES} tombstones of ${ITEM_TARGET}-item generations; advisory-lock ENVELOPE MAX=${lockEnvelopeMaxMs.toFixed(2)}ms (samples ${envelopes.map((h) => h.toFixed(1)).join("/")}; bound <${LOCK_BOUND_MS}ms=${rec.lockEnvelopeMaxUnder1s}; statement-diagnostic MAX=${statementMaxMs.toFixed(1)}ms); pg_locks corroboration held/after=${corro.held}/${corro.released}; negative self-proof envelope=${neg.envelopeMs.toFixed(0)}ms vs statement=${neg.statementMs}ms; cleanup advisory-locks=${advDuringCleanup}; isolated per-chunk MAX=${isolatedCleanup.perChunkIsolatedMaxMs?.toFixed(1)}ms over ${isolatedCleanup.samples.length} chunks; concurrent build ${(concurrentBuildMs / 1000).toFixed(1)}s (<SLA=${concurrentBuildOk}); drain total ${(cleanupMetrics.cleanupTotalMs / 1000).toFixed(1)}s; logical freed ${(logicalFreedBytes / 1e6).toFixed(1)}MB; physical items+parts ${(physicalRelSizeBefore / 1e6).toFixed(1)}->${(physicalRelSizeAfterCleanup / 1e6).toFixed(1)}MB (unchanged until VACUUM) ->${(physicalRelSizeAfterVacuum / 1e6).toFixed(1)}MB after VACUUM; drained-to-zero=${drained} metadata-preserved=${metadataAfterDrain}`);
+    if (!rec.lockEnvelopeMaxUnder1s) {
+      log(`*** RETENTION DESIGN-BOUND VIOLATED: advisory-lock lifetime envelope MAX ${lockEnvelopeMaxMs}ms >= ${LOCK_BOUND_MS}ms at ${ITEM_TARGET} items. ***`);
     }
     return rec;
   } finally {
@@ -715,7 +837,7 @@ const CAPACITY_MANDATORY_CHECKS = [
   "fault: kill/error inside atomic install rolled back, no INSTALLED ack",
   "fault: deadline/start-window REJECTED, no ack (disable->installs)",
   "reclaim: exactly one generation tombstoned per reclaim_one call; current+2 previous retained",
-  "reclaim: tombstone SNAP hold MAX < 1s over 5 samples @100k (no single multi-generation transaction)",
+  "reclaim: advisory-lock lifetime through COMMIT MAX < 1s over 5 samples @100k (lock-envelope, pg_locks-corroborated; not statement time)",
   "reclaim: audit/outbox exactly 1/1 per reclaimed generation; tombstone metadata preserved",
   "reclaim: cleanup is advisory-lock-free and a concurrent build does not starve",
   "reclaim: cleanup chunked and resumable — payload drained to zero, metadata preserved",
@@ -727,8 +849,16 @@ function capacityOracleDigest(rootDir) {
   for (const f of files) h.update(readFileSync(join(dir, f)));
   return h.digest("hex");
 }
-function capacityReceiptMessage({ challenge, oracleDigest, executedNames, count }) {
-  return [CAPACITY_RECEIPT_PROTOCOL, challenge, oracleDigest, executedNames.join(""), String(count)].join("\n");
+// The signed message CAUSALLY BINDS the measured envelope facts (item/part/byte counts, the stream
+// identity and the advisory-lock envelope MAX) plus the certification thresholds into the HMAC — a
+// receipt over a different dataset size, a different stream or an over-bound lock envelope cannot be
+// re-signed as the approved 100k envelope even with the genuine secret (the verifier ALSO re-validates
+// the constants themselves before checking the HMAC).
+function capacityReceiptMessage({ challenge, oracleDigest, executedNames, count, measured }) {
+  return [CAPACITY_RECEIPT_PROTOCOL, challenge, oracleDigest, executedNames.join(""), String(count),
+    String(measured.itemCount), String(measured.partCount), String(measured.byteCount), String(measured.streamSha256),
+    String(measured.lockEnvelopeMaxMs), String(measured.thresholds.items), String(measured.thresholds.parts),
+    String(measured.thresholds.slaSeconds), String(measured.thresholds.lockBoundMs)].join("\n");
 }
 export function verifyCapacityReceipt({ root: rootDir, receiptPath, challenge, secret }) {
   let receipt;
@@ -742,17 +872,34 @@ export function verifyCapacityReceipt({ root: rootDir, receiptPath, challenge, s
   const mandatory = [...CAPACITY_MANDATORY_CHECKS].sort();
   if (executed.length !== mandatory.length || executed.some((n, i) => n !== mandatory[i])) return { ok: false, reason: "receipt executed-check set is not exactly the mandatory capacity set" };
   if (receipt.count !== executed.length) return { ok: false, reason: "receipt count does not match its executed set" };
-  const expected = createHmac("sha256", secret).update(capacityReceiptMessage({ challenge, oracleDigest, executedNames: executed, count: receipt.count })).digest("hex");
+  // CONSTANT RE-VALIDATION (anti-underfill): the measured envelope facts carried by the receipt must BE
+  // the approved release envelope — an underfilled dataset (e.g. 5000 items) or a malformed stream
+  // identity is rejected here even if it was validly HMAC'd with the genuine secret.
+  const m = receipt.measured;
+  if (!m || typeof m !== "object") return { ok: false, reason: "receipt carries no measured envelope facts" };
+  if (m.itemCount !== 100000) return { ok: false, reason: `receipt itemCount ${m?.itemCount} is not the approved 100000-item release envelope (underfill/overfill rejected)` };
+  if (m.partCount !== 100) return { ok: false, reason: `receipt partCount ${m?.partCount} is not the approved 100-part release envelope` };
+  if (typeof m.streamSha256 !== "string" || !/^[0-9a-f]{64}$/.test(m.streamSha256)) return { ok: false, reason: "receipt streamSha256 is not a 64-hex stream identity" };
+  if (!(typeof m.byteCount === "number" && m.byteCount > 0)) return { ok: false, reason: "receipt byteCount missing/invalid" };
+  if (!(typeof m.lockEnvelopeMaxMs === "number" && m.lockEnvelopeMaxMs >= 0 && m.lockEnvelopeMaxMs < 1000)) return { ok: false, reason: `receipt advisory-lock envelope MAX ${m?.lockEnvelopeMaxMs}ms is not under the 1000ms bound` };
+  const t = m.thresholds;
+  if (!t || t.items !== 100000 || t.parts !== 100 || t.slaSeconds !== 900 || t.lockBoundMs !== 1000) return { ok: false, reason: "receipt thresholds are not the approved release thresholds (100000/100/900s/1000ms)" };
+  const expected = createHmac("sha256", secret).update(capacityReceiptMessage({ challenge, oracleDigest, executedNames: executed, count: receipt.count, measured: m })).digest("hex");
   if (typeof receipt.hmac !== "string" || receipt.hmac.length !== expected.length) return { ok: false, reason: "receipt hmac missing or malformed" };
   let diff = 0;
   for (let i = 0; i < expected.length; i++) diff |= expected.charCodeAt(i) ^ receipt.hmac.charCodeAt(i);
   if (diff !== 0) return { ok: false, reason: "receipt hmac does not verify under this run's secret" };
   return { ok: true, reason: "ok", proof: receipt.hmac };
 }
-// Written/echoed ONLY on a genuine full-pass certification (all mandatory checks incl. SNAP<1s). Under
-// today's SNAP-hold violation this path is never reached (the run exits non-zero first), so the release
-// gate is correctly RED — no capacity receipt, no release token.
-function emitCapacityProof() {
+// Written/echoed ONLY on a genuine full-pass GATE-MODE certification (all mandatory checks incl. the
+// advisory-lock envelope bound). Standalone/dev runs (no S3B_CAPACITY_GATE) NEVER emit — a
+// parameterised (possibly underfilled) dev run must not be able to produce a release artifact at all.
+// `measured` carries the run's REAL envelope facts (from the cold record + the reclaim record); they are
+// folded into the HMAC and re-validated as constants by the verifier.
+function emitCapacityProof(measured) {
+  // Dynamic (not the module-level GATE_MODE constant) so receiptSelfTest can exercise the REAL emitter
+  // under a scoped env; a standalone run without S3B_CAPACITY_GATE still can never emit.
+  if (process.env.S3B_CAPACITY_GATE !== "1") return;
   const nonce = process.env.S3B_CAPACITY_RECEIPT_OBSERVE_NONCE;
   const rp = process.env.S3B_CAPACITY_RECEIPT_PATH, rc = process.env.S3B_CAPACITY_RECEIPT_CHALLENGE, rs = process.env.S3B_CAPACITY_RECEIPT_SECRET;
   if (!nonce || !rp || !rc || !rs) return;
@@ -762,8 +909,8 @@ function emitCapacityProof() {
   const executedNames = [...CAPACITY_MANDATORY_CHECKS].sort();
   const oracleDigest = capacityOracleDigest(ROOT);
   const count = executedNames.length;
-  const hmac = createHmac("sha256", rs).update(capacityReceiptMessage({ challenge: rc, oracleDigest, executedNames, count })).digest("hex");
-  writeFileSync(rp, JSON.stringify({ protocol: CAPACITY_RECEIPT_PROTOCOL, challenge: rc, oracleDigest, executedNames, count, hmac }));
+  const hmac = createHmac("sha256", rs).update(capacityReceiptMessage({ challenge: rc, oracleDigest, executedNames, count, measured })).digest("hex");
+  writeFileSync(rp, JSON.stringify({ protocol: CAPACITY_RECEIPT_PROTOCOL, challenge: rc, oracleDigest, executedNames, count, measured, hmac }));
   const resultsDigest = createHash("sha256").update(executedNames.join("|")).digest("hex");
   process.stdout.write(`${CAPACITY_OBSERVE_MARK} ${CAPACITY_RECEIPT_PROTOCOL} ${nonce} ${resultsDigest}\n`);
 }
@@ -781,32 +928,68 @@ function receiptSelfTest() {
   const check = (name, got, want) => { const pass = got === want; results.push(pass); log(`${pass ? "PASS" : "FAIL"}  receipt-selftest: ${name} (ok=${got}, expected ${want})`); };
   const rp = join(tmpdir(), `s3b-receipt-selftest-${randomUUID()}.json`);
   const challenge = randomUUID(); const secret = randomUUID(); const nonce = randomUUID();
-  const keys = ["S3B_CAPACITY_RECEIPT_PATH", "S3B_CAPACITY_RECEIPT_CHALLENGE", "S3B_CAPACITY_RECEIPT_SECRET", "S3B_CAPACITY_RECEIPT_OBSERVE_NONCE"];
+  // A synthetic-but-valid APPROVED-envelope measured stub (the emitter signs whatever measured facts the
+  // run produced; the verifier's constant re-validation is what enforces the approved envelope).
+  const measuredStub = { itemCount: 100000, partCount: 100, byteCount: 27688895, streamSha256: "a".repeat(64), lockEnvelopeMaxMs: 42.5, thresholds: { items: 100000, parts: 100, slaSeconds: 900, lockBoundMs: 1000 } };
+  const keys = ["S3B_CAPACITY_RECEIPT_PATH", "S3B_CAPACITY_RECEIPT_CHALLENGE", "S3B_CAPACITY_RECEIPT_SECRET", "S3B_CAPACITY_RECEIPT_OBSERVE_NONCE", "S3B_CAPACITY_GATE"];
   const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
   process.env.S3B_CAPACITY_RECEIPT_PATH = rp;
   process.env.S3B_CAPACITY_RECEIPT_CHALLENGE = challenge;
   process.env.S3B_CAPACITY_RECEIPT_SECRET = secret;
   process.env.S3B_CAPACITY_RECEIPT_OBSERVE_NONCE = nonce;
+  process.env.S3B_CAPACITY_GATE = "1";
   try {
-    emitCapacityProof(); // the REAL emitter — byte-for-byte the release-gate path
+    // Standalone (non-gate) must never emit even with every receipt env present:
+    delete process.env.S3B_CAPACITY_GATE;
+    emitCapacityProof(measuredStub);
+    check("negative: standalone (no S3B_CAPACITY_GATE) never emits a receipt", existsSync(rp), false);
+    process.env.S3B_CAPACITY_GATE = "1";
+    emitCapacityProof(measuredStub); // the REAL emitter — byte-for-byte the release-gate path
   } finally {
     for (const k of keys) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
   }
   const forgedPaths = [];
+  const forge = (mutate) => {
+    const genuine = JSON.parse(readFileSync(rp, "utf8"));
+    const forged = mutate(JSON.parse(JSON.stringify(genuine)));
+    // validly HMAC'd under the REAL secret over the FORGED content — only the verifier's set/constant
+    // re-validation can reject it.
+    forged.hmac = createHmac("sha256", secret).update(capacityReceiptMessage({ challenge, oracleDigest: forged.oracleDigest, executedNames: [...forged.executedNames].sort(), count: forged.count, measured: forged.measured })).digest("hex");
+    const fp = join(tmpdir(), `s3b-receipt-selftest-forged-${randomUUID()}.json`);
+    writeFileSync(fp, JSON.stringify(forged));
+    forgedPaths.push(fp);
+    return fp;
+  };
   try {
     check("POSITIVE emit-faithful round-trip", verifyCapacityReceipt({ root: ROOT, receiptPath: rp, challenge, secret }).ok, true);
     check("negative: wrong secret", verifyCapacityReceipt({ root: ROOT, receiptPath: rp, challenge, secret: randomUUID() }).ok, false);
     check("negative: wrong challenge", verifyCapacityReceipt({ root: ROOT, receiptPath: rp, challenge: randomUUID(), secret }).ok, false);
     // Forged check-subset, VALIDLY HMAC'd under the real secret — the set check must reject it.
-    const genuine = JSON.parse(readFileSync(rp, "utf8"));
-    const subset = [...genuine.executedNames].slice(0, -1);
-    const forgedHmac = createHmac("sha256", secret).update(capacityReceiptMessage({ challenge, oracleDigest: genuine.oracleDigest, executedNames: subset, count: subset.length })).digest("hex");
-    const fp = join(tmpdir(), `s3b-receipt-selftest-forged-${randomUUID()}.json`);
-    writeFileSync(fp, JSON.stringify({ ...genuine, executedNames: subset, count: subset.length, hmac: forgedHmac }));
-    forgedPaths.push(fp);
+    const fp = forge((r) => { r.executedNames = [...r.executedNames].slice(0, -1); r.count = r.executedNames.length; return r; });
     check("negative: forged check-subset (validly HMAC'd)", verifyCapacityReceipt({ root: ROOT, receiptPath: fp, challenge, secret }).ok, false);
+    // UNDERFILL (the release-bypass Codd flagged): a validly-HMAC'd receipt over a 5000-item run must be
+    // rejected by the constant re-validation — the envelope facts are load-bearing, not decorative.
+    const fu = forge((r) => { r.measured.itemCount = 5000; return r; });
+    check("negative: underfilled 5000-item envelope (validly HMAC'd)", verifyCapacityReceipt({ root: ROOT, receiptPath: fu, challenge, secret }).ok, false);
+    const fpart = forge((r) => { r.measured.partCount = 5; return r; });
+    check("negative: wrong part identity (5 parts, validly HMAC'd)", verifyCapacityReceipt({ root: ROOT, receiptPath: fpart, challenge, secret }).ok, false);
+    const fstream = forge((r) => { r.measured.streamSha256 = "not-a-sha"; return r; });
+    check("negative: malformed stream identity (validly HMAC'd)", verifyCapacityReceipt({ root: ROOT, receiptPath: fstream, challenge, secret }).ok, false);
+    const flock = forge((r) => { r.measured.lockEnvelopeMaxMs = 1466; return r; });
+    check("negative: over-bound lock envelope 1466ms (validly HMAC'd)", verifyCapacityReceipt({ root: ROOT, receiptPath: flock, challenge, secret }).ok, false);
+    // (B) injected retention-predicate failure through the REAL report assembler: status must derive
+    // from the predicates — a failed retention predicate can only ever yield RED, never GREEN.
+    const okReclaim = { onePerCallAndProtection: true, lockEnvelopeMaxUnder1s: true, auditOutboxOneEachAndMetadata: true, cleanupNoAdvisoryAndBuildNotStarved: true, cleanupDrainedToZeroMetadataPreserved: true };
+    const goodCold = { slaOk: true, itemCount: 100000, partCount: 100, streamSha256: "a".repeat(64) };
+    const goodRepeat = { slaOk: true, streamSha256: "a".repeat(64) };
+    const goodFaults = { tamper: {}, atomicInstall: {}, deadline: {} };
+    const greenR = buildCapacityReport({ hw: {}, upMs: 0, seed: {}, cold: goodCold, repeat: goodRepeat, faults: goodFaults, reclaim: okReclaim, itemTarget: 100000 });
+    check("report: every predicate holds -> status GREEN", greenR.status === "GREEN" && greenR.failedPredicates.length === 0, true);
+    const redR = buildCapacityReport({ hw: {}, upMs: 0, seed: {}, cold: goodCold, repeat: goodRepeat, faults: goodFaults, reclaim: { ...okReclaim, lockEnvelopeMaxUnder1s: false }, itemTarget: 100000 });
+    check("report: injected retention-predicate failure -> status RED (never GREEN)", redR.status === "RED" && redR.failedPredicates.includes("retention: advisory-lock envelope MAX < 1s"), true);
+    const genuineReceipt = JSON.parse(readFileSync(rp, "utf8"));
     const tp = join(tmpdir(), `s3b-receipt-selftest-tampered-${randomUUID()}.json`);
-    writeFileSync(tp, JSON.stringify({ ...genuine, hmac: genuine.hmac.slice(0, -1) + (genuine.hmac.slice(-1) === "0" ? "1" : "0") }));
+    writeFileSync(tp, JSON.stringify({ ...genuineReceipt, hmac: genuineReceipt.hmac.slice(0, -1) + (genuineReceipt.hmac.slice(-1) === "0" ? "1" : "0") }));
     forgedPaths.push(tp);
     check("negative: tampered hmac", verifyCapacityReceipt({ root: ROOT, receiptPath: tp, challenge, secret }).ok, false);
   } finally {
@@ -815,7 +998,57 @@ function receiptSelfTest() {
   }
   const failed = results.filter((p) => !p).length;
   if (failed) fail(`receipt-selftest: ${failed}/${results.length} check(s) failed`);
-  log(`receipt-selftest: ${results.length}/${results.length} passed (1 positive round-trip + 4 negatives)`);
+  log(`receipt-selftest: ${results.length}/${results.length} passed (1 positive round-trip + standalone-no-emit + 8 forgery negatives)`);
+}
+
+// ------------------------------------------------------------------ report assembly (B)
+// Repo context for the historical report: HEAD sha + dirty flag via the hardware() spawn idiom;
+// graceful "unknown" outside a git checkout. NEVER a secret.
+function gitContext() {
+  const head = (spawnSync("git", ["rev-parse", "HEAD"], { cwd: ROOT, encoding: "utf8" }).stdout || "").trim() || "unknown";
+  const porcelain = spawnSync("git", ["status", "--porcelain"], { cwd: ROOT, encoding: "utf8" });
+  const dirty = porcelain.status === 0 ? (porcelain.stdout || "").trim().length > 0 : "unknown";
+  return { commit: head, dirty };
+}
+
+// PURE report assembly: status is derived FROM the predicates — a GREEN report literally cannot be
+// produced when any predicate fails (the exact defect this fixes: the prior code stamped "GREEN" into
+// the object BEFORE evaluating the predicates). Exported for the committed injected-failure negative in
+// receiptSelfTest-style verification. The report is EXPLICITLY non-authoritative: the ONLY authority for
+// release acceptance is the runtime nonce-bound receipt of the CURRENT gate run.
+export function buildCapacityReport({ hw, upMs, seed, cold, repeat, faults, reclaim, itemTarget }) {
+  const predicates = {
+    "delivery: cold SLA": !!cold?.slaOk,
+    "delivery: repeat SLA": !!repeat?.slaOk,
+    "delivery: itemCount==target": cold?.itemCount === itemTarget,
+    "delivery: partCount==expected": cold?.partCount === Math.ceil(itemTarget / 1000),
+    "delivery: deterministic stream (cold==repeat)": !!cold?.streamSha256 && cold?.streamSha256 === repeat?.streamSha256,
+    "delivery: fault scenarios executed": !!(faults?.tamper && faults?.atomicInstall && faults?.deadline),
+    "retention: one-per-call + protection": !!reclaim?.onePerCallAndProtection,
+    "retention: advisory-lock envelope MAX < 1s": !!reclaim?.lockEnvelopeMaxUnder1s,
+    "retention: audit/outbox 1/1 + metadata": !!reclaim?.auditOutboxOneEachAndMetadata,
+    "retention: cleanup no-advisory + build not starved": !!reclaim?.cleanupNoAdvisoryAndBuildNotStarved,
+    "retention: drained-to-zero + metadata preserved": !!reclaim?.cleanupDrainedToZeroMetadataPreserved,
+  };
+  const failedPredicates = Object.entries(predicates).filter(([, v]) => !v).map(([k]) => k);
+  const status = failedPredicates.length === 0 ? "GREEN" : "RED";
+  return {
+    schemaVersion: 3,
+    kind: "historical-report",
+    authoritative: false,
+    authoritativeNote: "This file is a non-authoritative historical record. The ONLY authority for release acceptance is the runtime nonce-bound capacity receipt of the CURRENT gate run (verifyCapacityReceipt), never a committed file.",
+    status,
+    failedPredicates,
+    context: {
+      ...gitContext(),
+      timestamp: new Date().toISOString(),
+      gateMode: process.env.S3B_CAPACITY_GATE === "1",
+      challenge: process.env.S3B_CAPACITY_RECEIPT_CHALLENGE || null,
+      oracleDigest: capacityOracleDigest(ROOT),
+      thresholds: { items: 100000, parts: 100, slaSeconds: SLA_SECONDS, lockBoundMs: LOCK_BOUND_MS },
+    },
+    hardware: hw, stackUpMs: upMs, seed, cold, repeat, faults, reclaim, project: PROJECT, itemTarget,
+  };
 }
 
 // ------------------------------------------------------------------ CLI
@@ -831,6 +1064,13 @@ function hardware() {
 
 async function main() {
   const phase = process.argv[2] || "all";
+  // GATE-MODE HARD PIN (A): the release stage certifies EXACTLY the approved 100k envelope. An ambient
+  // S3B_ITEMS with any other value under S3B_CAPACITY_GATE=1 is an attempted (or accidental) underfill
+  // of the certified dataset — fail loud IMMEDIATELY, before any phase, with no receipt and no report.
+  if (GATE_MODE && process.env.S3B_ITEMS && process.env.S3B_ITEMS !== "100000") {
+    process.stderr.write(`S3B GATE MODE: ambient S3B_ITEMS=${process.env.S3B_ITEMS} conflicts with the hard-pinned 100000-item release envelope; refusing to run (an underfilled dataset must never be certified).\n`);
+    process.exit(1);
+  }
   const BUDGET_MS = Number(process.env.S3B_BUDGET_MS || 40 * 60 * 1000); // < 45-min lock; fail-closed watchdog
   const watchdog = setTimeout(() => {
     process.stderr.write(`\nS3B BUDGET TIMEOUT (${BUDGET_MS}ms): fail-closed. Force-removing ${openContainers.size} consumer container(s) and tearing down ${PROJECT}.\n`);
@@ -854,29 +1094,33 @@ async function main() {
       const repeat = await phaseRepeat();
       const faults = await phaseFaults();
       const reclaim = await phaseReclaim();
-      const report = { schemaVersion: 2, status: "GREEN", hardware: hw, stackUpMs: upMs, seed, cold, repeat, faults, reclaim, project: PROJECT, itemTarget: ITEM_TARGET };
+      // (B) STATUS IS DERIVED FROM THE PREDICATES BEFORE ANYTHING IS WRITTEN: buildCapacityReport
+      // re-asserts the delivery set AND the retention set and stamps GREEN only when every predicate
+      // holds; a RED report carries the exact failed predicates. The file is written in BOTH cases
+      // (an honest RED record), followed by a non-zero exit on RED.
+      const report = buildCapacityReport({ hw, upMs, seed, cold, repeat, faults, reclaim, itemTarget: ITEM_TARGET });
       const reportPath = join(ROOT, "tools", `s3b-capacity-report.json`);
       writeFileSync(reportPath, JSON.stringify(report, null, 2));
-      log(`\n=== S3B CAPACITY CERTIFICATION SUMMARY ===`);
+      log(`\n=== S3B CAPACITY CERTIFICATION SUMMARY (status=${report.status}) ===`);
       log(`cold   T_e2e=${(cold.timings.T_e2e / 1000).toFixed(1)}s  repeat T_e2e=${(repeat.timings.T_e2e / 1000).toFixed(1)}s  (SLA ${SLA_SECONDS}s)`);
       log(`items=${cold.itemCount} parts=${cold.partCount} bytes=${cold.byteCount} streamSha=${cold.streamSha256}`);
       log(`profile p50/p95/max item bytes = ${cold.profile.p50ItemBytes}/${cold.profile.p95ItemBytes}/${cold.profile.maxItemBytes}, stream ${cold.profile.streamBytes} bytes`);
-      log(`reclaim (bounded GC): tombstone SNAP hold MAX=${reclaim.tombstoneSnapHoldMaxMs.toFixed(2)}ms (<1s=${reclaim.tombstoneSnapHoldMaxUnder1s}); cleanup advisory-locks=${reclaim.advisoryLocksDuringCleanup}; concurrent build ${(reclaim.concurrentBuildMs / 1000).toFixed(1)}s; cleanup per-chunk MAX=${reclaim.cleanupPerChunkMaxMs.toFixed(1)}ms; logical freed ${(reclaim.logicalFreedBytes / 1e6).toFixed(1)}MB`);
-      log(`report -> ${reportPath}`);
+      log(`reclaim (bounded GC): advisory-lock envelope MAX=${reclaim.lockEnvelopeMaxMs.toFixed(2)}ms (<1s=${reclaim.lockEnvelopeMaxUnder1s}; statement-diagnostic MAX=${reclaim.statementDiagnosticMaxMs?.toFixed(1)}ms); cleanup advisory-locks=${reclaim.advisoryLocksDuringCleanup}; concurrent build ${(reclaim.concurrentBuildMs / 1000).toFixed(1)}s; isolated per-chunk MAX=${reclaim.cleanupPerChunkIsolatedMaxMs?.toFixed(1)}ms; logical freed ${(reclaim.logicalFreedBytes / 1e6).toFixed(1)}MB`);
+      log(`report -> ${reportPath} (kind=historical-report, authoritative=false, commit=${report.context.commit.slice(0, 9)}, dirty=${report.context.dirty})`);
       // Disposable cleanup runs on PASS as well as on fault/timeout.
       stackDown();
-      // The retention/GC bounded set is authoritative for the slice: a violation of ANY retention mandatory
-      // check is a fail-loud RED (the slice must NOT be declared PASS), not a warning.
-      const retentionGreen = reclaim.onePerCallAndProtection && reclaim.tombstoneSnapHoldMaxUnder1s
-        && reclaim.auditOutboxOneEachAndMetadata && reclaim.cleanupNoAdvisoryAndBuildNotStarved
-        && reclaim.cleanupDrainedToZeroMetadataPreserved;
-      if (!retentionGreen) {
+      if (report.status !== "GREEN") {
         clearTimeout(watchdog);
-        log(`S3B CAPACITY: delivery envelope certified, but a retention/bounded-GC mandatory check is RED (tombstoneMax<1s=${reclaim.tombstoneSnapHoldMaxUnder1s}, onePerCall+protection=${reclaim.onePerCallAndProtection}, evidence+meta=${reclaim.auditOutboxOneEachAndMetadata}, cleanup-no-advisory+build=${reclaim.cleanupNoAdvisoryAndBuildNotStarved}, drained+meta=${reclaim.cleanupDrainedToZeroMetadataPreserved}) -> slice RED.`);
+        log(`S3B CAPACITY: RED — failed predicates: ${report.failedPredicates.join(" | ")}. RED report written; NO receipt/observation emitted.`);
         process.exit(3);
       }
-      // Genuine full pass (incl. bounded-GC retention set): emit the release child-proof observation + HMAC receipt.
-      emitCapacityProof();
+      // Genuine full pass: emit the release child-proof observation + HMAC receipt, causally bound to the
+      // MEASURED envelope facts of THIS run (gate-mode only; a standalone run never emits).
+      emitCapacityProof({
+        itemCount: cold.itemCount, partCount: cold.partCount, byteCount: cold.byteCount,
+        streamSha256: cold.streamSha256, lockEnvelopeMaxMs: reclaim.lockEnvelopeMaxMs,
+        thresholds: { items: 100000, parts: 100, slaSeconds: SLA_SECONDS, lockBoundMs: LOCK_BOUND_MS },
+      });
       log(`ALL S3B CAPACITY PHASES PASSED`);
     } else if (phase === "up") { await stackUp(); }
     else if (phase === "seed") { const r = seed100k(); saveState({ seed: r }); }

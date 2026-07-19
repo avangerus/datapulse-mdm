@@ -56,7 +56,7 @@ const RUNNER_PATH = join(root, "tools", "full-gate-runner.mjs");
 // runner itself is intentionally changed and re-reviewed. quality-gate re-derives
 // the runner's actual sha256 and asserts it equals THIS pin; verify-bundle's
 // MANIFEST independently records the same runner sha for the pre-install check.
-const RUNNER_SHA256 = "14611958562cffbd9ab1e4ce30be4cb4bb3990d40fd2dc4dce566463f4565a7d";
+const RUNNER_SHA256 = "63949936a5b1b21fc01f93dcb17b5a803cf21b4561ea66a1992c9fd3a2790063";
 
 const startedAt = Date.now();
 
