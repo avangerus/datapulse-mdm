@@ -166,8 +166,14 @@ import { verifyNumericReceipt } from "./numeric-boundary-corpus.mjs";
 import { verifyDeliveryUpgradeReceipt } from "./delivery-v0030-upgrade.mjs";
 import { verifyBarrierReceipt } from "./delivery-ack-gc-barrier.mjs";
 import { verifyAckRecoveryReceipt } from "./delivery-ack-recovery-barrier.mjs";
+import { verifyBoundedGcReceipt } from "./delivery-bounded-gc-barrier.mjs";
+import { verifyDeliveryV34UpgradeReceipt } from "./delivery-v0034-upgrade.mjs";
+import { verifyCapacityReceipt } from "./delivery-s3b-capacity.mjs";
 
 const root = resolve(import.meta.dirname, "..");
+// P3-I3-S3b/S3c: release mode adds the heavy 100k capacity certification as a MANDATORY stage. A normal
+// `node tools/full-gate.mjs` run leaves this false, runs WITHOUT capacity, and is NOT release-certified.
+const RELEASE = process.env.FULL_GATE_RELEASE === "1";
 const versions = JSON.parse(readFileSync(join(root, "versions.json"), "utf8"));
 const lockFile = join(tmpdir(), "datapulse-full-gate.lock");
 const ownerToken = randomUUID();
@@ -242,6 +248,37 @@ const ackRecoveryReceipt = {
   secret: randomBytes(32).toString("hex"),
   observeNonce: randomBytes(24).toString("hex"),
   observeMark: "[ack-recovery-observed]",
+};
+
+// P3-I3-S3c: the bounded-GC populated-upgrade oracle (tools/delivery-v0034-upgrade.mjs; clean
+// V0001..V0035 install + populated V0033 -> V0034 -> V0035 upgrade with orphan repair) is a MANDATORY
+// STANDARD child-proof stage — the exact delivery-v0030-upgrade precedent applied to the S3c migrations.
+const deliveryV34UpgradeReceipt = {
+  path: join(tmpdir(), `datapulse-delivery-v0034-upgrade-receipt-${runId}.json`),
+  challenge: randomBytes(24).toString("hex"),
+  secret: randomBytes(32).toString("hex"),
+  observeNonce: randomBytes(24).toString("hex"),
+  observeMark: "[delivery-v0034-upgrade-observed]",
+};
+
+// P3-I3-S3c: the deterministic bounded-GC serialization barrier (tools/delivery-bounded-gc-barrier.mjs) is
+// a MANDATORY STANDARD child-proof stage with the same primary-observation anchor as the other barriers.
+const boundedGcBarrierReceipt = {
+  path: join(tmpdir(), `datapulse-delivery-bounded-gc-receipt-${runId}.json`),
+  challenge: randomBytes(24).toString("hex"),
+  secret: randomBytes(32).toString("hex"),
+  observeNonce: randomBytes(24).toString("hex"),
+  observeMark: "[bounded-gc-barrier-observed]",
+};
+
+// P3-I3-S3b/S3c: the 100k capacity certification (tools/delivery-s3b-capacity.mjs) is a MANDATORY
+// child-proof stage ONLY in release mode (RELEASE). Same primary-observation discipline.
+const capacityReceipt = {
+  path: join(tmpdir(), `datapulse-delivery-s3b-capacity-receipt-${runId}.json`),
+  challenge: randomBytes(24).toString("hex"),
+  secret: randomBytes(32).toString("hex"),
+  observeNonce: randomBytes(24).toString("hex"),
+  observeMark: "[s3b-capacity-observed]",
 };
 
 // A stage receipt may be CAUSALLY BOUND to a specific successfully-verified child proof: when a `proof`
@@ -786,6 +823,45 @@ async function stageAckRecovery() {
   }
 }
 
+// P3-I3-S3c: the bounded-GC populated-upgrade oracle — a MANDATORY STANDARD child-proof stage in the
+// exact stageDeliveryUpgrade() mould: clean V0001..V0035 least-privilege surface + populated
+// V0033 -> V0034 -> V0035 upgrade (byte-identity, V0035 orphan repair, tombstone/cleanup end-to-end).
+async function stageDeliveryV34Upgrade() {
+  log("5c2/7 delivery-v0034-upgrade", "bounded-GC upgrade probe (tools/delivery-v0034-upgrade.mjs): clean V0001..V0035 install + populated V0033->V0034->V0035 upgrade");
+  const v34Namespace = `delivery-v0034-upgrade-${runId}-`;
+  activeResources.dbContainerNamePrefixes = [...activeResources.dbContainerNamePrefixes, v34Namespace];
+  try {
+    await runChildProofStage("delivery-v0034-upgrade", "tools/delivery-v0034-upgrade.mjs", deliveryV34UpgradeReceipt, verifyDeliveryV34UpgradeReceipt, childProofEnv(deliveryV34UpgradeReceipt, "DELIVERY_V34_UPGRADE", { PROBE_CONTAINER_NAMESPACE: v34Namespace }));
+  } finally {
+    activeResources.dbContainerNamePrefixes = activeResources.dbContainerNamePrefixes.filter((prefix) => prefix !== v34Namespace);
+  }
+}
+
+// P3-I3-S3c: the deterministic bounded-GC serialization barrier — a MANDATORY STANDARD child-proof stage
+// proving the split retention GC (reclaim_one tombstone under a units-of-ms SNAP hold + advisory-lock-free
+// chunked cleanup) serialises correctly (G1-G8) against a throwaway postgres. Same observed child-proof
+// pattern as stageBarrier / stageAckRecovery.
+async function stageBoundedGcBarrier() {
+  log("5f/7 bounded-gc-barrier", "deterministic bounded-GC serialization barrier (tools/delivery-bounded-gc-barrier.mjs)");
+  const boundedGcNamespace = `delivery-bounded-gc-barrier-${runId}-`;
+  activeResources.dbContainerNamePrefixes = [...activeResources.dbContainerNamePrefixes, boundedGcNamespace];
+  try {
+    await runChildProofStage("bounded-gc-barrier", "tools/delivery-bounded-gc-barrier.mjs", boundedGcBarrierReceipt, verifyBoundedGcReceipt, childProofEnv(boundedGcBarrierReceipt, "DELIVERY_BOUNDED_GC", { PROBE_CONTAINER_NAMESPACE: boundedGcNamespace }));
+  } finally {
+    activeResources.dbContainerNamePrefixes = activeResources.dbContainerNamePrefixes.filter((prefix) => prefix !== boundedGcNamespace);
+  }
+}
+
+// P3-I3-S3b/S3c: the 100k capacity certification — a MANDATORY child-proof stage ONLY in release mode.
+// The probe drives its OWN disposable compose stack (project datapulse-s3b-cap) and consumer containers and
+// tears them down itself (down -v), so this gate registers no container namespace for it. Invoked with no
+// phase argument, the probe runs its authoritative `all` flow and, on a genuine full pass (envelope + the
+// bounded-GC retention set), emits the primary-observation line + HMAC receipt this stage anchors on.
+async function stageCapacity() {
+  log("release/capacity", "100k capacity certification (tools/delivery-s3b-capacity.mjs) — release-only mandatory stage");
+  await runChildProofStage("capacity", "tools/delivery-s3b-capacity.mjs", capacityReceipt, verifyCapacityReceipt, childProofEnv(capacityReceipt, "S3B_CAPACITY", { S3B_CAPACITY_GATE: "1" }));
+}
+
 function stageComposeSmoke() {
   log("6/7 compose", "build images, start stack, wait for health");
   const project = "datapulse-smoke";
@@ -913,7 +989,7 @@ function stageE2E() {
 // quality-gate.mjs can verify each receipt's HMAC, not just its presence.
 // This is the ONLY place that secret is ever handed to another process.
 function verifyMandatoryStageReceipts() {
-  log("mandatory-stages", `verifying runtime receipts for run ${runId} (probes, probe-concurrency, upgrade, delivery-upgrade, barrier, ack-recovery, e2e, numeric-corpus)`);
+  log("mandatory-stages", `verifying runtime receipts for run ${runId} (probes, probe-concurrency, upgrade, delivery-upgrade, delivery-v0034-upgrade, barrier, ack-recovery, bounded-gc-barrier, e2e, numeric-corpus${RELEASE ? ", capacity" : ""})`);
   // The child-proof stages (delivery-upgrade, barrier, ack-recovery) require quality-gate to
   // INDEPENDENTLY re-verify the CHILD-produced receipt and re-derive the proof the stage receipt must be
   // bound to; hand it the child receipt path/challenge/secret so a parent that self-issued a stage
@@ -925,9 +1001,15 @@ function verifyMandatoryStageReceipts() {
   const { path: duPath, challenge: duChallenge, secret: duSecret } = deliveryUpgradeReceipt;
   const { path: bPath, challenge: bChallenge, secret: bSecret } = barrierReceipt;
   const { path: arPath, challenge: arChallenge, secret: arSecret } = ackRecoveryReceipt;
+  const { path: bgPath, challenge: bgChallenge, secret: bgSecret } = boundedGcBarrierReceipt;
+  const { path: v34Path, challenge: v34Challenge, secret: v34Secret } = deliveryV34UpgradeReceipt;
+  const { path: capPath, challenge: capChallenge, secret: capSecret } = capacityReceipt;
   run(process.execPath, [join(root, "tools", "quality-gate.mjs")], {
     env: {
       ...process.env,
+      // FULL_GATE_RELEASE lets quality-gate include "capacity" in the mandatory stage set ONLY in release
+      // mode (a standard run must NOT require a capacity receipt it never produced).
+      FULL_GATE_RELEASE: RELEASE ? "1" : "",
       FULL_GATE_RUN_ID: runId,
       FULL_GATE_RUN_SECRET: runSecret,
       DELIVERY_UPGRADE_RECEIPT_PATH: duPath,
@@ -939,6 +1021,15 @@ function verifyMandatoryStageReceipts() {
       DELIVERY_ACK_RECOVERY_RECEIPT_PATH: arPath,
       DELIVERY_ACK_RECOVERY_RECEIPT_CHALLENGE: arChallenge,
       DELIVERY_ACK_RECOVERY_RECEIPT_SECRET: arSecret,
+      DELIVERY_BOUNDED_GC_RECEIPT_PATH: bgPath,
+      DELIVERY_BOUNDED_GC_RECEIPT_CHALLENGE: bgChallenge,
+      DELIVERY_BOUNDED_GC_RECEIPT_SECRET: bgSecret,
+      DELIVERY_V34_UPGRADE_RECEIPT_PATH: v34Path,
+      DELIVERY_V34_UPGRADE_RECEIPT_CHALLENGE: v34Challenge,
+      DELIVERY_V34_UPGRADE_RECEIPT_SECRET: v34Secret,
+      S3B_CAPACITY_RECEIPT_PATH: capPath,
+      S3B_CAPACITY_RECEIPT_CHALLENGE: capChallenge,
+      S3B_CAPACITY_RECEIPT_SECRET: capSecret,
     },
   });
 }
@@ -960,12 +1051,18 @@ try {
   await stageUpgrade();
   // P3-I3-S3a: the delivery retention/reclaim populated-upgrade probe, same pattern.
   await stageDeliveryUpgrade();
+  // P3-I3-S3c: the bounded-GC populated-upgrade probe (V0033 -> V0034 -> V0035), same pattern.
+  await stageDeliveryV34Upgrade();
   // P3-I3-S3a-C2: the deterministic ACK<->GC serialization barrier, same child-proof pattern.
   await stageBarrier();
   // P3-I3-S3a-C3: the deterministic concurrent ACK-recovery barrier, same primary-observation pattern.
   await stageAckRecovery();
+  // P3-I3-S3c: the deterministic bounded-GC serialization barrier (standard mandatory stage).
+  await stageBoundedGcBarrier();
   stageComposeSmoke();
   stageE2E();
+  // P3-I3-S3b/S3c: the heavy 100k capacity certification runs ONLY in release mode, as the last stage.
+  if (RELEASE) await stageCapacity();
   verifyMandatoryStageReceipts();
   // P3-I3-S3a-C4: this inner runner does NOT emit the canonical acceptance token.
   // It exits 0 on success and prints a distinct, non-canonical completion line;
@@ -983,4 +1080,7 @@ try {
   try { rmSync(deliveryUpgradeReceipt.path, { force: true }); } catch { /* best effort */ }
   try { rmSync(barrierReceipt.path, { force: true }); } catch { /* best effort */ }
   try { rmSync(ackRecoveryReceipt.path, { force: true }); } catch { /* best effort */ }
+  try { rmSync(boundedGcBarrierReceipt.path, { force: true }); } catch { /* best effort */ }
+  try { rmSync(deliveryV34UpgradeReceipt.path, { force: true }); } catch { /* best effort */ }
+  try { rmSync(capacityReceipt.path, { force: true }); } catch { /* best effort */ }
 }

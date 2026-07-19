@@ -43,6 +43,14 @@ datapulse:
     pool-size: ${DB_WORKER_POOL_SIZE:4}
   security:
     tenant-claim: ${TENANT_CLAIM:tenant_id}
+  delivery:
+    retention:
+      # Bounded retention garbage collection (P3-I3-S3c). The worker tick tombstones lapsed snapshot
+      # generations under a units-of-ms SNAP hold, then deletes their payload OUTSIDE any advisory lock
+      # in chunks of cleanup-chunk-rows rows (measured ~48ms / 5000-row chunk at 100k), up to
+      # cleanup-max-chunks-per-tick chunks per tick, resumably across ticks.
+      cleanup-chunk-rows: ${DELIVERY_RETENTION_CLEANUP_CHUNK_ROWS:5000}
+      cleanup-max-chunks-per-tick: ${DELIVERY_RETENTION_CLEANUP_MAX_CHUNKS_PER_TICK:40}
   pipeline:
     enabled: ${PIPELINE_ENABLED:true}
     poll-interval-ms: ${PIPELINE_POLL_INTERVAL_MS:2000}

@@ -56,7 +56,7 @@ const RUNNER_PATH = join(root, "tools", "full-gate-runner.mjs");
 // runner itself is intentionally changed and re-reviewed. quality-gate re-derives
 // the runner's actual sha256 and asserts it equals THIS pin; verify-bundle's
 // MANIFEST independently records the same runner sha for the pre-install check.
-const RUNNER_SHA256 = "f11eed7dffb1b0fb034951d97ad77bc930e8e57e62634e56a270303f874ce0ee";
+const RUNNER_SHA256 = "14611958562cffbd9ab1e4ce30be4cb4bb3990d40fd2dc4dce566463f4565a7d";
 
 const startedAt = Date.now();
 
@@ -93,3 +93,10 @@ if (result.status !== 0) {
 // (4): both conditions held (reviewed-pin match AND this exact spawn exited 0), so
 // this root — and only this root — emits the single canonical acceptance token.
 process.stdout.write(`\nALL QUALITY GATES PASSED (${Math.round((Date.now() - startedAt) / 1000)}s)\n`);
+// P3-I3-S3b/S3c: in release mode (FULL_GATE_RELEASE=1) the runner also ran the MANDATORY 100k capacity
+// stage; since that stage's child-proof receipt was verified before the runner exited 0, this root emits
+// an ADDITIONAL, machine-distinguishable release token. A standard run never prints it, so a standard PASS
+// is never mistaken for a release certification.
+if (process.env.FULL_GATE_RELEASE === "1") {
+  process.stdout.write(`RELEASE CAPACITY CERTIFIED (100k envelope + bounded-GC retention)\n`);
+}

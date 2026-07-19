@@ -17,26 +17,69 @@ public final class JdbcDeliveryReadPort implements DeliveryReadPort {
 
     private final Db db;
     private final Db workerDb;
+    private final int cleanupChunkRows;
+    private final int cleanupMaxChunksPerTick;
 
-    public JdbcDeliveryReadPort(Db db, Db workerDb) {
+    public JdbcDeliveryReadPort(Db db, Db workerDb, int cleanupChunkRows, int cleanupMaxChunksPerTick) {
         this.db = db;
         this.workerDb = workerDb;
+        this.cleanupChunkRows = cleanupChunkRows;
+        this.cleanupMaxChunksPerTick = cleanupMaxChunksPerTick;
     }
 
     @Override
     public int reclaimEligibleSnapshots(int limit) {
-        // Global, cross-tenant maintenance runs under the least-privilege app_worker pool;
-        // app_runtime has no EXECUTE on reclaim_delivery_snapshots (V0030) — the exact
-        // expire_manual_overrides idiom (JdbcOverrideReadPort.expireOverdueOverrides).
-        return workerDb.inTransaction(null, connection -> {
-            try (var statement = connection.prepareStatement("SELECT mdm_api.reclaim_delivery_snapshots(?)")) {
-                statement.setInt(1, limit);
-                try (var resultSet = statement.executeQuery()) {
-                    resultSet.next();
-                    return resultSet.getInt(1);
+        // Bounded, SNAP-friendly retention garbage collection (P3-I3-S3c). Two worker-driven loops, each
+        // iteration its OWN transaction on the least-privilege app_worker pool (app_runtime has no EXECUTE
+        // on either function; V0034). Replaces the single reclaim_delivery_snapshots(limit) call, whose
+        // one big transaction held the per-subscription SNAP advisory lock through the whole 100k-row
+        // tombstone+bulk-delete (~1.47s, blocking a concurrent same-subscription build/ack):
+        //
+        //   (1) TRANSITION loop — up to `limit` calls to reclaim_one_delivery_snapshot(). Each tombstones
+        //       exactly ONE lapsed generation under a units-of-ms SNAP hold (one-row UPDATE + one audit +
+        //       one outbox; payload NOT deleted) and releases SNAP on COMMIT, so a build/ack waiting on the
+        //       same subscription's SNAP passes between tombstones instead of behind one long hold. NULL
+        //       (nothing eligible, or a concurrent janitor won the under-lock re-check) stops the loop.
+        //
+        //   (2) CLEANUP loop — runs EVERY tick, even when zero generations transitioned, for crash
+        //       resumability: a tombstone committed by a prior tick whose payload delete never finished is
+        //       discovered here and drained. Up to cleanupMaxChunksPerTick calls to
+        //       cleanup_reclaimed_delivery_payload(cleanupChunkRows); each deletes a bounded chunk of a
+        //       RECLAIMED tombstone's residual payload with NO advisory lock (never touches SNAP), so it
+        //       can neither block nor be blocked by a build/ack/reclaim. 0 (nothing dirty left) stops it.
+        //
+        // Returns the number of generations tombstoned this tick — the value PipelineWorker logs; the
+        // background cleanup is not a "reclaim" count.
+        int reclaimed = 0;
+        for (var i = 0; i < limit; i++) {
+            var reclaimedId = workerDb.inTransaction(null, connection -> {
+                try (var statement = connection.prepareStatement("SELECT mdm_api.reclaim_one_delivery_snapshot()")) {
+                    try (var resultSet = statement.executeQuery()) {
+                        resultSet.next();
+                        return resultSet.getObject(1, UUID.class);
+                    }
                 }
+            });
+            if (reclaimedId == null) {
+                break;
             }
-        });
+            reclaimed++;
+        }
+        for (var i = 0; i < cleanupMaxChunksPerTick; i++) {
+            var deleted = workerDb.inTransaction(null, connection -> {
+                try (var statement = connection.prepareStatement("SELECT mdm_api.cleanup_reclaimed_delivery_payload(?)")) {
+                    statement.setInt(1, cleanupChunkRows);
+                    try (var resultSet = statement.executeQuery()) {
+                        resultSet.next();
+                        return resultSet.getInt(1);
+                    }
+                }
+            });
+            if (deleted == 0) {
+                break;
+            }
+        }
+        return reclaimed;
     }
 
     @Override

@@ -34,15 +34,16 @@ public final class Persistence implements AutoCloseable {
     private final ApprovalReadPort approvals;
     private final SourceConfigReadPort sourceConfig;
 
-    Persistence(Db db, Db workerDb) {
+    Persistence(Db db, Db workerDb, int deliveryCleanupChunkRows, int deliveryCleanupMaxChunksPerTick) {
         this.db = db;
         this.workerDb = workerDb;
         this.mutations = new JdbcAtomicMutationStore(db);
         this.masterData = new JdbcMasterDataReadPort(db);
         this.stewardship = new JdbcStewardshipReadPort(db);
         this.changes = new JdbcChangeReadPort(db);
-        // Delivery reads run on app_runtime; the bounded retention reclaim sweep alone uses app_worker.
-        this.delivery = new JdbcDeliveryReadPort(db, workerDb);
+        // Delivery reads run on app_runtime; the bounded retention reclaim/cleanup sweep alone uses
+        // app_worker (P3-I3-S3c: transition tombstone + chunked, advisory-lock-free payload cleanup).
+        this.delivery = new JdbcDeliveryReadPort(db, workerDb, deliveryCleanupChunkRows, deliveryCleanupMaxChunksPerTick);
         this.models = new JdbcModelReadPort(db);
         this.ingestion = new JdbcIngestionReadPort(db);
         this.worker = new JdbcWorkerReadPort(db);

@@ -118,8 +118,14 @@ import { spawnSync } from "node:child_process";
 import { verifyDeliveryUpgradeReceipt } from "./delivery-v0030-upgrade.mjs";
 import { verifyBarrierReceipt } from "./delivery-ack-gc-barrier.mjs";
 import { verifyAckRecoveryReceipt } from "./delivery-ack-recovery-barrier.mjs";
+import { verifyBoundedGcReceipt } from "./delivery-bounded-gc-barrier.mjs";
+import { verifyDeliveryV34UpgradeReceipt } from "./delivery-v0034-upgrade.mjs";
+import { verifyCapacityReceipt } from "./delivery-s3b-capacity.mjs";
 
 const root = resolve(import.meta.dirname, "..");
+// P3-I3-S3b/S3c: release mode adds the heavy 100k capacity stage to the mandatory set. A standard run must
+// NOT require a capacity receipt it never produced, so "capacity" joins the mandatory stages ONLY here.
+const RELEASE = process.env.FULL_GATE_RELEASE === "1";
 // P3-I3-S3a-C4: the full-gate orchestration + child-proof OBSERVER logic lives in
 // the inner runner, spawned only by the minimal trust-root. Gates that verify the
 // ORCHESTRATION/observation source read the RUNNER; the entrypoint/hook gates
@@ -448,8 +454,10 @@ function gateHookIntegrity() {
   const bashProtected = [
     "tools/quality-gate.mjs", "tools/full-gate.mjs", "tools/full-gate-runner.mjs", "tools/render-contracts.mjs", "tools/migration-checksum.mjs",
     "tools/e2e-phase1.mjs", "tools/probe-runner.mjs", "tools/probe-concurrency.mjs", "tools/upgrade-probe.mjs",
-    "tools/delivery-v0030-upgrade.mjs", "tools/delivery-reference-consumer.mjs", "tools/delivery-ack-gc-barrier.mjs",
-    "tools/delivery-ack-recovery-barrier.mjs", "tools/delivery-gate-proof-mutation-battery.mjs",
+    "tools/delivery-v0030-upgrade.mjs", "tools/delivery-v0034-upgrade.mjs", "tools/delivery-reference-consumer.mjs",
+    "tools/delivery-ack-gc-barrier.mjs", "tools/delivery-ack-recovery-barrier.mjs",
+    "tools/delivery-bounded-gc-barrier.mjs", "tools/delivery-s3b-capacity.mjs",
+    "tools/delivery-gate-proof-mutation-battery.mjs",
     "tools/numeric-boundary-corpus.mjs", "tools/numeric-golden-vectors.json",
     "tools/probes-v14.sql", "tools/probes-v15.sql", "tools/probes-v16.sql",
     "database/verify-invariants.sql", ".github/workflows/quality-gates.yml",
@@ -518,7 +526,7 @@ function spawnsAsSubprocess(source, filename) {
 // probe (tools/delivery-v0030-upgrade.mjs; clean V0001..V0030 install + populated V0029 -> V0030 upgrade with
 // backfill byte-identity, end-to-end reclaim tombstone and child-delete guard), recorded by full-gate's
 // stageDeliveryUpgrade() with the same HMAC receipt discipline as "upgrade".
-const MANDATORY_STAGE_NAMES = ["probes", "probe-concurrency", "upgrade", "delivery-upgrade", "barrier", "ack-recovery", "e2e", "numeric-corpus"];
+const MANDATORY_STAGE_NAMES = ["probes", "probe-concurrency", "upgrade", "delivery-upgrade", "delivery-v0034-upgrade", "barrier", "ack-recovery", "bounded-gc-barrier", "e2e", "numeric-corpus", ...(RELEASE ? ["capacity"] : [])];
 const receiptsPathForRun = (runId) => join(tmpdir(), `datapulse-full-gate-receipts-${runId}.json`);
 
 // P3-I3-S3a-C2: child-proof stages. Their stage receipt is not self-attestable — it must be CAUSALLY
@@ -529,8 +537,13 @@ const receiptsPathForRun = (runId) => join(tmpdir(), `datapulse-full-gate-receip
 // child module's own receipt verifier (returns { ok, proof }).
 const CHILD_PROOF_STAGES = {
   "delivery-upgrade": { verify: verifyDeliveryUpgradeReceipt, env: "DELIVERY_UPGRADE_RECEIPT" },
+  "delivery-v0034-upgrade": { verify: verifyDeliveryV34UpgradeReceipt, env: "DELIVERY_V34_UPGRADE_RECEIPT" },
   "barrier": { verify: verifyBarrierReceipt, env: "DELIVERY_BARRIER_RECEIPT" },
   "ack-recovery": { verify: verifyAckRecoveryReceipt, env: "DELIVERY_ACK_RECOVERY_RECEIPT" },
+  "bounded-gc-barrier": { verify: verifyBoundedGcReceipt, env: "DELIVERY_BOUNDED_GC_RECEIPT" },
+  // capacity is only in MANDATORY_STAGE_NAMES under RELEASE; listing it here unconditionally is safe (a
+  // stage not in the mandatory set is never required), so its child proof is re-verified only when it ran.
+  "capacity": { verify: verifyCapacityReceipt, env: "S3B_CAPACITY_RECEIPT" },
 };
 
 function gateMandatoryStagesPresent() {
@@ -702,6 +715,9 @@ function gateNumericBoundaryWired() {
 const DELIVERY_UPGRADE_PROBE_SHA256 = "edd1b5907676dd34e2c6766a3104b8a0377a870801368ffbac387ba2e8b089af";
 const BARRIER_PROBE_SHA256 = "7f81233c9b563f6596e0b09b8e94c11815b15a0eab31a4f4d4f27e1752e44a06";
 const ACK_RECOVERY_PROBE_SHA256 = "a1cc9cee4bea076a71be3c96af57f20ed602eb4f68f7cd0cb925129480d0fe45";
+const BOUNDED_GC_BARRIER_PROBE_SHA256 = "077e73138cd31432c4f0dfdc1d115f3277736a1c20d0311e3202c93e77d4c8e8";
+const DELIVERY_V34_UPGRADE_PROBE_SHA256 = "5827a263d81ffbbc2b6febb7209c357546791a1d3e585cb0c8db162c1114c549";
+const CAPACITY_PROBE_SHA256 = "76a021fb281155f439e446322d2566a9a2cddd3cf268989985c1d8f0885dd7f4";
 const GATE_PROOF_BATTERY_SHA256 = "6f90c2ac5802cdcb20aa6e0a58cd165af1444717f8cb2a503c8d9cd5ab511227";
 
 // P3-I3-S3a-C3: the honest root of trust for a child-proof stage is the OUTER RUNNER's PRIMARY
@@ -766,6 +782,22 @@ function gateBarrierWired() {
 }
 function gateAckRecoveryWired() {
   checkChildProofStage("ACK_RECOVERY", { probe: "tools/delivery-ack-recovery-barrier.mjs", pin: ACK_RECOVERY_PROBE_SHA256, verifier: "verifyAckRecoveryReceipt", stageName: "ack-recovery", receiptVar: "ackRecoveryReceipt", envPrefix: "DELIVERY_ACK_RECOVERY" });
+}
+// P3-I3-S3c: the bounded-GC serialization barrier is a STANDARD mandatory child-proof stage — always wired
+// and sha-pinned like the other barriers.
+function gateBoundedGcBarrierWired() {
+  checkChildProofStage("BOUNDED_GC_BARRIER", { probe: "tools/delivery-bounded-gc-barrier.mjs", pin: BOUNDED_GC_BARRIER_PROBE_SHA256, verifier: "verifyBoundedGcReceipt", stageName: "bounded-gc-barrier", receiptVar: "boundedGcBarrierReceipt", envPrefix: "DELIVERY_BOUNDED_GC" });
+}
+// P3-I3-S3c: the bounded-GC populated-upgrade oracle (V0033 -> V0034 -> V0035) is a STANDARD mandatory
+// child-proof stage — the delivery-v0030-upgrade precedent applied to the S3c migrations.
+function gateDeliveryV34UpgradeWired() {
+  checkChildProofStage("DELIVERY_V34_UPGRADE", { probe: "tools/delivery-v0034-upgrade.mjs", pin: DELIVERY_V34_UPGRADE_PROBE_SHA256, verifier: "verifyDeliveryV34UpgradeReceipt", stageName: "delivery-v0034-upgrade", receiptVar: "deliveryV34UpgradeReceipt", envPrefix: "DELIVERY_V34_UPGRADE" });
+}
+// P3-I3-S3b/S3c: the 100k capacity certification is a RELEASE-only mandatory child-proof stage. Its pin is
+// enforced only in release mode (the probe stays editable until the release stage is frozen), so this gate
+// is called only under RELEASE; the runner wiring (runChildProofStage + observed receipt) is verified then.
+function gateCapacityWired() {
+  checkChildProofStage("CAPACITY", { probe: "tools/delivery-s3b-capacity.mjs", pin: CAPACITY_PROBE_SHA256, verifier: "verifyCapacityReceipt", stageName: "capacity", receiptVar: "capacityReceipt", envPrefix: "S3B_CAPACITY" });
 }
 
 // P3-I3-S3a-C3: the committed parent-forgery mutation battery must exist, be sha-pinned, and actually
@@ -903,6 +935,9 @@ gateChildProofObservation();
 gateDeliveryUpgradeWired();
 gateBarrierWired();
 gateAckRecoveryWired();
+gateBoundedGcBarrierWired();
+gateDeliveryV34UpgradeWired();
+if (RELEASE) gateCapacityWired();
 gateChildProofForgeryEvidence();
 gateExternalTrustRoot();
 
