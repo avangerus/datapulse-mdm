@@ -179,6 +179,9 @@ public class MasterDataController {
     }
 
     private static EntitySummaryResponse toSummary(MasterDataReadPort.EntitySummary summary) {
+        var summaryValues = summary.summaryValues().stream()
+                .map(value -> new SummaryValueResponse(value.attribute(), value.label(), value.value()))
+                .toList();
         return new EntitySummaryResponse(
                 summary.entityId(),
                 summary.entityType(),
@@ -187,7 +190,7 @@ public class MasterDataController {
                 summary.qualityScore(),
                 summary.updatedAt(),
                 summary.displayName(),
-                summary.taxId(),
+                summaryValues,
                 summary.sourceSystems()
         );
     }
@@ -273,9 +276,13 @@ public class MasterDataController {
             BigDecimal qualityScore,
             Instant updatedAt,
             String displayName,
-            String taxId,
+            List<SummaryValueResponse> summaryValues,
             String sourceSystems
     ) {
+    }
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public record SummaryValueResponse(String attribute, String label, String value) {
     }
 
     @JsonInclude(JsonInclude.Include.NON_NULL)

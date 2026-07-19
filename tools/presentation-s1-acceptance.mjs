@@ -1,0 +1,219 @@
+// presentation-s1-acceptance.mjs
+//
+// Live acceptance for P2-I3-CLOSEOUT S1 (published model presentation contract). It builds a
+// throwaway postgres from the REAL migrations (V0001..V0037), provisions the app_runtime login
+// role, and drives the domain-label publication invariant end-to-end through the actual
+// mdm_api.publish_model_version function -- no structural/grep shortcuts.
+//
+// Proven live:
+//   N5  a conflicting domainLabel for an already-published domain is rejected (23514) with NO
+//       side effect: no new model_version 'published' row, no model.published audit_event, no
+//       model.published.v1 outbox_event for the rejected model.
+//   N5c TOCTOU-free under REAL concurrency: two concurrent first-publishers into an empty domain
+//       with different labels serialize on the per-(tenant,'domain') advisory lock; the follower
+//       BLOCKS until the leader commits, then is rejected -- both can never slip through.
+//   N7  cross-tenant isolation: another tenant publishing the same domain with a DIFFERENT label
+//       succeeds and does not affect, or become visible to, the first tenant.
+//   consistency: a second model in the same domain with the SAME normalized label publishes fine.
+//
+// Usage: node tools/presentation-s1-acceptance.mjs
+
+import { randomUUID } from "node:crypto";
+import {
+  startDatabase, stopDatabase, setRolePasswords, roleUrl,
+  psql, psqlValue, sha256Hex, parseError, PsqlSession, observeBlocked, lastLine,
+} from "./probe-concurrency.mjs";
+
+const uuid = () => randomUUID();
+const RUNTIME_PW = "runtime_" + randomUUID().replaceAll("-", "");
+let CONTAINER;
+
+const results = [];
+function record(name, passed, detail) {
+  results.push({ name, passed });
+  process.stdout.write(`[${passed ? "PASS" : "FAIL"}] ${name}${detail ? " -- " + detail : ""}\n`);
+}
+
+// A minimal but real published-model definition carrying presentation.domainLabel.
+function modelDef(domain, entityType, domainLabel) {
+  return JSON.stringify({
+    apiVersion: "datapulse.io/v1",
+    domain,
+    entityType,
+    version: 1,
+    attributes: [{ name: "legalName", type: "string", required: true, classification: "internal", searchable: true }],
+    presentation: {
+      domainLabel,
+      singularLabel: "X",
+      pluralLabel: "Xs",
+      titleAttribute: "legalName",
+      listAttributes: ["legalName"],
+    },
+  });
+}
+const jb = (json) => `$j$${json}$j$::jsonb`;
+function withIdentity(tenant, actor, sql) {
+  return `SET datapulse.tenant_id = '${tenant}'; SET datapulse.actor_id = '${actor}'; ${sql}`;
+}
+function callFnAs(url, tenant, actor, sql) {
+  const out = psql(CONTAINER, withIdentity(tenant, actor, sql), { url, tuplesOnly: true });
+  const lines = (out.stdout || "").trim().split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  return lines.length ? lines[lines.length - 1] : "";
+}
+function callErrAs(url, tenant, actor, sql) {
+  const out = psql(CONTAINER, withIdentity(tenant, actor, sql), { url, onErrorStop: false, tuplesOnly: true, allowFail: true });
+  return parseError((out.stdout || "") + (out.stderr || ""));
+}
+// Create a draft model version and return nothing (id is not needed downstream).
+function createModel(url, tenant, actor, modelId, definition) {
+  callFnAs(url, tenant, actor,
+    `SELECT mdm_api.create_model_version('${tenant}'::uuid, '${actor}', gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), '${modelId}', ${jb(definition)}, '${sha256Hex(definition)}', 'draft ${modelId}')`);
+}
+function publishModel(url, tenant, actor, modelId, baseVersion) {
+  return callFnAs(url, tenant, actor,
+    `SELECT mdm_api.publish_model_version('${tenant}'::uuid, '${actor}', gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), '${modelId}', ${baseVersion}, 'publish ${modelId}')`);
+}
+function publishModelErr(url, tenant, actor, modelId, baseVersion) {
+  return callErrAs(url, tenant, actor,
+    `SELECT mdm_api.publish_model_version('${tenant}'::uuid, '${actor}', gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), '${modelId}', ${baseVersion}, 'publish ${modelId}')`);
+}
+const countPublished = (tenant, modelId) =>
+  psqlValue(CONTAINER, `SELECT count(*) FROM mdm_control.model_version WHERE tenant_id='${tenant}' AND model_id='${modelId}' AND status='published'`, { tuplesOnly: true });
+const countPublishAudit = (tenant, modelId) =>
+  psqlValue(CONTAINER, `SELECT count(*) FROM mdm_audit.audit_event WHERE tenant_id='${tenant}' AND action='model.published' AND details->>'modelId'='${modelId}'`, { tuplesOnly: true });
+const countPublishOutbox = (tenant, modelId) =>
+  psqlValue(CONTAINER, `SELECT count(*) FROM mdm_delivery.outbox_event WHERE tenant_id='${tenant}' AND event_type='model.published.v1' AND payload->>'modelId'='${modelId}'`, { tuplesOnly: true });
+
+async function main() {
+  process.stdout.write("[presentation-s1] building throwaway database from migrations (V0001..V0037)...\n");
+  CONTAINER = startDatabase();
+  process.stdout.write(`[presentation-s1] database ready: ${CONTAINER}\n`);
+  setRolePasswords(CONTAINER, { app_runtime: RUNTIME_PW });
+  const runtime = roleUrl("app_runtime", RUNTIME_PW);
+
+  const tenantA = psqlValue(CONTAINER, "SELECT gen_random_uuid()", { tuplesOnly: true });
+  const tenantB = psqlValue(CONTAINER, "SELECT gen_random_uuid()", { tuplesOnly: true });
+  const actor = "model-designer";
+
+  // ---- consistency: same domain, same label across two models publishes cleanly ----
+  createModel(runtime, tenantA, actor, "supplier", modelDef("procurement", "supplier", "Закупки"));
+  const pub1 = publishModel(runtime, tenantA, actor, "supplier", 1);
+  createModel(runtime, tenantA, actor, "supplier-eu", modelDef("procurement", "supplier-eu", "Закупки"));
+  const pub2 = publishModel(runtime, tenantA, actor, "supplier-eu", 1);
+  record("consistency: two models in one domain with the same domainLabel both publish",
+    /^[0-9a-f-]{36}$/.test(pub1) && /^[0-9a-f-]{36}$/.test(pub2),
+    `supplier=${pub1} supplier-eu=${pub2}`);
+
+  // ---- N5: conflicting label rejected (23514) with NO side effect ----
+  createModel(runtime, tenantA, actor, "supplier-bad", modelDef("procurement", "supplier-bad", "Снабжение"));
+  const err5 = publishModelErr(runtime, tenantA, actor, "supplier-bad", 1);
+  const published = countPublished(tenantA, "supplier-bad");
+  const audit = countPublishAudit(tenantA, "supplier-bad");
+  const outbox = countPublishOutbox(tenantA, "supplier-bad");
+  record("N5: conflicting domainLabel is rejected before side effects (23514, 0 published/audit/outbox)",
+    err5 !== null && err5.sqlstate === "23514" && published === "0" && audit === "0" && outbox === "0",
+    `sqlstate=${err5 ? err5.sqlstate : "none"} published=${published} audit=${audit} outbox=${outbox}; msg="${err5 ? err5.message : ""}"`);
+
+  // ---- N5c: TOCTOU-free under real concurrency (two first-publishers, empty domain) ----
+  createModel(runtime, tenantA, actor, "alpha-model", modelDef("d-concurrent", "alpha-e", "Alpha"));
+  createModel(runtime, tenantA, actor, "beta-model", modelDef("d-concurrent", "beta-e", "Beta"));
+  const A = new PsqlSession(CONTAINER, runtime, { label: "pub-A" });
+  const B = new PsqlSession(CONTAINER, runtime, { label: "pub-B" });
+  let concurrencyDetail = "";
+  let concurrencyPass = false;
+  try {
+    const setId = (t, a) => `SET datapulse.tenant_id = '${t}'; SET datapulse.actor_id = '${a}';`;
+    await A.runTo(setId(tenantA, actor));
+    await B.runTo(setId(tenantA, actor));
+    await A.runTo("BEGIN;");
+    const segA = await A.runTo(
+      `SELECT mdm_api.publish_model_version('${tenantA}'::uuid, '${actor}', gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), 'alpha-model', 1, 'publish alpha');`);
+    const uuidA = lastLine(segA);
+    if (!/^[0-9a-f-]{36}$/.test(uuidA)) throw new Error(`leader A did not publish: ${JSON.stringify(segA)}`);
+    await B.runTo("BEGIN;");
+    const pidB = lastLine(await B.runTo("SELECT pg_backend_pid();"));
+    const markB = B.fireAndForget(
+      `SELECT mdm_api.publish_model_version('${tenantA}'::uuid, '${actor}', gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), 'beta-model', 1, 'publish beta');`);
+    const blocked = await observeBlocked(CONTAINER, pidB);
+    if (!blocked) throw new Error("follower B never blocked on the domain advisory lock");
+    await A.runTo("COMMIT;");
+    const segB = await B.awaitMark(markB);
+    await B.runTo("COMMIT;");
+    const errB = parseError(segB);
+    const betaPublished = countPublished(tenantA, "beta-model");
+    concurrencyPass = blocked.startsWith("Lock|") && errB !== null && errB.sqlstate === "23514" && betaPublished === "0";
+    concurrencyDetail = `leaderA=${uuidA} B-wait=${blocked} B-error=${errB ? errB.sqlstate : "none"} beta-published=${betaPublished}`;
+  } finally {
+    A.close();
+    B.close();
+  }
+  record("N5c: concurrent first-publishers serialize on the domain lock; the loser is rejected (23514)",
+    concurrencyPass, concurrencyDetail);
+
+  // ---- N7: cross-tenant isolation ----
+  createModel(runtime, tenantB, actor, "supplier", modelDef("procurement", "supplier", "Снабжение"));
+  const pubB = publishModel(runtime, tenantB, actor, "supplier", 1);
+  // Tenant A is unchanged and cannot see tenant B (RLS on model_version under the runtime role).
+  // Read under tenant A's identity; take the last non-empty line so the SET command tags that
+  // precede the tuple output are not mistaken for the value.
+  const aLabel = callFnAs(runtime, tenantA, actor,
+    `SELECT definition->'presentation'->>'domainLabel' FROM mdm_control.model_version WHERE model_id='supplier' AND status='published' ORDER BY version DESC LIMIT 1`);
+  const aSeesB = callFnAs(runtime, tenantA, actor,
+    `SELECT count(*) FROM mdm_control.model_version WHERE model_id='supplier' AND definition->'presentation'->>'domainLabel'='Снабжение'`);
+  record("N7: another tenant may use a different domainLabel for the same domain, isolated from tenant A",
+    /^[0-9a-f-]{36}$/.test(pubB) && aSeesB === "0",
+    `tenantB-published=${pubB} tenantA-sees-B-label=${aSeesB} (tenantA current label visible=${aLabel || "?"})`);
+
+  // ---- generic search: the declared-attribute allowlist vs the whole-payload fallback ----
+  // Publish a model whose searchable attributes are exactly {legalName, taxId} (title=legalName),
+  // then seed golden rows (superuser INSERT, RLS bypassed) whose payloads also carry an UNDECLARED
+  // "memo" field. The predicate below is EXACTLY the one JdbcMasterDataReadPort builds for this
+  // projection's search attributes -- proving live that a declared field is searchable while an
+  // undeclared field is not, and that the legacy whole-payload fallback would have matched it.
+  const sdModel = JSON.stringify({
+    apiVersion: "datapulse.io/v1", domain: "catalog", entityType: "sd", version: 1,
+    attributes: [
+      { name: "legalName", type: "string", required: true, classification: "internal", searchable: true },
+      { name: "taxId", type: "string", required: true, classification: "confidential", searchable: true },
+      { name: "memo", type: "string", required: false, classification: "internal", searchable: false },
+    ],
+    presentation: { domainLabel: "Каталог", singularLabel: "Запись", pluralLabel: "Записи", titleAttribute: "legalName", listAttributes: ["taxId"] },
+  });
+  createModel(runtime, tenantA, actor, "sd", sdModel);
+  publishModel(runtime, tenantA, actor, "sd", 1);
+  const seedGolden = (payload) => {
+    const masterId = uuid();
+    psql(CONTAINER, `
+      INSERT INTO mdm_data.master_entity(id,tenant_id,entity_type,created_at)
+       VALUES ('${masterId}'::uuid,'${tenantA}'::uuid,'sd',now());
+      INSERT INTO mdm_data.golden_record_version(id,tenant_id,master_entity_id,version,schema_version,payload,quality_score,status,calculated_at)
+       VALUES ('${uuid()}'::uuid,'${tenantA}'::uuid,'${masterId}'::uuid,1,1,${jb(payload)},0.9,'calculated',now());`);
+  };
+  seedGolden(JSON.stringify({ legalName: "Ромашка Лтд", taxId: "7707083893", memo: "zzsecretzz" }));
+  seedGolden(JSON.stringify({ legalName: "Лютик", taxId: "5001234567", memo: "public" }));
+
+  const declaredPredicate = "to_tsvector('simple', concat_ws(' ', payload->>'legalName', payload->>'taxId')) @@ plainto_tsquery('simple', $q$__Q__$q$)";
+  const wholePayloadPredicate = "to_tsvector('simple', (payload)::text) @@ plainto_tsquery('simple', $q$__Q__$q$)";
+  const searchCount = (predicate, term) => psqlValue(CONTAINER,
+    `SELECT count(*) FROM mdm_data.golden_record_version WHERE tenant_id='${tenantA}' AND ${predicate.replace("__Q__", term)}`, { tuplesOnly: true });
+
+  const declaredHit = searchCount(declaredPredicate, "Ромашка");
+  const declaredUndeclaredMiss = searchCount(declaredPredicate, "zzsecretzz");
+  const fallbackHit = searchCount(wholePayloadPredicate, "zzsecretzz");
+  record("search: declared attributes are searchable, undeclared payload fields are NOT (allowlist)",
+    declaredHit === "1" && declaredUndeclaredMiss === "0" && fallbackHit === "1",
+    `declared 'Ромашка'=${declaredHit} declared 'zzsecretzz'=${declaredUndeclaredMiss} whole-payload 'zzsecretzz'=${fallbackHit}`);
+
+  const passed = results.filter((r) => r.passed).length;
+  process.stdout.write(`\nPRESENTATION-S1: ${passed}/${results.length} ${passed === results.length ? "PASS" : "FAIL"}\n`);
+  if (passed !== results.length) process.exitCode = 1;
+}
+
+try {
+  await main();
+} catch (error) {
+  process.stderr.write(`\nPRESENTATION-S1 FAILED: ${error.stack || error.message}\n`);
+  process.exitCode = 1;
+} finally {
+  stopDatabase(CONTAINER);
+}

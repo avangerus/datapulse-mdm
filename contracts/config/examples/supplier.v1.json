@@ -4,11 +4,18 @@
   "entityType": "supplier",
   "version": 1,
   "attributes": [
-    { "name": "legalName", "type": "string", "required": true, "classification": "internal", "searchable": true },
-    { "name": "taxId", "type": "string", "required": true, "classification": "confidential", "searchable": true },
-    { "name": "registrationNumber", "type": "string", "required": false, "classification": "confidential", "searchable": true },
-    { "name": "legalAddress", "type": "object", "required": false, "classification": "internal", "searchable": true }
+    { "name": "legalName", "type": "string", "required": true, "classification": "internal", "searchable": true, "label": "Юридическое наименование" },
+    { "name": "taxId", "type": "string", "required": true, "classification": "confidential", "searchable": true, "label": "ИНН" },
+    { "name": "registrationNumber", "type": "string", "required": false, "classification": "confidential", "searchable": true, "label": "Регистрационный номер" },
+    { "name": "legalAddress", "type": "object", "required": false, "classification": "internal", "searchable": true, "label": "Юридический адрес" }
   ],
+  "presentation": {
+    "domainLabel": "Закупки",
+    "singularLabel": "Поставщик",
+    "pluralLabel": "Поставщики",
+    "titleAttribute": "legalName",
+    "listAttributes": ["taxId", "registrationNumber"]
+  },
   "matching": {
     "blockingKeys": [["taxId"], ["registrationNumber"]],
     "features": [

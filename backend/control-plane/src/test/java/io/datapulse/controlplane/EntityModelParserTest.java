@@ -135,6 +135,80 @@ final class EntityModelParserTest {
         assertTrue(issues.stream().anyMatch(issue -> issue.message().contains("undeclared approval policy")));
     }
 
+    private static Map<String, Object> presentation(String titleAttribute, List<String> listAttributes) {
+        return Map.of(
+                "domainLabel", "Закупки",
+                "singularLabel", "Поставщик",
+                "pluralLabel", "Поставщики",
+                "titleAttribute", titleAttribute,
+                "listAttributes", listAttributes);
+    }
+
+    @Test
+    void parsesPresentationSemantics() {
+        var definition = supplierDefinition();
+        definition.put("presentation", presentation("legalName", List.of("taxId", "registrationNumber")));
+        var model = EntityModel.parse(definition);
+        assertEquals("legalName", model.presentation().titleAttribute());
+        assertEquals(List.of("taxId", "registrationNumber"), model.presentation().listAttributes());
+        assertEquals("Поставщики", model.presentation().pluralLabel());
+        assertEquals(List.of(), ModelValidation.validate(definition));
+    }
+
+    @Test
+    void legacyModelWithoutPresentationIsValid() {
+        var definition = supplierDefinition();
+        var model = EntityModel.parse(definition);
+        assertEquals(null, model.presentation());
+        assertEquals(List.of(), ModelValidation.validate(definition));
+    }
+
+    @Test
+    void negative1_titleAttributeMustExist() {
+        var definition = supplierDefinition();
+        definition.put("presentation", presentation("ghostAttribute", List.of("taxId")));
+        var issues = ModelValidation.validate(definition);
+        assertTrue(issues.stream().anyMatch(issue ->
+                issue.path().equals("/presentation/titleAttribute") && issue.message().contains("ghostAttribute")));
+    }
+
+    @Test
+    void negative2_titleAttributeMustBeDisplayableScalar() {
+        var definition = supplierDefinition();
+        definition.put("presentation", presentation("legalAddress", List.of("taxId")));
+        var issues = ModelValidation.validate(definition);
+        assertTrue(issues.stream().anyMatch(issue ->
+                issue.path().equals("/presentation/titleAttribute") && issue.message().contains("displayable scalar")));
+    }
+
+    @Test
+    void negative3_listAttributeMustExist() {
+        var definition = supplierDefinition();
+        definition.put("presentation", presentation("legalName", List.of("taxId", "phantomColumn")));
+        var issues = ModelValidation.validate(definition);
+        assertTrue(issues.stream().anyMatch(issue ->
+                issue.path().equals("/presentation/listAttributes") && issue.message().contains("phantomColumn")));
+    }
+
+    @Test
+    void negative4_listAttributeMustNotDuplicate() {
+        var definition = supplierDefinition();
+        definition.put("presentation", presentation("legalName", List.of("taxId", "taxId")));
+        var issues = ModelValidation.validate(definition);
+        assertTrue(issues.stream().anyMatch(issue ->
+                issue.path().equals("/presentation/listAttributes") && issue.message().contains("duplicate")));
+    }
+
+    @Test
+    void rejectsMarkupInLabels() {
+        var definition = supplierDefinition();
+        definition.put("attributes", List.of(
+                Map.of("name", "legalName", "type", "string", "required", true, "classification", "internal",
+                        "label", "<b>name</b>"),
+                attribute("taxId", "string", true, "confidential")));
+        assertThrows(ModelFormatException.class, () -> EntityModel.parse(definition));
+    }
+
     @Test
     void rejectsAutoMatchBelowReview() {
         var definition = supplierDefinition();
