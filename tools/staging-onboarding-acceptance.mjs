@@ -359,6 +359,16 @@ async function run() {
 
     await page.getByRole("button", { name: "Открыть мастер-записи", exact: true }).click();
     await page.waitForURL(/#\/entities/u, { timeout: 10000 });
+    // Multi-domain S2: the type selector auto-picks the first published model (may be a backoffice
+    // type once the demo pack publishes department/position). Select «Поставщики» explicitly, with a
+    // retry that guards the auto-select race, before searching for the created supplier.
+    const onbTypeSelect = page.locator(".dp-filters select").first();
+    await onbTypeSelect.waitFor({ state: "visible", timeout: 15000 });
+    for (let i = 0; i < 30; i++) {
+      await onbTypeSelect.selectOption("supplier").catch(() => {});
+      if (await page.getByRole("heading", { name: "Поставщики", exact: true }).count()) break;
+      await sleep(200);
+    }
     await page.locator(".dp-panel input").first().fill(supplierName);
     await page.getByRole("button", { name: "Найти", exact: true }).click();
     await page.getByText(new RegExp(supplierName), { exact: false }).first().waitFor({ timeout: 30000 });

@@ -191,9 +191,24 @@ async function fillKeycloakFormIfPresent(page) {
   return true;
 }
 
+// Multi-domain S2: the type selector auto-picks the first published model (which need not be
+// «Поставщики» once several domains are published), and that auto-select can race a single
+// selectOption. Retry until the page confirms the supplier type (heading «Поставщики»).
+async function selectSupplierType(page) {
+  const typeSelect = page.locator(".dp-filters select").first();
+  await typeSelect.waitFor({ state: "visible", timeout: 15000 });
+  for (let i = 0; i < 30; i++) {
+    await typeSelect.selectOption("supplier").catch(() => {});
+    if (await page.getByRole("heading", { name: "Поставщики", exact: true }).count()) return;
+    await sleep(200);
+  }
+  fail("не удалось выбрать тип «Поставщики» в мультидоменном селекторе");
+}
+
 async function searchAndOpen(page, term) {
   await page.getByRole("link", { name: "Мастер-данные", exact: true }).click();
   await page.waitForLoadState("networkidle");
+  await selectSupplierType(page);
   const searchBox = page.locator(".dp-panel input").first();
   await searchBox.fill(term);
   await page.getByRole("button", { name: "Найти", exact: true }).click();
