@@ -2290,8 +2290,65 @@ frontend ModelSummary ожидает domain/entityType, которых факт�
     отложены.
 12. Одна широкая итерация, максимум один consolidated correction-pass (без C1…C10).
 
-Статус: IN PROGRESS — не DONE/ACCEPT; финальный статус итерации выдаётся только владельцем
-после независимых вердиктов Codd/Norman/Hoare.
+### Реализация и вердикты (READY FOR REVIEW — не DONE/ACCEPT)
+
+Маршрут: Scout(backend+frontend) → Terra S1 → Terra S2 → Terra S3 → независимые Codd/Norman/Hoare →
+один consolidated correction-pass → delta. Коммиты поверх `3f07683`:
+
+- `08228b3` — Step 0 docs (эта секция, координата, owner decisions).
+- `c98a5b6` — **S1**: presentation-контракт (schema/parser/validation; `presentation{domainLabel,
+  singularLabel,pluralLabel,titleAttribute,listAttributes}` + `attributes[].label`, текст ≤120 без
+  разметки); **V0037** domainLabel-инвариант (per-(tenant,'domain') advisory lock, конфликт → 23514
+  ДО side effects); list-models отдаёт domain/entityType/presentation; getModel типизирован; generic
+  summary (displayName из titleAttribute, ordered summaryValues из listAttributes — allowlist) и search
+  (declared searchable∪title) — supplier-хардкоды (coalesce legalName/name/fullName, taxId) удалены;
+  закрыт прежний OpenAPI-дрейф GoldenRecordSummary.
+- `a33e116` — **S1 correction (V0038)**: V0037 CREATE OR REPLACE `publish_model_version` был основан на
+  теле V0003 и молча потерял V0014/V0015/V0016 hardening (identity-assert `assert_caller_identity`,
+  lock-first idempotency, fail-closed валидации). Поймано установленным full-gate
+  (`verify-invariants.sql:420`). V0038 (append-only) восстановил полное тело V0016 + V0037-инвариант.
+- `b8d22ab` — **S2**: generic multi-domain frontend (`shared/model-presentation.ts`: domain-группировка,
+  presentation-driven колонки/labels, honest legacy fallback); нейтральная оболочка; `<optgroup>` по
+  домену; ИНН/taxId-хардкоды и «Без названия»-при-валидном-title убраны; i18n сведён к системным
+  enum/status/error.
+- `b258a9b` — **S3**: coherent demo pack (`tools/demo-seed.mjs`, `tools/demo-delivery.mjs`,
+  `tools/demo-browser-acceptance.mjs`) — 3 типа/2 домена через публичные пути + реальный Keycloak, без
+  DB-owner форжа golden; Закупки/Поставщики (crm,erp), Оргструктура/Подразделения (zup «1С:ЗУП»,erp
+  «ERP (SAP)»), Оргструктура/Должности; supplier dup/quality/SoD-change journey; department/position
+  CSV→mapping→ingest→golden; backoffice SoD-publish → delivery snapshot (itemCount=2, streamSha256
+  `a2ad0d3a…`, freshness ≈86400s) → reference-replica install → ACK; изоляция non-owner 404 /
+  foreign-tenant 403; идемпотентность 6/4/6.
+- `1516ed2` — **consolidated correction-pass** (C1/C2/C3): убран residual `taxId?` из ручного
+  api-types; невакуумный search-allowlist distinguishing negative (redness-proof); согласован фильтр
+  типа на «Проверка дублей».
+
+Независимые вердикты @ `b258a9b` — **все APPROVE, 0 blocker'ов**:
+- **Codd** (DB/контракт): APPROVE. Независимо воспроизвёл V0037 identity-bypass живьём (сессия
+  опубликовала как чужой актор, `created_by=mallory`) и доказал, что V0038 закрывает (42501, 0
+  published); 11/11 clean + 10/10 populated-upgrade live-ассертов; данные байт-идентичны через V0038;
+  ни одна другая функция не регрессировала; RLS/tenancy нетронуты. 4 NOTE (приемлемы).
+- **Norman** (реальный браузер + Keycloak + production build): APPROVE. Нейтральная оболочка,
+  domain-группированный селектор, presentation-колонки/карточки на трёх типах, должности с валидными
+  title (ноль «Без названия»), raw codes только в «Технических сведениях», supplier journey не
+  регрессировал, 0 console/network ошибок. 2 MINOR (один закрыт C3, второй — residual источники-коды).
+- **Hoare** (parity/негативы/gate): APPROVE. Установленный full-gate exit 0
+  («ALL QUALITY GATES PASSED», MANDATORY_STAGES HMAC-authenticated); OpenAPI/generated parity; V0037/
+  V0038 append-only, V0001–V0036 byte-identical; сам сломал publish-функцию → `verify-invariants:420`
+  краснеет (distinguishing). 2 MINOR (закрыты C1/C2), NOTE о coverage.
+
+**Открытые residuals (переданы владельцу, вне единственного correction-pass):**
+1. Колонка «Источники» показывает коды (`erp`/`zup`) вместо display-имён («ERP (SAP)»/«1С:ЗУП») —
+   требует backend-join source-registry в проекцию (Norman MINOR-B); косметика, не raw-UUID.
+2. domainLabel-инвариант (V0037/V0038) не покрыт mandatory-gate — его автогвард только
+   `presentation-s1-*` пробы (non-mandatory) + широкий класс регрессии ловит database-стадия
+   (доказано). Рекомендация Hoare (non-blocking, §9, frozen-gate): промотировать
+   `presentation-s1-acceptance/upgrade` в mandatory-стадии ЛИБО добавить `prosrc`-ассерт domainLabel в
+   `verify-invariants.sql` — оба через `tools/proposed/*` + human install; **решение владельца**.
+3. `verify-invariants` использует `prosrc`-substring проверки (pre-existing).
+
+Статус: **READY FOR REVIEW** — не DONE/ACCEPT. Bundle в main не устанавливался, NAS push не выполнялся,
+V0001–V0038 append-only, `.codex/config.toml` и `design/` не тронуты. Финальный статус и порядок
+(следующая координата — `P2-I4` Operations readiness) объявляет владелец после приёмки.
 
 ## Правило завершения итерации
 
