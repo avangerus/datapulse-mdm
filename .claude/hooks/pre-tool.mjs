@@ -68,6 +68,39 @@
 //    PROTECTED_PATHS and PROTECTED_NAME_PATTERN, exactly like the other
 //    role-aware probe scripts.
 //
+// P3-I2-R8 hardening on top of the above:
+//  - tools/numeric-boundary-corpus.mjs (the HTTP->Jackson->PostgreSQL numeric
+//    fidelity corpus, made mandatory by being called from tools/e2e-phase1.mjs)
+//    and tools/numeric-golden-vectors.json (its independent golden vectors) are
+//    added to PROTECTED_PATHS and PROTECTED_NAME_PATTERN. Once the numeric gate
+//    depends on them, neither the runner nor its vectors may be edited, weakened
+//    or deleted by the agent — only an out-of-band human edit.
+//
+// P3-I3-S3a hardening on top of the above:
+//  - tools/delivery-v0030-upgrade.mjs (the delivery retention/reclaim
+//    populated-upgrade FROZEN ORACLE, a mandatory full-gate stage) and
+//    tools/delivery-reference-consumer.mjs (the reference consumer whose
+//    fail-closed byte-level/structural/start-window verification is
+//    load-bearing delivery evidence — the S3a mutation battery proves each
+//    check distinguishing) are added to PROTECTED_PATHS and
+//    PROTECTED_NAME_PATTERN. Their canonical single-line `node tools/<name>.mjs`
+//    execution forms join the Bash allowlist, exactly like probe-runner /
+//    probe-concurrency. The staging-only S3a suites (delivery-s3a-acceptance,
+//    delivery-s3a-mutation-battery) are deliberately NOT frozen and NOT
+//    mandatory: they need a live Keycloak staging stack CI does not provide —
+//    the same boundary the S1/S2 acceptance suites already sit on.
+//
+// P3-I3-S3a-C4 hardening on top of the above:
+//  - tools/full-gate-runner.mjs (the inner runner that now carries the full-gate
+//    orchestration + child-proof OBSERVER logic, spawned ONLY by the minimal
+//    trust-root tools/full-gate.mjs) is added to PROTECTED_PATHS and
+//    PROTECTED_NAME_PATTERN so the agent cannot Edit/Write/Bash-write it. It is
+//    DELIBERATELY NOT added to the Bash exec allowlist: unlike the gate tools, the
+//    runner is a child of the root, never a canonical human/CI/Stop entrypoint, so
+//    any Bash command naming it fails closed. Only `node tools/full-gate.mjs` (the
+//    root) stays runnable; the root spawns the runner via child_process, which no
+//    textual hook sees.
+//
 // Honest limit (unfixable inside a textual hook): a command that never names the
 // protected path (runtime string building, a self-written helper script) still
 // bypasses it. Durable enforcement needs managed permissions / a protected branch
@@ -108,6 +141,7 @@ function deny(reason) {
 const PROTECTED_PATHS = [
   "tools/quality-gate.mjs",
   "tools/full-gate.mjs",
+  "tools/full-gate-runner.mjs",
   "tools/render-contracts.mjs",
   "tools/migration-checksum.mjs",
   "tools/e2e-phase1.mjs",
@@ -117,6 +151,16 @@ const PROTECTED_PATHS = [
   "tools/probe-runner.mjs",
   "tools/probe-concurrency.mjs",
   "tools/upgrade-probe.mjs",
+  "tools/delivery-v0030-upgrade.mjs",
+  "tools/delivery-v0034-upgrade.mjs",
+  "tools/delivery-reference-consumer.mjs",
+  "tools/delivery-ack-gc-barrier.mjs",
+  "tools/delivery-ack-recovery-barrier.mjs",
+  "tools/delivery-bounded-gc-barrier.mjs",
+  "tools/delivery-s3b-capacity.mjs",
+  "tools/delivery-gate-proof-mutation-battery.mjs",
+  "tools/numeric-boundary-corpus.mjs",
+  "tools/numeric-golden-vectors.json",
   "database/verify-invariants.sql",
   ".github/workflows/quality-gates.yml",
   ".claude/settings.json",
@@ -131,7 +175,7 @@ const CHECKSUMS_PATH = "database/migrations/checksums.json";
 // resolved directly against tmpdir() below and folded into the Bash name
 // pattern like every other frozen artifact.
 const LOCK_FILE_NAME = "datapulse-full-gate.lock";
-const PROTECTED_NAME_PATTERN = /(?:quality-gate\.mjs|full-gate\.mjs|render-contracts\.mjs|migration-checksum\.mjs|e2e-phase1\.mjs|probe-runner\.mjs|probe-concurrency\.mjs|upgrade-probe\.mjs|probes-v(?:14|15|16)\.sql|pre-tool\.mjs|stop-gate\.mjs|verify-invariants\.sql|quality-gates\.yml|settings\.json|checksums\.json|datapulse-full-gate\.lock)|\.claude[\\/]|frontend[\\/]src[\\/]generated/i;
+const PROTECTED_NAME_PATTERN = /(?:full-gate-runner\.mjs|quality-gate\.mjs|full-gate\.mjs|render-contracts\.mjs|migration-checksum\.mjs|e2e-phase1\.mjs|probe-runner\.mjs|probe-concurrency\.mjs|upgrade-probe\.mjs|delivery-v0030-upgrade\.mjs|delivery-v0034-upgrade\.mjs|delivery-reference-consumer\.mjs|delivery-ack-gc-barrier\.mjs|delivery-ack-recovery-barrier\.mjs|delivery-bounded-gc-barrier\.mjs|delivery-s3b-capacity\.mjs|delivery-gate-proof-mutation-battery\.mjs|numeric-boundary-corpus\.mjs|numeric-golden-vectors\.json|probes-v(?:14|15|16)\.sql|pre-tool\.mjs|stop-gate\.mjs|verify-invariants\.sql|quality-gates\.yml|settings\.json|checksums\.json|datapulse-full-gate\.lock)|\.claude[\\/]|frontend[\\/]src[\\/]generated/i;
 
 // Normalise to forward slashes AFTER resolve() — on win32 resolve() emits
 // backslashes, which would defeat the forward-slash path checks below.
@@ -328,7 +372,7 @@ if (tool === "Bash") {
     // exact node invocation, which the gate itself (and a human) must still
     // be able to run.
     const ALLOWED = [
-      /^node\s+(?:\.\/)?tools[\\/](?:quality-gate|full-gate|render-contracts|migration-checksum|probe-runner|probe-concurrency)\.mjs(?:\s+[\w.\\/:"-]+)*\s*$/i,
+      /^node\s+(?:\.\/)?tools[\\/](?:quality-gate|full-gate|render-contracts|migration-checksum|probe-runner|probe-concurrency|delivery-v0030-upgrade|delivery-v0034-upgrade|delivery-reference-consumer|delivery-ack-gc-barrier|delivery-ack-recovery-barrier|delivery-bounded-gc-barrier|delivery-s3b-capacity|delivery-gate-proof-mutation-battery)\.mjs(?:\s+[\w.\\/:"-]+)*\s*$/i,
     ];
     const singleCommand = !/[;&|\r\n]|\$\(|`|[<>]\(/.test(command.replace(/\|\|/g, ";"));
     if (!(singleCommand && ALLOWED.some((rule) => rule.test(command.trim())))) {
