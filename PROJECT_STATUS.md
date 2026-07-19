@@ -24,13 +24,17 @@
   `2ce7450`)**, **S2 = ACCEPT / DONE (baseline `1173f9a`)**, **S3a = ACCEPT / DONE (baseline
   `763118f`)** — retention/GC принят владельцем окончательно (см. ACCEPT-баннер в разделе S3a).
   **S3b** (capacity certification 100k): delivery-envelope сертифицирован PASS, retention
-  SNAP-hold — RED (см. раздел S3b). **S3c** (bounded-GC remediation + green capacity +
-  release wiring): RED снят — SNAP hold MAX 9.2–10.4 мс против бюджета 1000 мс (три независимых
-  набора замеров), release full-gate с genuine 100k capacity доказан в disposable clone; статус —
-  **READY FOR OWNER ACCEPTANCE / WAITING FOR HUMAN INSTALL (код @ `c1dbd8d`)**, не самопринято.
-  Предложенный bundle (`tools/proposed/*`) НЕ установлен: единственная human-install команда —
-  в разделе P3-I3-S3c §8. `P2-I4` (operations readiness) и `P2-I5` (NFR/security) остаются
-  PLANNED и являются обязательными prerequisites до Release Candidate.
+  SNAP-hold — RED (см. раздел S3b). **S3c** (bounded-GC remediation + green capacity + release
+  wiring, код `c1dbd8d`) снял RED; независимая владельческая проверка открыла раунд **S3c-C1**
+  (код `5c73aed`): закрыты underfill-bypass release-сертификации, ложно-GREEN report, честная
+  метрика lock-lifetime через COMMIT (envelope MAX 21–31 мс против бюджета 1000 мс, два
+  независимых набора замеров), V0036 закрыл устаревший janitor-путь app_worker (см. §10 раздела
+  S3c). Статус — **READY FOR OWNER ACCEPTANCE / WAITING FOR HUMAN INSTALL** по завершении
+  финальной клон-сертификации на финальном reviewed HEAD (результаты — в финальном отчёте
+  координатора), не самопринято. Предложенный bundle (`tools/proposed/*`) НЕ установлен:
+  процедура единственной human-install — в разделе P3-I3-S3c §8. `P2-I4` (operations readiness)
+  и `P2-I5` (NFR/security) остаются PLANNED и являются обязательными prerequisites до Release
+  Candidate.
 - До production: эксплуатационная готовность (`P2-I4`), NFR/security (`P2-I5`), UAT/pilot,
   Release Candidate (`P3-I4`) и контролируемый rollout (`P3-I5`).
 
@@ -69,7 +73,7 @@ Exit gate: ...
 | `P2-I5` | NFR и security | Load/soak, concurrency, tenant penetration, dependency/license checks | PLANNED |
 | `P3-I1` | Supplier Stewardship vertical slice | Рабочий контур ответственного за данные (Обзор, Мастер-данные, Проверка дублей, Заявки, Качество) на реальных API; два раунда независимого UX-аудита пройдены (R1, R2); Публикации и онбординг источников вынесены в P3-I2 | ACCEPT |
 | `P3-I2` | Source onboarding & mapping vertical slice | Контур интеграционного специалиста: источник → CSV → объект → сопоставление → dry run → активация → реальная загрузка через конвейер → мастер-записи; V0018 Control Plane, роль mdm:configure | DONE (CSV) |
-| `P3-I3` | Consumer delivery V1 | Внешний потребитель безопасно обновляет свою локальную реплику периодическим immutable snapshot только явно опубликованного current state | READY FOR OWNER ACCEPTANCE (S1 = ACCEPT @ `2ce7450`; S2 = ACCEPT/DONE @ `1173f9a`; S3a = ACCEPT/DONE @ `763118f`; S3b = envelope PASS / retention RED; S3c = bounded GC + release capacity GREEN @ `c1dbd8d` — WAITING FOR HUMAN INSTALL) |
+| `P3-I3` | Consumer delivery V1 | Внешний потребитель безопасно обновляет свою локальную реплику периодическим immutable snapshot только явно опубликованного current state | READY FOR OWNER ACCEPTANCE (S1 = ACCEPT @ `2ce7450`; S2 = ACCEPT/DONE @ `1173f9a`; S3a = ACCEPT/DONE @ `763118f`; S3b = envelope PASS / retention RED; S3c = bounded GC @ `c1dbd8d` + C1 release-proof correction @ `5c73aed` — WAITING FOR HUMAN INSTALL) |
 | `P3-I4` | Release Candidate | Freeze, tag `v0.1.0-rc.1`, SBOM, pinned/signed images, upgrade rehearsal; prerequisites: `P2-I4`, `P2-I5` | PLANNED |
 | `P3-I5` | Production rollout | Backup, миграция, canary, go/no-go и проверенный rollback | PLANNED |
 | `P4-I1` | Post-release stabilization | 24–72 часа наблюдения, triage и подтверждённые SLO | PLANNED |
@@ -2095,10 +2099,16 @@ disposable clone на реальном коммите — PASS 7/7.
 | Codd, независимо на V0035 (6 замеров) | **MAX 10.352 мс** |
 | Release-gate genuine run в клоне (5 замеров) | **MAX 9.238 мс** |
 
-Cleanup: ~20–48 мс/чанк 5000 строк, **ноль advisory-локов** в открытой cleanup-транзакции
-(pg_locks, G2); конкурентный same-subscription build во время полного reclaim-тика: 6.9–7.3 c —
-не голодает; batch=25 без общей транзакции (G3), без N×hold; SKIP-LOCKED eventual completion
-доказан дренажем 683 700 строк до нуля.
+Cleanup: **ноль advisory-локов** в открытой cleanup-транзакции (pg_locks, G2); конкурентный
+same-subscription build во время полного reclaim-тика: 6.9–7.3 c — не голодает; batch=25 без
+общей транзакции (G3), без N×hold; SKIP-LOCKED eventual completion доказан дренажем
+683 700 строк до нуля.
+
+> **Квалификация раунда C1 (см. §10):** числа таблицы выше — время SELECT-стейтмента
+> (statement-диагностика), а не жизнь advisory-лока, которая длится до COMMIT.
+> Сертифицированная метрика после C1 — **lock-envelope через COMMIT: MAX 31.44 мс (Terra),
+> 21.03 мс (Codd) @100k**. Прежняя цифра cleanup «20–48 мс/чанк» была вакуумной; честный
+> isolated-замер — MAX 138.3 мс @5000 строк (Codd: 19–30 мс).
 
 ### 4. Барьеры и upgrade-оракул
 
@@ -2114,7 +2124,10 @@ Cleanup: ~20–48 мс/чанк 5000 строк, **ноль advisory-локов*
   `3|3|0 → 3|0|0` без новой evidence, historical clean tombstone intact, protected READY
   нетронуты). Standard child-proof стадия (5c2/7).
 
-### 5. Финальная сертификация @ `c1dbd8d` (disposable clone, Hoare)
+### 5. Финальная сертификация @ `c1dbd8d` (disposable clone, Hoare) — историческая, до раунда C1
+
+> Раунд C1 (§10) изменил capacity-пробу/receipt/пины — финальная клон-сертификация выполняется
+> заново на финальном reviewed HEAD; её результаты — в финальном отчёте координатора.
 
 `verify-bundle` GREEN (9/9 MANIFEST) → `install-bundle` атомарно + post-verify 24 гейта →
 **standard full-gate PASS (451 c)** — без capacity, без release-токена → **release full-gate
@@ -2142,17 +2155,24 @@ backend build + tests; standard и release full-gate в клоне.
 - runtime HMAC receipts (challenge/secret) — только temp, под git отсутствуют; release-gate
   проверяет receipt ТЕКУЩЕГО запуска, не исторический report.
 
-### 8. Human install — единственный оставшийся шаг
+### 8. Human install — единственный оставшийся шаг (процедура; SHA намеренно не захардкожен)
 
-```text
-node tools/proposed/verify-bundle.mjs c1dbd8dedfdc1cde3891001a734d68ca0bb3d09a
-node tools/proposed/install-bundle.mjs c1dbd8dedfdc1cde3891001a734d68ca0bb3d09a
-```
+Раунд C1 показал: захардкоженный в документе SHA устаревает следующим docs-коммитом, а
+`verify-bundle` требует точный текущий HEAD. Процедура:
+
+1. Взять **точный 40-символьный финальный reviewed HEAD** из финального отчёта координатора —
+   это последний коммит раунда, на котором выполнена клон-сертификация
+   (verify → install → standard full-gate → release full-gate).
+2. Предусловие: чистое дерево — `git status --porcelain` пуст. Судьбу локальных
+   `.codex/config.toml` (modified) и `design/` (untracked) владелец решает сам вне этого
+   процесса; координатор их не трогает.
+3. `node tools/proposed/verify-bundle.mjs <FINAL_REVIEWED_HEAD>`
+4. `node tools/proposed/install-bundle.mjs <FINAL_REVIEWED_HEAD>`
 
 После установки: активируются reviewed root+runner+quality-gate+pre-tool+settings+e2e; standard
-full-gate получает стадии `bounded-gc-barrier` и `delivery-v0034-upgrade` (24 гейта, ~7.5 мин,
-без тяжёлой capacity); release-режим (`FULL_GATE_RELEASE=1`) требует genuine 100k capacity
-(~11 мин wall-clock). Установка транзакционна (journal/backup/rollback доказаны). **Bundle в main
+full-gate получает стадии `bounded-gc-barrier` и `delivery-v0034-upgrade` (без тяжёлой
+capacity); release-режим (`FULL_GATE_RELEASE=1`) требует genuine 100k capacity с current-run
+nonce-bound receipt. Установка транзакционна (journal/backup/rollback доказаны). **Bundle в main
 НЕ установлен; NAS push НЕ выполнялся; ACCEPT/DONE от имени владельца НЕ записан.**
 
 ### 9. Открытые заметки владельцу (не блокеры)
@@ -2165,6 +2185,63 @@ full-gate получает стадии `bounded-gc-barrier` и `delivery-v0034-
    реального притока; конфиг масштабируется).
 3. Blocked cleanup-вызов возвращает 0 и завершает cleanup-петлю тика раньше времени — transient by
    design, возобновление следующим тиком (Codd NOTE-A).
+
+### 10. Раунд P3-I3-S3c-C1 — release-proof correction (код `5c73aed`)
+
+Независимая владельческая проверка S3c вернула 5 семейств замечаний (2 BLOCKER); все закрыты
+одним correction-pass (Scout → Sol → Terra → delta-ревью: **Codd APPROVE, Hoare APPROVE**,
+MAJOR нет):
+
+- **A (BLOCKER) — underfill bypass.** Capacity-проба брала цель из ambient `S3B_ITEMS`, имена
+  mandatory-чеков были статичными строками «==100000», HMAC не подписывал измеренные значения —
+  release мог сертифицировать 1 строку токеном о 100k. Закрыто тройной обороной: runner-override
+  env (`S3B_CAPACITY_GATE=1`, `S3B_ITEMS=100000` перебивают ambient), child-side hard-pin
+  100000/100 + fail-loud на посторонний ambient до любой фазы, `verifyCapacityReceipt`
+  ревалидирует константы (itemCount===100000, partCount===100, streamSha256 64-hex,
+  envelope<1000, thresholds exact) ДО HMAC; measured-набор {itemCount, partCount, byteCount,
+  streamSha256, lockEnvelopeMaxMs} подписан в receipt. Доказано живьём: direct gate-child с
+  `S3B_ITEMS=1` → RED без receipt; validly-HMAC'd underfill/identity-негативы → RED (селфтест
+  12/12); standalone-режим никогда не эмитит receipt; Hoare — 14 bypass-попыток, все RED.
+- **B (BLOCKER) — ложно-GREEN report.** `status:"GREEN"` писался на диск ДО вычисления
+  retention-предикатов — упавший прогон оставлял GREEN-файл при exit 3. Закрыто:
+  `buildCapacityReport` (экспортируемая чистая функция) выводит status из 11 предикатов ДО
+  записи; RED-report с `failedPredicates` + non-zero exit; abort не пишет ничего; контекст-штампы
+  (commit+dirty, ISO timestamp, challenge в gate-режиме, oracleDigest, thresholds,
+  `kind:"historical-report"`, `authoritative:false`). Committed селфтест: инъекция провала через
+  реальную функцию → RED, never GREEN; авторитет release-приёмки — только runtime nonce-bound
+  receipt текущего запуска.
+- **C — честная метрика lock-lifetime.** Прежние 9.2–10.4 мс были временем SELECT-стейтмента;
+  advisory xact-lock живёт до COMMIT (Codd-watcher наблюдал лок живым ~1.4 c после возврата
+  функции в негативе). Новая метрика — client-envelope в персистентной сессии (sentinel до
+  отправки SELECT и после подтверждения COMMIT, строго ⊇ жизнь лока) с pg_locks-корроборацией:
+  **genuine MAX 31.44 мс (Terra), независимо 21.03 мс (Codd)** при бюджете 1000 мс (MAX, не
+  среднее). Committed негатив: `pg_sleep(1.2)` между SELECT и COMMIT → envelope 1228–1786 мс при
+  слепом statement-таймере ~5–10 мс — оба факта ассертятся fail-loud. Statement-замер сохранён
+  как диагностика с явной пометкой. Cleanup per-chunk впервые измерен невакуумно (isolated
+  uncommitted tx + ROLLBACK до async-дренажа): **MAX 138.3 мс @5000 строк** (Codd: 19–30 мс);
+  прежняя цифра «20–48 мс» была выведена из вакуумного замера.
+- **D — устаревший janitor-путь.** V0032-функция `reclaim_delivery_snapshots(integer)`
+  оставалась EXECUTE app_worker — старый worker-JAR при rollout воссоздавал длинную критическую
+  секцию. Закрыто **V0036** (append-only, `REVOKE EXECUTE ... FROM app_worker`, идиома
+  V0014/V0015/V0025; тело нетронуто): 42501 ДО исполнения тела, ноль side effects
+  (md5-fingerprint таблицы байт-идентичен через отказ), clean + populated V0035→V0036 доказано
+  живьём с не-вакуумной eligibility-пробой; старый JAR деградирует до log.warn/тик (poll живёт),
+  retention-пауза до апгрейда JAR, новый JAR добирает backlog. Grant-ассерты оракулов флипнуты
+  (v0030 28/28; v0034 12/12 с live 42501-пробой и populated-чеком zero-side-effects, digest
+  расширен до V0033–36; s3a G1 12/12). Защита от tamper миграций — frozen checksums-манифест
+  (DATABASE-стадия, оба режима) + семантические чеки mandatory v34-стадии; receipt-digest
+  связывает cross-tree/cross-version replay (уточнение Hoare NOTE-6).
+- **E — исполнимость install-процедуры.** Прежний §8 содержал SHA код-коммита `c1dbd8d`,
+  который перестал быть HEAD после docs-коммита; verify-bundle требует точный HEAD и чистое
+  дерево. §8 переписан процедурно (финальный reviewed HEAD — из финального отчёта; clean-tree
+  предусловие явно).
+
+Пины после C1: CAPACITY `32fc16a9…`, V0030 `d0e327f9…`, V34 `afcd5ad1…`, barrier `077e7313…`
+(байты не менялись), RUNNER `63949936…`, root `96a87802…`, quality-gate `81a75afc…`, self
+`b7193086…`; checksums +V0036 `f011455b…`; C4 battery нетронута `6f90c2ac…`. Регрессия C1:
+barrier 21/21, v34 12/12 (0 утечек), v0030 28/28, capacity-селфтест 12/12, s3a 12/12 +
+mutation 6/6, ack-gc 10/10, ack-recovery 9/9, backend build GREEN, genuine 100k gate-run GREEN
+с verified receipt (measured 100000/100/27688895/`cda39bb6…`/31.443).
 
 ## Правило завершения итерации
 
