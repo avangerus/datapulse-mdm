@@ -19,8 +19,12 @@
   gates, production-like staging и рабочий vertical slice steward готовы.
 - Consumer Delivery V1 **`P3-I3` = ACCEPT / DONE**: финальный reviewed HEAD `a3c3344`,
   mandatory bundle установлен коммитом `ec6f143`, installed standard full-gate —
-  **ALL QUALITY GATES PASSED (483s)**. Следующая продуктовая координата до RC —
-  `P2-I4` Operations readiness; Release Candidate остаётся `P3-I4`, rollout — `P3-I5`.
+  **ALL QUALITY GATES PASSED (483s)**.
+- **Текущая итерация: `P2-I3-CLOSEOUT` (IN PROGRESS)** — metadata-driven multi-domain
+  workplace + coherent release demo: закрытие supplier-specific UX-долга P2-I3, выявленного
+  живым browser-аудитом (см. раздел P2-I3-CLOSEOUT). Порядок после завершения:
+  `P2-I3-CLOSEOUT` → `P2-I4` Operations readiness → `P2-I5` NFR/Security → UAT →
+  `P3-I4` Release Candidate → `P3-I5` Production rollout (без перенумерации).
 - `P2-I1` — PARTIAL/DEFERRED: Synology Git Server даёт только bare git (нет PR/required CI).
 - Завершённая итерация: `P3-I3` — Consumer Delivery V1; **S1 = ACCEPT / DONE (baseline
   `2ce7450`)**, **S2 = ACCEPT / DONE (baseline `1173f9a`)**, **S3a = ACCEPT / DONE (baseline
@@ -69,6 +73,7 @@ Exit gate: ...
 | `P2-I1` | Внешняя защита репозитория | Protected `master`, no force-push, CODEOWNERS и все CI jobs required | PARTIAL/DEFERRED |
 | `P2-I2` | Production-like staging | Реальные IdP/DB roles/secrets; deploy, migrate, smoke и E2E воспроизводимы | DONE |
 | `P2-I3` | Product UX и onboarding | Русское рабочее место MDM: Обзор, навигация, выбор вместо UUID, объяснения, browser acceptance | PARTIAL |
+| `P2-I3-CLOSEOUT` | Metadata-driven multi-domain workplace + coherent demo | Три типа мастер-данных в двух доменах проходят реальные пользовательские пути без supplier-specific UI, сырых кодов и backend-угадывания presentation semantics; Codd/Norman/Hoare без blocker'ов | IN PROGRESS |
 | `P2-I4` | Operations readiness | Метрики, логи, алерты, backup/restore и проверенные runbooks | PLANNED |
 | `P2-I5` | NFR и security | Load/soak, concurrency, tenant penetration, dependency/license checks | PLANNED |
 | `P3-I1` | Supplier Stewardship vertical slice | Рабочий контур ответственного за данные (Обзор, Мастер-данные, Проверка дублей, Заявки, Качество) на реальных API; два раунда независимого UX-аудита пройдены (R1, R2); Публикации и онбординг источников вынесены в P3-I2 | ACCEPT |
@@ -2243,6 +2248,50 @@ MAJOR нет):
 barrier 21/21, v34 12/12 (0 утечек), v0030 28/28, capacity-селфтест 12/12, s3a 12/12 +
 mutation 6/6, ack-gc 10/10, ack-recovery 9/9, backend build GREEN, genuine 100k gate-run GREEN
 с verified receipt (measured 100000/100/27688895/`cda39bb6…`/31.443).
+
+## P2-I3-CLOSEOUT — Metadata-driven multi-domain workplace + coherent release demo (IN PROGRESS)
+
+```text
+Coordinate: P2-I3-CLOSEOUT
+Goal: Metadata-driven multi-domain workplace + coherent release demo
+Exit gate: три разных типа мастер-данных в двух доменах проходят реальные пользовательские
+пути без supplier-specific UI, сырых кодов и backend-угадывания presentation semantics;
+независимые Codd, Norman и Hoare не имеют blocker'ов.
+```
+
+**Мотивация (живой browser-аудит, не самоотчёт):** sidebar/breadcrumb/Overview жёстко называются
+«Поставщики»; Master Data page — «Мастер-данные поставщиков» независимо от типа; department и
+position показываются сырыми кодами и колонками «Поставщик / ИНН»; position показывает
+«Без названия»; backend определяет displayName supplier-centric `coalesce(legalName, name,
+fullName)`; generic search и summary projection содержат supplier-specific предположения;
+frontend ModelSummary ожидает domain/entityType, которых фактический list-models response не
+возвращает. Это незакрытый P2-I3 Product UX, а не P2-I4 и не новая P3-итерация.
+
+**Frozen owner decisions (не эскалировать повторно):**
+
+1. DataPulse остаётся metadata-driven multi-domain MDM.
+2. Человекочитаемое представление сущности — часть опубликованной entity model, а не
+   frontend-словарь.
+3. Минимальная presentation semantics модели: `presentation { domainLabel, singularLabel,
+   pluralLabel, titleAttribute, listAttributes[] }` + `attributes[].label`. Точные ограничения
+   длины и внутренняя реализация — по итогам изучения репозитория; публичная семантика frozen.
+4. Отдельный domain registry в этом slice не создаётся.
+5. Внутри tenant все опубликованные модели с одинаковым domain code обязаны иметь одинаковый
+   нормализованный непустой domainLabel; конфликтующая публикация отклоняется до side effects.
+6. presentation backward-compatible: legacy-модель без presentation читается, получает честный
+   generic fallback; supplier-specific угадывания запрещены.
+7. titleAttribute и listAttributes ссылаются только на существующие допустимые атрибуты модели.
+8. list projection — явная allowlist; невыбранные payload-поля не попадают в summary.
+9. Новая field-level authorization модель не заявляется; существующие tenant/scope/classification
+   границы не ослабляются.
+10. Словарь вида department→«Подразделение» НЕ источник истины; центральный i18n — только для
+    системных enum/status/error codes.
+11. Hierarchy/reference-resolution UI, domain lifecycle, model designer, multilingual UI —
+    отложены.
+12. Одна широкая итерация, максимум один consolidated correction-pass (без C1…C10).
+
+Статус: IN PROGRESS — не DONE/ACCEPT; финальный статус итерации выдаётся только владельцем
+после независимых вердиктов Codd/Norman/Hoare.
 
 ## Правило завершения итерации
 
