@@ -1,6 +1,24 @@
 {
-  "schemaVersion": 2,
+  "schemaVersion": 3,
+  "kind": "historical-report",
+  "authoritative": false,
+  "authoritativeNote": "This file is a non-authoritative historical record. The ONLY authority for release acceptance is the runtime nonce-bound capacity receipt of the CURRENT gate run (verifyCapacityReceipt), never a committed file.",
   "status": "GREEN",
+  "failedPredicates": [],
+  "context": {
+    "commit": "a527f77a809da34c33c6c8b7d921b6c9afd0af2a",
+    "dirty": true,
+    "timestamp": "2026-07-19T14:44:04.387Z",
+    "gateMode": true,
+    "challenge": "gate-chal-1784472025",
+    "oracleDigest": "03b9d803afeb42b3472bbb9499441abd60eea5ccadb97c0fe705612c3dd3c3a0",
+    "thresholds": {
+      "items": 100000,
+      "parts": 100,
+      "slaSeconds": 900,
+      "lockBoundMs": 1000
+    }
+  },
   "hardware": {
     "hostCpus": "24",
     "hostMemGB": "103",
@@ -11,35 +29,35 @@
     "postgres": "18.4",
     "java": "25"
   },
-  "stackUpMs": 23915,
+  "stackUpMs": 28893,
   "seed": {
-    "seedMs": 12030,
+    "seedMs": 11861,
     "masters": 100000,
     "goldens": 100000,
     "pubs": 100000
   },
   "cold": {
     "label": "COLD",
-    "snapshotId": "062fb609-6eea-4944-ba2d-208b838ff64f",
+    "snapshotId": "4786c45f-0f3f-466f-a3f6-7c655a32ee44",
     "generation": 1,
     "itemCount": 100000,
     "partCount": 100,
     "byteCount": 27688895,
     "streamSha256": "cda39bb6cbd34df1c3b073999c1f4cdab65e2d62a2dea464cd4d30343350ead6",
     "timings": {
-      "T_build": 6332,
-      "T_manifest": 21,
-      "T_download": 852,
-      "T_byte_verify": 156,
+      "T_build": 6470,
+      "T_manifest": 23,
+      "T_download": 925,
+      "T_byte_verify": 158,
       "T_structural_verify": 129,
-      "T_atomic_install": 2703,
-      "T_ack": 16,
-      "T_e2e": 10709
+      "T_atomic_install": 4091,
+      "T_ack": 20,
+      "T_e2e": 12290
     },
     "passList": {
       "replicaRows": 100000,
       "staging": 0,
-      "meta": "062fb609-6eea-4944-ba2d-208b838ff64f|1|supplier|2dcc083e-ca05-4e90-b69e-b687a02e4974",
+      "meta": "4786c45f-0f3f-466f-a3f6-7c655a32ee44|1|supplier|7170f894-5743-4afe-bf5b-bf07ba11a29a",
       "acksInstalled": 1,
       "acksFailed": 0,
       "status": "FRESH",
@@ -57,26 +75,26 @@
   },
   "repeat": {
     "label": "REPEAT",
-    "snapshotId": "52c60616-643c-4817-a7dd-d1a300b8f210",
+    "snapshotId": "3307f2a4-7a7e-424a-8cbd-3573fd58221e",
     "generation": 2,
     "itemCount": 100000,
     "partCount": 100,
     "byteCount": 27688895,
     "streamSha256": "cda39bb6cbd34df1c3b073999c1f4cdab65e2d62a2dea464cd4d30343350ead6",
     "timings": {
-      "T_build": 5465,
-      "T_manifest": 13,
-      "T_download": 682,
-      "T_byte_verify": 150,
-      "T_structural_verify": 127,
-      "T_atomic_install": 2670,
-      "T_ack": 11,
-      "T_e2e": 9585
+      "T_build": 5506,
+      "T_manifest": 12,
+      "T_download": 706,
+      "T_byte_verify": 152,
+      "T_structural_verify": 129,
+      "T_atomic_install": 3243,
+      "T_ack": 14,
+      "T_e2e": 10238
     },
     "passList": {
       "replicaRows": 100000,
       "staging": 0,
-      "meta": "52c60616-643c-4817-a7dd-d1a300b8f210|2|supplier|2dcc083e-ca05-4e90-b69e-b687a02e4974",
+      "meta": "3307f2a4-7a7e-424a-8cbd-3573fd58221e|2|supplier|7170f894-5743-4afe-bf5b-bf07ba11a29a",
       "acksInstalled": 1,
       "acksFailed": 0,
       "status": "FRESH",
@@ -120,30 +138,77 @@
       9,
       10,
       11,
-      12
+      12,
+      13
     ],
     "reclaimedGenerations": 5,
     "reclaimedItemsEach": 100000,
-    "tombstoneSnapHoldSamplesMs": [
-      10.002,
-      8.778,
-      8.76,
-      8.552,
-      8.79
+    "lockEnvelopeSamplesMs": [
+      31.144,
+      30.817,
+      30.719,
+      31.443,
+      29.872
     ],
-    "tombstoneSnapHoldMaxMs": 10.002,
-    "cleanupTotalMs": 227,
+    "lockEnvelopeMaxMs": 31.443,
+    "statementDiagnosticSamplesMs": [
+      10.162,
+      9.55,
+      9.196,
+      9.272,
+      8.869
+    ],
+    "statementDiagnosticMaxMs": 10.162,
+    "lockNegativeSelfProof": {
+      "injectedSleepMs": 1200,
+      "envelopeMs": 1228,
+      "statementMs": 4.965,
+      "provesEnvelopeNotStatement": true
+    },
+    "advisoryLockCorroboration": {
+      "heldMidTx": 1,
+      "afterCommit": 0,
+      "ok": true
+    },
+    "cleanupTotalMs": 214,
     "cleanupPerChunkMaxMs": 0,
+    "cleanupPerChunkIsolatedSamples": [
+      {
+        "rows": 5000,
+        "ms": 138.289
+      },
+      {
+        "rows": 5000,
+        "ms": 100.011
+      },
+      {
+        "rows": 5000,
+        "ms": 95.481
+      },
+      {
+        "rows": 5000,
+        "ms": 93.443
+      },
+      {
+        "rows": 5000,
+        "ms": 93.214
+      },
+      {
+        "rows": 5000,
+        "ms": 121.783
+      }
+    ],
+    "cleanupPerChunkIsolatedMaxMs": 138.289,
     "cleanupChunkRows": 5000,
     "cleanupCalls": 1,
     "advisoryLocksDuringCleanup": 0,
-    "concurrentBuildMs": 7271,
+    "concurrentBuildMs": 7568,
     "logicalFreedBytes": 138444475,
-    "physicalRelSizeBefore": 560234496,
-    "physicalRelSizeAfterCleanup": 607289344,
-    "physicalRelSizeAfterVacuum": 607289344,
+    "physicalRelSizeBefore": 607805440,
+    "physicalRelSizeAfterCleanup": 656154624,
+    "physicalRelSizeAfterVacuum": 656154624,
     "onePerCallAndProtection": true,
-    "tombstoneSnapHoldMaxUnder1s": true,
+    "lockEnvelopeMaxUnder1s": true,
     "auditOutboxOneEachAndMetadata": true,
     "cleanupNoAdvisoryAndBuildNotStarved": true,
     "cleanupDrainedToZeroMetadataPreserved": true

@@ -73,7 +73,7 @@ const MANDATORY_CHECK_NAMES = [
   "clean install V0001..V0031: delivery_config retention knobs default 24/2/2",
   "clean install: delivery_snapshot.retained_at_least_until present",
   "clean install: state CHECK admits RECLAIMED and nothing else new",
-  "clean install: reclaim_delivery_snapshots executable by app_worker ONLY",
+  "clean install: obsolete reclaim_delivery_snapshots surface closed (V0036: no app_worker/app_runtime EXECUTE)",
   "clean install: item/part immutability routes to guard_snapshot_child_mutation",
   "clean install (V0031): config cannot be weakened — 0/0/0 UPDATE rejected",
   "clean install (V0031): canonical current_snapshot_id/ranked_ready_snapshots exist, app_runtime-executable",
@@ -309,9 +309,12 @@ try {
   ok("clean install: delivery_snapshot.retained_at_least_until present", hasCol === "1", `columns=${hasCol}`);
   const stateDef = psql(cleanCn, `SELECT pg_get_constraintdef(c.oid) FROM pg_constraint c WHERE c.conrelid='mdm_delivery.delivery_snapshot'::regclass AND c.conname='delivery_snapshot_state_check';`);
   ok("clean install: state CHECK admits RECLAIMED and nothing else new", /RECLAIMED/.test(stateDef) && /BUILDING/.test(stateDef) && /READY/.test(stateDef) && /FAILED/.test(stateDef), `def=${stateDef}`);
+  // V0036 closed the obsolete single-transaction janitor: after a clean install NEITHER worker pool may
+  // EXECUTE it (the bounded-GC pair reclaim_one/cleanup is the only production path; the body stays for
+  // the owner-driven frozen oracles).
   const workerGrant = psql(cleanCn, `SELECT has_function_privilege('app_worker', p.oid, 'EXECUTE') FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='mdm_api' AND p.proname='reclaim_delivery_snapshots';`);
   const runtimeGrant = psql(cleanCn, `SELECT has_function_privilege('app_runtime', p.oid, 'EXECUTE') FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='mdm_api' AND p.proname='reclaim_delivery_snapshots';`);
-  ok("clean install: reclaim_delivery_snapshots executable by app_worker ONLY", workerGrant === "t" && runtimeGrant === "f", `worker=${workerGrant} runtime=${runtimeGrant}`);
+  ok("clean install: obsolete reclaim_delivery_snapshots surface closed (V0036: no app_worker/app_runtime EXECUTE)", workerGrant === "f" && runtimeGrant === "f", `worker=${workerGrant} runtime=${runtimeGrant} (both must be f after V0036)`);
   const childGuards = psql(cleanCn, `SELECT string_agg(t.tgname||'->'||p.proname, ',' ORDER BY t.tgname) FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid WHERE t.tgrelid IN ('mdm_delivery.delivery_snapshot_item'::regclass,'mdm_delivery.delivery_snapshot_part'::regclass) AND NOT t.tgisinternal;`);
   ok("clean install: item/part immutability routes to guard_snapshot_child_mutation", (childGuards.match(/guard_snapshot_child_mutation/g) || []).length === 2, `triggers=${childGuards}`);
   // V0031: the retention knobs may only STRENGTHEN the guarantee — a 0/0/0 UPDATE is REJECTED.

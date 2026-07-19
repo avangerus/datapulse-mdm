@@ -228,11 +228,20 @@ async function main() {
   let cn;
 
   // ---------------------------------------------------------------- G1
-  await group(1, "setup + least privilege: app_worker EXECUTEs the janitor, app_runtime does NOT; manifest publishes retainedAtLeastUntil", async () => {
+  await group(1, "setup + least privilege: the obsolete single-tx janitor is CLOSED (V0036: neither app_worker nor app_runtime), the bounded-GC pair is app_worker-only; manifest publishes retainedAtLeastUntil", async () => {
+    // V0036 revoked the obsolete single-transaction janitor from app_worker; the production retention
+    // path is the bounded-GC pair (reclaim_one_delivery_snapshot / cleanup_reclaimed_delivery_payload),
+    // still app_worker-ONLY.
     const workerOk = dbQuery("SELECT has_function_privilege('app_worker','mdm_api.reclaim_delivery_snapshots(integer)','EXECUTE');");
     const runtimeOk = dbQuery("SELECT has_function_privilege('app_runtime','mdm_api.reclaim_delivery_snapshots(integer)','EXECUTE');");
-    if (workerOk !== "t") throw new Error("app_worker cannot EXECUTE reclaim_delivery_snapshots");
+    if (workerOk !== "f") throw new Error("app_worker can still EXECUTE the obsolete reclaim_delivery_snapshots (V0036 closure missing)");
     if (runtimeOk !== "f") throw new Error("app_runtime CAN EXECUTE reclaim_delivery_snapshots (least-privilege violation)");
+    // NOTE: `bool || '/' || bool` casts boolean to text as 'true'/'false' (unlike a bare boolean
+    // column, which psql renders 't'/'f'), so the concatenated pair is compared against 'true/true'.
+    const boundedWorker = dbQuery("SELECT has_function_privilege('app_worker','mdm_api.reclaim_one_delivery_snapshot()','EXECUTE')||'/'||has_function_privilege('app_worker','mdm_api.cleanup_reclaimed_delivery_payload(integer)','EXECUTE');");
+    const boundedRuntime = dbQuery("SELECT has_function_privilege('app_runtime','mdm_api.reclaim_one_delivery_snapshot()','EXECUTE')||'/'||has_function_privilege('app_runtime','mdm_api.cleanup_reclaimed_delivery_payload(integer)','EXECUTE');");
+    if (boundedWorker !== "true/true") throw new Error(`app_worker cannot EXECUTE the bounded-GC pair (${boundedWorker})`);
+    if (boundedRuntime !== "false/false") throw new Error(`app_runtime CAN EXECUTE the bounded-GC pair (${boundedRuntime})`);
     const manifest = await buildAndFetch(subA, tokens.consumerA);
     if (!manifest.retainedAtLeastUntil) throw new Error(`manifest is missing retainedAtLeastUntil: ${JSON.stringify(manifest)}`);
     const until = Date.parse(manifest.retainedAtLeastUntil);
@@ -560,12 +569,13 @@ async function main() {
     if (snapState(w1.snapshotId) !== "READY" || partCount(w1.snapshotId) < 1) throw new Error(`precondition: w1 not READY-with-payload`);
     const logsSince = new Date().toISOString();
 
-    // Commit a permissive window (protectedGen=2, the minimum) and DO NOT call the janitor: from here
-    // on the ONLY caller of mdm_api.reclaim_delivery_snapshots is the application's
-    // PipelineWorker.poll() (the same existing 2s tick that expires manual overrides; app_worker is
-    // the only grantee and this probe issues no psql sweep). w1 (oldest of 4, not installed, past
-    // guarantee) must therefore be reclaimed BY THE PRODUCT within a bounded number of ticks —
-    // fail-loud at 45s (>20 ticks).
+    // Commit a permissive window (protectedGen=2, the minimum) and DO NOT call any janitor: from here
+    // on the ONLY reclaim driver is the application's PipelineWorker.poll() (the same existing 2s tick
+    // that expires manual overrides), which since P3-I3-S3c calls the bounded-GC pair
+    // mdm_api.reclaim_one_delivery_snapshot + cleanup_reclaimed_delivery_payload (app_worker-only; the
+    // obsolete single-tx reclaim_delivery_snapshots is CLOSED by V0036 and this probe issues no psql
+    // sweep). w1 (oldest of 4, not installed, past guarantee) must therefore be reclaimed BY THE
+    // PRODUCT within a bounded number of ticks — fail-loud at 45s (>20 ticks).
     setRetention(24, 2, 2);
     let elapsed;
     try {

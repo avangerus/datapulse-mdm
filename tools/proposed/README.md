@@ -812,14 +812,22 @@ retention-секцию capacity GREEN (tombstone SNAP hold MAX ≈ 9 ms из 5 �
   в `MANDATORY_STAGE_NAMES` ТОЛЬКО под RELEASE, `gateCapacityWired()` вызывается только под RELEASE; пин
   `CAPACITY_PROBE_SHA256`. Root `full-gate.mjs` в release-mode печатает ОТДЕЛЬНЫЙ токен `RELEASE CAPACITY
   CERTIFIED` в дополнение к `ALL QUALITY GATES PASSED` (standard PASS не выдаётся за release-certified).
-- **Пины пересчитаны согласованно** (после correction-pass C1–C4: V0035, G8, v34-upgrade стейдж):
+- **Пины пересчитаны согласованно** (после correction-pass C1–C4 + MINOR-2 + раунда P3-I3-S3c-C1 A–E):
   `RUNNER_SHA256` (root) = sha нового runner; `BOUNDED_GC_BARRIER_PROBE_SHA256 = 077e7313…`;
-  `DELIVERY_V34_UPGRADE_PROBE_SHA256 = 5827a263…` (после MINOR-2: чек №5 пинует schema-инвариант 14
-  таблиц mdm_delivery / 21 колонка delivery_snapshot вместо вакуумного non-empty; негатив доказан
-  временным ADD COLUMN-мутантом — чек красный, cols=22/21); `CAPACITY_PROBE_SHA256 = 76a021fb…` (проба переработана
-  в S3c — retention-секция bounded-GC + oracle digest V0024–V0035 — поэтому пин ≠ старый `5d52ec4c…`);
-  MANIFEST в `verify-bundle.mjs` пересчитан (full-gate/full-gate-runner/quality-gate/pre-tool/README/self).
+  `DELIVERY_UPGRADE_PROBE_SHA256 = d0e327f9…` (v0030-оракул: флип «obsolete surface closed» после V0036);
+  `DELIVERY_V34_UPGRADE_PROBE_SHA256 = afcd5ad1…` (пиновый 14/21 schema-инвариант; digest V0033–V0036;
+  populated V0035→V0036 closure-чек с live 42501-пробой); `CAPACITY_PROBE_SHA256 = 32fc16a9…` (раунд C1:
+  gate-mode hard-pin 100k + каузальная привязка measured-полей в HMAC + constant-ревалидация verify +
+  advisory-lock envelope-замер через COMMIT + status-после-предикатов report). MANIFEST в
+  `verify-bundle.mjs` пересчитан (full-gate/full-gate-runner/quality-gate/pre-tool/README/self).
   `settings.json`/`e2e-phase1.mjs`/`install-bundle.mjs` НЕ менялись.
+- **Раунд P3-I3-S3c-C1 (A/B):** capacity-стадия в release-режиме force-pin'ит `S3B_ITEMS:"100000"` в
+  extra (`childProofEnv` спредит extra последним — ambient не проходит); дитя hard-pin'ит цель и
+  fail-loud'ит на конфликтном ambient (defense in depth); расписка несёт measured
+  itemCount/partCount/byteCount/streamSha256/lockEnvelopeMaxMs + thresholds под HMAC, verify
+  ревалидирует их как константы (underfill/wrong-identity/over-bound RED даже validly-HMAC'd);
+  standalone-режим НИКОГДА не эмитит. Report: status выводится ИЗ предикатов до записи,
+  kind=historical-report/authoritative:false + commit/dirty/timestamp/challenge/oracleDigest.
 - **Anti-false-green сохранён:** standard `full-gate` работает БЕЗ capacity и НЕ печатает release-токен;
   release-mode без валидной capacity-расписки → RED (fail-closed); удалённая/gutted проба → нет
   observe-nonce/receipt → RED; C4 parent-mutant по-прежнему RED по хешу.

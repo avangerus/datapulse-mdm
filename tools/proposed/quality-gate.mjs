@@ -712,12 +712,12 @@ function gateNumericBoundaryWired() {
 // P3-I3-S3a-C3 (root of trust): each child-proof probe file is sha-pinned so a gutted/stubbed probe
 // (fewer mandatory checks, weakened oracle digest, hollowed receipt/observation) reddens regardless of
 // internal self-consistency; the frozen full-gate spawns only these pinned bytes.
-const DELIVERY_UPGRADE_PROBE_SHA256 = "edd1b5907676dd34e2c6766a3104b8a0377a870801368ffbac387ba2e8b089af";
+const DELIVERY_UPGRADE_PROBE_SHA256 = "d0e327f9f7b9fddabc52447fedf281b23b607f40a42ba3e7137bd52c5a6ef490";
 const BARRIER_PROBE_SHA256 = "7f81233c9b563f6596e0b09b8e94c11815b15a0eab31a4f4d4f27e1752e44a06";
 const ACK_RECOVERY_PROBE_SHA256 = "a1cc9cee4bea076a71be3c96af57f20ed602eb4f68f7cd0cb925129480d0fe45";
 const BOUNDED_GC_BARRIER_PROBE_SHA256 = "077e73138cd31432c4f0dfdc1d115f3277736a1c20d0311e3202c93e77d4c8e8";
-const DELIVERY_V34_UPGRADE_PROBE_SHA256 = "5827a263d81ffbbc2b6febb7209c357546791a1d3e585cb0c8db162c1114c549";
-const CAPACITY_PROBE_SHA256 = "76a021fb281155f439e446322d2566a9a2cddd3cf268989985c1d8f0885dd7f4";
+const DELIVERY_V34_UPGRADE_PROBE_SHA256 = "afcd5ad11e96fbacababb5f7813db5250c2599e1a8f6532d1ca1c3a3ab7e54f1";
+const CAPACITY_PROBE_SHA256 = "32fc16a90d129f85a86a5dbe778e7d80d70c3f6ebacab34b86389c0142e8a0f7";
 const GATE_PROOF_BATTERY_SHA256 = "6f90c2ac5802cdcb20aa6e0a58cd165af1444717f8cb2a503c8d9cd5ab511227";
 
 // P3-I3-S3a-C3: the honest root of trust for a child-proof stage is the OUTER RUNNER's PRIMARY

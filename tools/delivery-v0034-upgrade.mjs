@@ -1,5 +1,5 @@
 // P3-I3-S3c — populated migration-upgrade oracle for the bounded retention GC schema
-// (V0033 -> V0034 + the V0035 cleanup correction).
+// (V0033 -> V0034 + the V0035 cleanup correction + the V0036 obsolete-janitor closure).
 //
 // Throwaway-postgres phases (style of tools/delivery-v0030-upgrade.mjs):
 //
@@ -52,7 +52,7 @@ const V34_RECEIPT_PROTOCOL = "datapulse-delivery-v0034-upgrade/1";
 // sha256 over the EXACT bytes of the migrations whose upgrade behaviour this probe certifies.
 export function deliveryV34UpgradeOracleDigest(root) {
   const dir = join(root, "database", "migrations");
-  const files = readdirSync(dir).filter((f) => /^V00(33|34|35)__.*\.sql$/u.test(f)).sort();
+  const files = readdirSync(dir).filter((f) => /^V00(33|34|35|36)__.*\.sql$/u.test(f)).sort();
   const h = createHash("sha256");
   for (const f of files) h.update(readFileSync(join(dir, f)));
   return h.digest("hex");
@@ -63,7 +63,7 @@ const MANDATORY_CHECK_NAMES = [
   "clean install: both bounded-GC functions exist",
   "clean install: reclaim_one/cleanup EXECUTE by app_worker ONLY (never app_runtime)",
   "clean install: PUBLIC has no EXECUTE on cleanup",
-  "clean install: frozen V0032 reclaim_delivery_snapshots still present (app_worker-executable)",
+  "clean install: obsolete reclaim_delivery_snapshots closed (V0036: grant=f, 42501 under app_worker, body present for oracles)",
   "clean install: V0034/V0035 introduced no new table and no new delivery_snapshot column",
   "upgrade: V0034+V0035 apply cleanly and change NO pre-existing snapshot row (md5 byte-identical)",
   "upgrade: the V0035 repair drains a stranded V0034 orphan (items without parts) to zero, with no new evidence",
@@ -71,6 +71,7 @@ const MANDATORY_CHECK_NAMES = [
   "upgrade: cleanup drains the tombstoned generation to zero payload; audit/outbox not re-emitted",
   "upgrade: the historical already-clean RECLAIMED tombstone is not re-processed (metadata intact, no new evidence)",
   "upgrade: the protected newer generations keep their READY payload",
+  "upgrade: populated V0035->V0036 closes the obsolete janitor (grant=f, 42501 under app_worker, zero side effects)",
 ];
 
 function v34ReceiptMessage({ challenge, oracleDigest, executedNames, count }) {
@@ -85,7 +86,7 @@ export function verifyDeliveryV34UpgradeReceipt({ root, receiptPath, challenge, 
   if (receipt.protocol !== V34_RECEIPT_PROTOCOL) return { ok: false, reason: `receipt protocol mismatch (${receipt.protocol})` };
   if (receipt.challenge !== challenge) return { ok: false, reason: "receipt challenge does not match this run's challenge" };
   const oracleDigest = deliveryV34UpgradeOracleDigest(root);
-  if (receipt.oracleDigest !== oracleDigest) return { ok: false, reason: "receipt migration-oracle digest does not match the on-disk V0033/V0034/V0035" };
+  if (receipt.oracleDigest !== oracleDigest) return { ok: false, reason: "receipt migration-oracle digest does not match the on-disk V0033/V0034/V0035/V0036" };
   const executed = Array.isArray(receipt.executedNames) ? [...receipt.executedNames].sort() : [];
   const mandatory = [...MANDATORY_CHECK_NAMES].sort();
   if (executed.length !== mandatory.length || executed.some((n, i) => n !== mandatory[i])) {
@@ -201,8 +202,15 @@ try {
   ok("clean install: reclaim_one/cleanup EXECUTE by app_worker ONLY (never app_runtime)", r1w === "t" && r1r === "f" && c1w === "t" && c1r === "f", `reclaim_one worker/runtime=${r1w}/${r1r}; cleanup worker/runtime=${c1w}/${c1r}`);
   const pubR = psql(cleanCn, `SELECT has_function_privilege('public', 'mdm_api.cleanup_reclaimed_delivery_payload(integer)', 'EXECUTE');`);
   ok("clean install: PUBLIC has no EXECUTE on cleanup", pubR === "f", `public exec=${pubR}`);
-  const v32 = grant(cleanCn, "app_worker", "reclaim_delivery_snapshots");
-  ok("clean install: frozen V0032 reclaim_delivery_snapshots still present (app_worker-executable)", v32 === "t", `v0032 janitor worker-exec=${v32}`);
+  // V0036 closed the obsolete single-transaction janitor. The body must still EXIST (the frozen S3a
+  // oracles drive it as the database owner), but NO worker pool may EXECUTE it, and a live call under
+  // the app_worker role must be denied 42501 BEFORE the body runs (zero side effects by construction).
+  const v32w = grant(cleanCn, "app_worker", "reclaim_delivery_snapshots");
+  const v32present = psql(cleanCn, `SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='mdm_api' AND p.proname='reclaim_delivery_snapshots';`);
+  const denied = psql(cleanCn, `SET ROLE app_worker; SELECT mdm_api.reclaim_delivery_snapshots(1);`, { expectFail: true });
+  ok("clean install: obsolete reclaim_delivery_snapshots closed (V0036: grant=f, 42501 under app_worker, body present for oracles)",
+    v32w === "f" && v32present === "1" && /permission denied|42501/i.test(denied),
+    `worker-exec=${v32w} (must be f); body present=${v32present}; live app_worker call -> ${denied.split("\n").find((l) => /ERROR/.test(l))?.slice(0, 70)}`);
   // PINNED V0033-era schema invariant (not merely recorded): mdm_delivery holds exactly 14 tables and
   // delivery_snapshot exactly 21 columns. V0034/V0035 add only functions, so ANY new delivery table or
   // snapshot column (e.g. a future ALTER TABLE ADD COLUMN slipping into the bounded-GC surface) reddens
@@ -243,7 +251,18 @@ try {
   // (f) protected newer generations keep READY payload.
   const newerOk = protectedNewer.every((s) => st(upgCn, s.snap) === "READY|6|6|2");
   ok("upgrade: the protected newer generations keep their READY payload", newerOk, `newer gens: ${protectedNewer.map((s) => `${s.gen}=${st(upgCn, s.snap)}`).join(" ")}`);
-  process.stdout.write(`[phase2] populated V0033 -> V0034 -> V0035 upgrade verified\n\n`);
+  // (g) populated V0035 -> V0036: the obsolete janitor is closed on an upgraded (not only clean) database.
+  // A live call under app_worker is denied 42501 BEFORE the body executes: the RECLAIMED count and the
+  // reclaim audit count must be byte-identical across the denied attempt (zero tombstones, zero deletes).
+  apply(upgCn, ALL.find((x) => /^V0036__/.test(x)));
+  const v36w = grant(upgCn, "app_worker", "reclaim_delivery_snapshots");
+  const sideBefore = psql(upgCn, `SELECT (SELECT count(*) FROM mdm_delivery.delivery_snapshot WHERE state='RECLAIMED')||'/'||(SELECT count(*) FROM mdm_audit.audit_event WHERE action='delivery-snapshot.reclaimed');`);
+  const denied36 = psql(upgCn, `SET ROLE app_worker; SELECT mdm_api.reclaim_delivery_snapshots(1);`, { expectFail: true });
+  const sideAfter = psql(upgCn, `SELECT (SELECT count(*) FROM mdm_delivery.delivery_snapshot WHERE state='RECLAIMED')||'/'||(SELECT count(*) FROM mdm_audit.audit_event WHERE action='delivery-snapshot.reclaimed');`);
+  ok("upgrade: populated V0035->V0036 closes the obsolete janitor (grant=f, 42501 under app_worker, zero side effects)",
+    v36w === "f" && /permission denied|42501/i.test(denied36) && sideBefore === sideAfter,
+    `worker-exec=${v36w}; denied -> ${denied36.split("\n").find((l) => /ERROR/.test(l))?.slice(0, 60)}; reclaimed/audit ${sideBefore} -> ${sideAfter} (unchanged)`);
+  process.stdout.write(`[phase2] populated V0033 -> V0034 -> V0035 -> V0036 upgrade verified\n\n`);
 } catch (e) {
   process.stdout.write(`\nFATAL: ${e.message}\n`);
   checks.push({ name: "fatal", pass: false });
