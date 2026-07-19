@@ -70,6 +70,27 @@ final class PresentationProjectionTest {
         assertTrue(projection.searchAttributes().contains("title"), "the title attribute must be searchable");
     }
 
+    // Search-allowlist distinguishing negative: searchAttributes() is exactly the declared searchable
+    // attributes plus the title. A declared attribute that is NOT searchable and NOT the title must be
+    // EXCLUDED. This makes the search allowlist load-bearing: dropping the searchable filter in
+    // PresentationProjection.from (so every attribute becomes searchable) turns this test RED.
+    @Test
+    void searchAttributesExcludeNonSearchableNonTitleAttribute() {
+        var definition = Map.<String, Object>of(
+                "attributes", List.of(
+                        attribute("legalName", "string", true),   // searchable + title
+                        attribute("taxId", "string", true),        // searchable, not title
+                        attribute("memo", "string", false)),       // NOT searchable, NOT title -> must be excluded
+                "presentation", Map.of(
+                        "domainLabel", "Закупки", "singularLabel", "Поставщик", "pluralLabel", "Поставщики",
+                        "titleAttribute", "legalName", "listAttributes", List.of("taxId")));
+        var searchAttributes = PresentationProjection.from(definition).searchAttributes();
+        assertTrue(searchAttributes.contains("legalName"), "the title attribute is searchable");
+        assertTrue(searchAttributes.contains("taxId"), "a declared searchable attribute is searchable");
+        assertFalse(searchAttributes.contains("memo"),
+                "a declared NON-searchable, non-title attribute must NOT be in the search allowlist");
+    }
+
     // A structured (object/array) value must never be dumped as raw JSON into a scalar summary cell.
     @Test
     void structuredValuesCollapseToNullInSummary() {

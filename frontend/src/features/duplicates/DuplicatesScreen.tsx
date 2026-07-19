@@ -111,7 +111,10 @@ function DuplicatesList(
       <Panel>
       <div className="dp-filters">
         <Field label="Тип сущности">
-          <EntityTypeSelect value={filters.entityType} onChange={(value) => setFilters({ ...filters, entityType: value })} includeAny />
+          {/* Cross-type triage queue: the unfiltered load shows candidates of ALL types, so the control
+              must stay «любой» to match it. autoSelect would flip it to the first model while the applied
+              query stays unfiltered — a desync where a default «Найти» empties a non-empty queue. */}
+          <EntityTypeSelect value={filters.entityType} onChange={(value) => setFilters({ ...filters, entityType: value })} includeAny autoSelect={false} />
         </Field>
         <Field label="Статус">
           <select

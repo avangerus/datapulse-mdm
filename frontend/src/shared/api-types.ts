@@ -59,8 +59,6 @@ export type GoldenRecordSummary = Readonly<{
   displayName?: string;
   summaryValues?: readonly EntitySummaryValue[];
   sourceSystems?: string;
-  /** @deprecated Supplier-specific business key; no longer populated by the generic projection. */
-  taxId?: string;
 }>;
 
 export type EntityPage = Readonly<{
