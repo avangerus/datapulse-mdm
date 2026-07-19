@@ -16,7 +16,8 @@ public record EntityModel(
         Map<String, RuleRef> survivorship,
         LifecycleConfig lifecycle,
         List<QualityRule> quality,
-        Map<String, ApprovalPolicy> approvalPolicies
+        Map<String, ApprovalPolicy> approvalPolicies,
+        Presentation presentation
 ) {
     public EntityModel {
         requireText(domain, "domain");
@@ -30,6 +31,8 @@ public record EntityModel(
         Objects.requireNonNull(lifecycle, "lifecycle");
         quality = List.copyOf(quality);
         approvalPolicies = Map.copyOf(approvalPolicies);
+        // presentation is optional: a legacy model published before this contract has none
+        // and receives a generic, non-guessing fallback in the read path.
     }
 
     public ApprovalPolicy approvalPolicy(String policyId) {
@@ -61,12 +64,43 @@ public record EntityModel(
             boolean required,
             Classification classification,
             boolean deprecated,
-            boolean searchable
+            boolean searchable,
+            String label
     ) {
         public AttributeDef {
             requireText(name, "attribute name");
             Objects.requireNonNull(type, "attribute type");
             Objects.requireNonNull(classification, "classification");
+            // label is optional human-readable text; when present it must be plain text (no markup).
+        }
+
+        /** The human-readable label, falling back to the technical name when none is declared. */
+        public String displayLabel() {
+            return label == null || label.isBlank() ? name : label;
+        }
+    }
+
+    /**
+     * Published, human-readable presentation semantics for the entity model. Frozen public
+     * contract: consumers of a published model render domain/singular/plural labels, a title
+     * attribute, and an ordered list projection from here rather than guessing from payload keys.
+     */
+    public record Presentation(
+            String domainLabel,
+            String singularLabel,
+            String pluralLabel,
+            String titleAttribute,
+            List<String> listAttributes
+    ) {
+        public Presentation {
+            requireText(domainLabel, "presentation.domainLabel");
+            requireText(singularLabel, "presentation.singularLabel");
+            requireText(pluralLabel, "presentation.pluralLabel");
+            requireText(titleAttribute, "presentation.titleAttribute");
+            listAttributes = List.copyOf(listAttributes);
+            if (listAttributes.isEmpty()) {
+                throw new IllegalArgumentException("presentation.listAttributes are required");
+            }
         }
     }
 

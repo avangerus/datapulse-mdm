@@ -174,7 +174,17 @@ public class ModelController {
     }
 
     private static ModelSummaryResponse toSummary(ModelReadPort.ModelSummary summary) {
-        return new ModelSummaryResponse(summary.modelId(), summary.latestVersion(), summary.status());
+        var presentation = summary.presentation() == null ? null : new ModelPresentationSummaryResponse(
+                summary.presentation().domainLabel(),
+                summary.presentation().singularLabel(),
+                summary.presentation().pluralLabel());
+        return new ModelSummaryResponse(
+                summary.modelId(),
+                summary.latestVersion(),
+                summary.status(),
+                summary.domain(),
+                summary.entityType(),
+                presentation);
     }
 
     private static ModelVersionSummaryResponse toVersionSummary(ModelReadPort.ModelVersionView view) {
@@ -196,7 +206,18 @@ public class ModelController {
     ) {
     }
 
-    public record ModelSummaryResponse(String modelId, long latestVersion, String status) {
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public record ModelSummaryResponse(
+            String modelId,
+            long latestVersion,
+            String status,
+            String domain,
+            String entityType,
+            ModelPresentationSummaryResponse presentation
+    ) {
+    }
+
+    public record ModelPresentationSummaryResponse(String domainLabel, String singularLabel, String pluralLabel) {
     }
 
     public record ModelDefinitionResponse(String modelId, long version, String status, Map<String, Object> definition) {

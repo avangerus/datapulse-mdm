@@ -11,6 +11,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.stream.Collectors;
 
 public final class JdbcMasterDataReadPort implements MasterDataReadPort {
 
@@ -86,11 +87,29 @@ public final class JdbcMasterDataReadPort implements MasterDataReadPort {
     @Override
     public Page<EntitySummary> listEntities(TenantId tenantId, String entityType, EntityFilter filter, int pageSize, int offset) {
         return db.inTransaction(tenantId, connection -> {
+            // The published model for this entity type is the single source of presentation
+            // semantics: which attribute titles a record, which attributes form the ordered list
+            // projection, and which attributes are searchable. A legacy model (or none) yields an
+            // empty projection and an honest generic fallback -- no supplier-specific field guessing.
+            var projection = loadProjection(connection, entityType);
+
             var conditions = new ArrayList<String>();
             var stringParams = new ArrayList<String>();
             filter.query().ifPresent(query -> {
-                conditions.add("to_tsvector('simple', (payload)::text) @@ plainto_tsquery('simple', ?)");
-                stringParams.add(query);
+                var searchAttributes = projection.searchAttributes();
+                if (searchAttributes.isEmpty()) {
+                    // No model declares searchable/title attributes: fall back to the whole payload
+                    // rather than silently matching nothing.
+                    conditions.add("to_tsvector('simple', (payload)::text) @@ plainto_tsquery('simple', ?)");
+                    stringParams.add(query);
+                } else {
+                    // Search only the declared searchable/title attributes, each bound as a parameter
+                    // (payload ->> ?) so a model-supplied attribute name can never be interpolated.
+                    var fields = searchAttributes.stream().map(name -> "payload->>?").collect(Collectors.joining(", "));
+                    conditions.add("to_tsvector('simple', concat_ws(' ', " + fields + ")) @@ plainto_tsquery('simple', ?)");
+                    stringParams.addAll(searchAttributes);
+                    stringParams.add(query);
+                }
             });
             filter.lifecycleState().ifPresent(state -> {
                 conditions.add("lifecycle_state = ?");
@@ -113,13 +132,13 @@ public final class JdbcMasterDataReadPort implements MasterDataReadPort {
                         + " WHERE " + String.join(" AND ", existsConditions) + ")");
             }
             var where = conditions.isEmpty() ? "" : "WHERE " + String.join(" AND ", conditions);
-            // taxId and the active source systems are projected here (from the golden payload and the
-            // entity's non-removed memberships) so the master-records list can show the business key
-            // (ИНН) and originating systems without an N+1 fetch. Both stay tenant-scoped: the whole
-            // statement runs inside db.inTransaction(tenantId, ...) with row-level security enforced.
+            // The full golden payload and the entity's active source systems are projected here so
+            // the list can render a model-driven title + ordered summary without an N+1 fetch. Both
+            // stay tenant-scoped: the whole statement runs inside db.inTransaction(tenantId, ...) with
+            // row-level security enforced. Human-readable values are derived in Java from the declared
+            // attribute allowlist, not from any hard-coded business field.
             var sql = """
                     SELECT latest.*,
-                           latest.payload->>'taxId' AS tax_id,
                            (SELECT string_agg(s.source_system, ', ' ORDER BY s.source_system)
                               FROM (SELECT DISTINCT sr.source_system
                                       FROM mdm_data.entity_membership em
@@ -127,8 +146,7 @@ public final class JdbcMasterDataReadPort implements MasterDataReadPort {
                                      WHERE em.master_entity_id = latest.master_entity_id AND em.removed_at IS NULL) s) AS source_systems
                       FROM (
                       SELECT DISTINCT ON (g.master_entity_id)
-                             g.master_entity_id, g.version, g.lifecycle_state, g.quality_score, g.calculated_at, g.payload,
-                             coalesce(g.payload->>'legalName', g.payload->>'name', g.payload->>'fullName') AS display_name
+                             g.master_entity_id, g.version, g.lifecycle_state, g.quality_score, g.calculated_at, g.payload
                         FROM mdm_data.golden_record_version g
                         JOIN mdm_data.master_entity m ON m.tenant_id = g.tenant_id AND m.id = g.master_entity_id
                        WHERE m.entity_type = ?
@@ -146,6 +164,7 @@ public final class JdbcMasterDataReadPort implements MasterDataReadPort {
                 try (var resultSet = statement.executeQuery()) {
                     var rows = new ArrayList<EntitySummary>();
                     while (resultSet.next()) {
+                        var payload = JsonCodec.parseObject(resultSet.getString("payload"));
                         rows.add(new EntitySummary(
                                 resultSet.getObject("master_entity_id", UUID.class),
                                 entityType,
@@ -153,8 +172,8 @@ public final class JdbcMasterDataReadPort implements MasterDataReadPort {
                                 resultSet.getString("lifecycle_state"),
                                 resultSet.getBigDecimal("quality_score"),
                                 resultSet.getObject("calculated_at", OffsetDateTime.class).toInstant(),
-                                resultSet.getString("display_name"),
-                                resultSet.getString("tax_id"),
+                                projection.displayName(payload),
+                                projection.summaryValues(payload),
                                 resultSet.getString("source_systems")
                         ));
                     }
@@ -162,6 +181,25 @@ public final class JdbcMasterDataReadPort implements MasterDataReadPort {
                 }
             }
         });
+    }
+
+    // Load the presentation-driven projection for an entity type from its latest published model.
+    // Runs inside the caller's tenant transaction (row-level security scopes model_version).
+    private static PresentationProjection loadProjection(Connection connection, String entityType) throws SQLException {
+        var sql = """
+                SELECT definition
+                  FROM mdm_control.model_version
+                 WHERE status = 'published' AND definition->>'entityType' = ?
+                 ORDER BY version DESC
+                 LIMIT 1
+                """;
+        try (var statement = connection.prepareStatement(sql)) {
+            statement.setString(1, entityType);
+            try (var resultSet = statement.executeQuery()) {
+                if (!resultSet.next()) return PresentationProjection.EMPTY;
+                return PresentationProjection.from(JsonCodec.parseObject(resultSet.getString("definition")));
+            }
+        }
     }
 
     @Override

@@ -24,8 +24,21 @@
           "required": { "type": "boolean" },
           "classification": { "enum": ["public", "internal", "confidential", "restricted"] },
           "deprecated": { "type": "boolean", "default": false },
-          "searchable": { "type": "boolean", "default": false }
+          "searchable": { "type": "boolean", "default": false },
+          "label": { "$ref": "#/$defs/label" }
         }
+      }
+    },
+    "presentation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["domainLabel", "singularLabel", "pluralLabel", "titleAttribute", "listAttributes"],
+      "properties": {
+        "domainLabel": { "$ref": "#/$defs/label" },
+        "singularLabel": { "$ref": "#/$defs/label" },
+        "pluralLabel": { "$ref": "#/$defs/label" },
+        "titleAttribute": { "$ref": "#/$defs/id" },
+        "listAttributes": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "$ref": "#/$defs/id" } }
       }
     },
     "matching": {
@@ -103,6 +116,7 @@
   },
   "$defs": {
     "id": { "type": "string", "pattern": "^[a-z][a-zA-Z0-9-]{1,62}$" },
+    "label": { "type": "string", "minLength": 1, "maxLength": 120, "pattern": "^[^<>]+$" },
     "versionedRule": {
       "type": "object", "additionalProperties": false, "required": ["id", "version", "kind"],
       "properties": { "id": { "$ref": "#/$defs/id" }, "version": { "type": "integer", "minimum": 1 }, "kind": { "$ref": "#/$defs/id" }, "weight": { "type": "number" } }

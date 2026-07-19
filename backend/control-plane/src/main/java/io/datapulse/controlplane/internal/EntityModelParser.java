@@ -27,6 +27,7 @@ public final class EntityModelParser {
         var lifecycle = parseLifecycle(object(definition, "lifecycle"));
         var quality = parseQuality(definition.get("quality"));
         var approvalPolicies = parseApprovalPolicies(definition.get("approvalPolicies"));
+        var presentation = parsePresentation(definition.get("presentation"));
         try {
             return new EntityModel(
                     text(definition, "domain"),
@@ -37,10 +38,31 @@ public final class EntityModelParser {
                     survivorship,
                     lifecycle,
                     quality,
-                    approvalPolicies
+                    approvalPolicies,
+                    presentation
             );
         } catch (IllegalArgumentException exception) {
             throw new ModelFormatException("/", exception.getMessage());
+        }
+    }
+
+    private static EntityModel.Presentation parsePresentation(Object section) {
+        if (section == null) return null;
+        var presentation = asObject(section, "/presentation");
+        var listAttributes = new ArrayList<String>();
+        for (var name : asList(required(presentation, "listAttributes"), "/presentation/listAttributes")) {
+            listAttributes.add(asText(name, "/presentation/listAttributes"));
+        }
+        try {
+            return new EntityModel.Presentation(
+                    label(presentation, "domainLabel", "/presentation/domainLabel"),
+                    label(presentation, "singularLabel", "/presentation/singularLabel"),
+                    label(presentation, "pluralLabel", "/presentation/pluralLabel"),
+                    asText(required(presentation, "titleAttribute"), "/presentation/titleAttribute"),
+                    listAttributes
+            );
+        } catch (IllegalArgumentException exception) {
+            throw new ModelFormatException("/presentation", exception.getMessage());
         }
     }
 
@@ -101,7 +123,8 @@ public final class EntityModelParser {
                     bool(attribute, "required", false),
                     enumValue(EntityModel.Classification.class, text(attribute, "classification"), "/attributes/classification"),
                     bool(attribute, "deprecated", false),
-                    bool(attribute, "searchable", false)
+                    bool(attribute, "searchable", false),
+                    attribute.get("label") == null ? null : label(attribute, "label", "/attributes/label")
             ));
         }
         return attributes;
@@ -203,6 +226,19 @@ public final class EntityModelParser {
 
     private static String text(Map<String, Object> parent, String key) {
         return asText(required(parent, key), "/" + key);
+    }
+
+    // A presentation label is plain, human-readable text only: markup characters are rejected so a
+    // published label can never carry HTML into a consumer's rendering surface.
+    private static String label(Map<String, Object> parent, String key, String path) {
+        var value = asText(required(parent, key), path);
+        if (value.length() > 120) {
+            throw new ModelFormatException(path, "label must not exceed 120 characters");
+        }
+        if (value.indexOf('<') >= 0 || value.indexOf('>') >= 0) {
+            throw new ModelFormatException(path, "label must be plain text without markup");
+        }
+        return value;
     }
 
     private static long integer(Map<String, Object> parent, String key) {

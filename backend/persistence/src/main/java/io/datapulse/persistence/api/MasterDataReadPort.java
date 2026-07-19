@@ -72,9 +72,20 @@ public interface MasterDataReadPort {
             BigDecimal qualityScore,
             Instant updatedAt,
             String displayName,
-            String taxId,
+            List<SummaryValue> summaryValues,
             String sourceSystems
     ) {
+        public EntitySummary {
+            summaryValues = List.copyOf(summaryValues);
+        }
+    }
+
+    /**
+     * One column of the generic list projection: a declared list attribute, its human-readable
+     * label from the published model, and the record's value (null when the payload has none).
+     * The projection is an allowlist — only attributes named in the model's presentation appear.
+     */
+    record SummaryValue(String attribute, String label, String value) {
     }
 
     record VersionSummary(

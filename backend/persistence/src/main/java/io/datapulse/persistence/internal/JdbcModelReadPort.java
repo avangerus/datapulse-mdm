@@ -21,7 +21,7 @@ public final class JdbcModelReadPort implements ModelReadPort {
     public List<ModelSummary> listModels(TenantId tenantId, int pageSize, int offset) {
         return db.inTransaction(tenantId, connection -> {
             var sql = """
-                    SELECT DISTINCT ON (model_id) model_id, version, status
+                    SELECT DISTINCT ON (model_id) model_id, version, status, definition
                       FROM mdm_control.model_version
                      ORDER BY model_id, version DESC
                      LIMIT ? OFFSET ?
@@ -32,7 +32,15 @@ public final class JdbcModelReadPort implements ModelReadPort {
                 try (var resultSet = statement.executeQuery()) {
                     var result = new ArrayList<ModelSummary>();
                     while (resultSet.next()) {
-                        result.add(new ModelSummary(resultSet.getString("model_id"), resultSet.getLong("version"), resultSet.getString("status")));
+                        var definition = JsonCodec.parseObject(resultSet.getString("definition"));
+                        result.add(new ModelSummary(
+                                resultSet.getString("model_id"),
+                                resultSet.getLong("version"),
+                                resultSet.getString("status"),
+                                asString(definition.get("domain")),
+                                asString(definition.get("entityType")),
+                                presentationSummary(definition.get("presentation"))
+                        ));
                     }
                     return result;
                 }
@@ -83,6 +91,23 @@ public final class JdbcModelReadPort implements ModelReadPort {
                 }
             }
         });
+    }
+
+    private static String asString(Object value) {
+        return value instanceof String text ? text : null;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static PresentationSummary presentationSummary(Object section) {
+        if (!(section instanceof java.util.Map<?, ?> map)) return null;
+        var presentation = (java.util.Map<String, Object>) map;
+        var domainLabel = asString(presentation.get("domainLabel"));
+        if (domainLabel == null) return null;
+        return new PresentationSummary(
+                domainLabel,
+                asString(presentation.get("singularLabel")),
+                asString(presentation.get("pluralLabel"))
+        );
     }
 
     private static ModelVersionView readVersion(ResultSet resultSet, String modelId) throws SQLException {

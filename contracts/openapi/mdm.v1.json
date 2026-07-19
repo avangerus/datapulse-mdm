@@ -1059,7 +1059,7 @@
           { "name": "modelId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Identifier" } }
         ],
         "responses": {
-          "200": { "description": "Published model definition", "content": { "application/json": { "schema": { "type": "object" } } } },
+          "200": { "description": "Published model definition", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PublishedModel" } } } },
           "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
         }
       }
@@ -1482,7 +1482,19 @@
           "lifecycleState": { "$ref": "#/components/schemas/Identifier" },
           "qualityScore": { "type": "number", "minimum": 0, "maximum": 1 },
           "updatedAt": { "type": "string", "format": "date-time" },
-          "displayName": { "type": "string" }
+          "displayName": { "type": "string" },
+          "summaryValues": { "type": "array", "items": { "$ref": "#/components/schemas/EntitySummaryValue" } },
+          "sourceSystems": { "type": "string" }
+        }
+      },
+      "EntitySummaryValue": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["attribute", "label"],
+        "properties": {
+          "attribute": { "$ref": "#/components/schemas/Identifier" },
+          "label": { "type": "string" },
+          "value": { "type": "string" }
         }
       },
       "EntityPage": {
@@ -1715,7 +1727,67 @@
           "domain": { "$ref": "#/components/schemas/Identifier" },
           "entityType": { "$ref": "#/components/schemas/Identifier" },
           "latestVersion": { "type": "integer", "minimum": 1 },
-          "status": { "enum": ["draft", "published"] }
+          "status": { "enum": ["draft", "published", "deprecated"] },
+          "presentation": { "$ref": "#/components/schemas/ModelPresentationSummary" }
+        }
+      },
+      "ModelPresentationSummary": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["domainLabel", "singularLabel", "pluralLabel"],
+        "properties": {
+          "domainLabel": { "type": "string" },
+          "singularLabel": { "type": "string" },
+          "pluralLabel": { "type": "string" }
+        }
+      },
+      "PublishedModel": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["modelId", "version", "status", "definition"],
+        "properties": {
+          "modelId": { "$ref": "#/components/schemas/Identifier" },
+          "version": { "type": "integer", "minimum": 1 },
+          "status": { "enum": ["draft", "published", "deprecated"] },
+          "definition": { "$ref": "#/components/schemas/PublishedEntityModel" }
+        }
+      },
+      "PublishedEntityModel": {
+        "type": "object",
+        "description": "The published entity model. Presentation and identity fields are typed; matching, survivorship, lifecycle, quality and approval sections pass through as declared in contracts/config/entity-model.schema.json.",
+        "required": ["apiVersion", "domain", "entityType", "version", "attributes"],
+        "properties": {
+          "apiVersion": { "const": "datapulse.io/v1" },
+          "domain": { "$ref": "#/components/schemas/Identifier" },
+          "entityType": { "$ref": "#/components/schemas/Identifier" },
+          "version": { "type": "integer", "minimum": 1 },
+          "attributes": { "type": "array", "items": { "$ref": "#/components/schemas/PublishedAttribute" } },
+          "presentation": { "$ref": "#/components/schemas/ModelPresentation" }
+        }
+      },
+      "PublishedAttribute": {
+        "type": "object",
+        "required": ["name", "type", "required", "classification"],
+        "properties": {
+          "name": { "$ref": "#/components/schemas/Identifier" },
+          "type": { "enum": ["string", "integer", "decimal", "boolean", "date", "instant", "object", "collection", "reference"] },
+          "required": { "type": "boolean" },
+          "classification": { "enum": ["public", "internal", "confidential", "restricted"] },
+          "deprecated": { "type": "boolean" },
+          "searchable": { "type": "boolean" },
+          "label": { "type": "string" }
+        }
+      },
+      "ModelPresentation": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["domainLabel", "singularLabel", "pluralLabel", "titleAttribute", "listAttributes"],
+        "properties": {
+          "domainLabel": { "type": "string" },
+          "singularLabel": { "type": "string" },
+          "pluralLabel": { "type": "string" },
+          "titleAttribute": { "$ref": "#/components/schemas/Identifier" },
+          "listAttributes": { "type": "array", "minItems": 1, "items": { "$ref": "#/components/schemas/Identifier" } }
         }
       },
       "ModelPage": {

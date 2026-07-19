@@ -14,7 +14,18 @@ public interface ModelReadPort {
 
     Optional<ModelVersionView> latestPublished(TenantId tenantId, String modelId);
 
-    record ModelSummary(String modelId, long latestVersion, String status) {
+    record ModelSummary(
+            String modelId,
+            long latestVersion,
+            String status,
+            String domain,
+            String entityType,
+            PresentationSummary presentation
+    ) {
+    }
+
+    /** The human-readable domain/singular/plural labels of a published model, for list rendering. */
+    record PresentationSummary(String domainLabel, String singularLabel, String pluralLabel) {
     }
 
     record ModelVersionView(

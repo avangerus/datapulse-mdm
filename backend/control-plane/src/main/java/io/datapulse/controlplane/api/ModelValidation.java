@@ -1,9 +1,11 @@
 package io.datapulse.controlplane.api;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 public final class ModelValidation {
 
@@ -33,7 +35,41 @@ public final class ModelValidation {
         checkSurvivorship(model, issues);
         checkLifecycle(model, issues);
         checkApprovalPolicies(model, issues);
+        checkPresentation(model, issues);
         return List.copyOf(issues);
+    }
+
+    // Attribute types that can stand in as a human-readable record title. A title must render as a
+    // single scalar token; booleans and structured types (object/collection/reference) are rejected.
+    private static final Set<EntityModel.AttributeType> TITLE_TYPES = Set.of(
+            EntityModel.AttributeType.STRING,
+            EntityModel.AttributeType.INTEGER,
+            EntityModel.AttributeType.DECIMAL,
+            EntityModel.AttributeType.DATE,
+            EntityModel.AttributeType.INSTANT
+    );
+
+    private static void checkPresentation(EntityModel model, List<Issue> issues) {
+        var presentation = model.presentation();
+        if (presentation == null) {
+            return; // a legacy model without presentation is valid and gets a generic fallback
+        }
+        var titleAttribute = presentation.titleAttribute();
+        if (!model.hasAttribute(titleAttribute)) {
+            issues.add(new Issue("/presentation/titleAttribute", "unknown attribute: " + titleAttribute));
+        } else if (!TITLE_TYPES.contains(model.attribute(titleAttribute).type())) {
+            issues.add(new Issue("/presentation/titleAttribute",
+                    "title attribute must be a displayable scalar (string, integer, decimal, date, instant): " + titleAttribute));
+        }
+        var seen = new HashSet<String>();
+        for (var name : presentation.listAttributes()) {
+            if (!model.hasAttribute(name)) {
+                issues.add(new Issue("/presentation/listAttributes", "unknown attribute: " + name));
+            }
+            if (!seen.add(name)) {
+                issues.add(new Issue("/presentation/listAttributes", "duplicate attribute: " + name));
+            }
+        }
     }
 
     public static String featureAttribute(EntityModel model, String featureId) {

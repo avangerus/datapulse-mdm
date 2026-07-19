@@ -43,6 +43,12 @@ export type GoldenRecord = Readonly<{
   provenance: readonly AttributeProvenance[];
 }>;
 
+export type EntitySummaryValue = Readonly<{
+  attribute: string;
+  label: string;
+  value?: string;
+}>;
+
 export type GoldenRecordSummary = Readonly<{
   entityId: Uuid;
   entityType: string;
@@ -51,8 +57,10 @@ export type GoldenRecordSummary = Readonly<{
   qualityScore: number;
   updatedAt: string;
   displayName?: string;
-  taxId?: string;
+  summaryValues?: readonly EntitySummaryValue[];
   sourceSystems?: string;
+  /** @deprecated Supplier-specific business key; no longer populated by the generic projection. */
+  taxId?: string;
 }>;
 
 export type EntityPage = Readonly<{
@@ -187,17 +195,59 @@ export type IngestionBatch = Readonly<{
   closedAt?: string;
 }>;
 
+export type ModelPresentationSummary = Readonly<{
+  domainLabel: string;
+  singularLabel: string;
+  pluralLabel: string;
+}>;
+
 export type ModelSummary = Readonly<{
   modelId: string;
   domain?: string;
   entityType?: string;
   latestVersion: number;
-  status: "draft" | "published";
+  status: "draft" | "published" | "deprecated";
+  presentation?: ModelPresentationSummary;
 }>;
 
 export type ModelPage = Readonly<{
   items: readonly ModelSummary[];
   nextPageToken?: string;
+}>;
+
+export type ModelPresentation = Readonly<{
+  domainLabel: string;
+  singularLabel: string;
+  pluralLabel: string;
+  titleAttribute: string;
+  listAttributes: readonly string[];
+}>;
+
+export type PublishedAttribute = Readonly<{
+  name: string;
+  type: "string" | "integer" | "decimal" | "boolean" | "date" | "instant" | "object" | "collection" | "reference";
+  required: boolean;
+  classification: "public" | "internal" | "confidential" | "restricted";
+  deprecated?: boolean;
+  searchable?: boolean;
+  label?: string;
+}>;
+
+export type PublishedEntityModel = Readonly<{
+  apiVersion: "datapulse.io/v1";
+  domain: string;
+  entityType: string;
+  version: number;
+  attributes: readonly PublishedAttribute[];
+  presentation?: ModelPresentation;
+}> &
+  Readonly<Record<string, unknown>>;
+
+export type PublishedModel = Readonly<{
+  modelId: string;
+  version: number;
+  status: "draft" | "published" | "deprecated";
+  definition: PublishedEntityModel;
 }>;
 
 export type QualityIssueSeverity = "info" | "warning" | "error" | "critical";
