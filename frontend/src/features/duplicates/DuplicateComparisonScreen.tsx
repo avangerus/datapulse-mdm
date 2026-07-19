@@ -3,7 +3,8 @@ import { invoke } from "../../platform/http";
 import { readContext } from "../../platform/session";
 import type { MatchCase, MatchExplanation, SourceRecordPreview } from "../../shared/api-types";
 import { useApiQuery } from "../../shared/use-api";
-import { attributeLabel, entityTypeLabel, label } from "../../shared/i18n";
+import { label } from "../../shared/i18n";
+import { useEntityPresentation } from "../../shared/model-presentation";
 import { Badge, EmptyState, Panel, QueryView, TechnicalDetails, statusTone } from "../../shared/ui/primitives";
 import { formatDateTime, formatScore } from "../../shared/format";
 import { ComparisonMatrix } from "./ComparisonMatrix";
@@ -36,9 +37,13 @@ function featureAttribute(ruleId: string): string {
 
 type Reason = Readonly<{ text: string; tone: "ok" | "warn" | "danger" }>;
 
-// Turn matcher explanations into plain-language reasons: «ИНН совпадает», «Название похоже на 91%»,
-// «Адреса различаются». No feature ids, weights or fractional scores here — those go to the technical block.
-function naturalReasons(explanations: readonly MatchExplanation[]): readonly Reason[] {
+// Turn matcher explanations into plain-language reasons («<attribute label> совпадает / похоже на 91% /
+// различается») using the MODEL's attribute labels. No feature ids, weights or fractional scores here —
+// those go to the technical block.
+function naturalReasons(
+  explanations: readonly MatchExplanation[],
+  attributeLabel: (name: string) => string,
+): readonly Reason[] {
   return explanations.map((explanation) => {
     const attribute = attributeLabel(featureAttribute(explanation.ruleId));
     switch (explanation.feature) {
@@ -59,7 +64,11 @@ function naturalReasons(explanations: readonly MatchExplanation[]): readonly Rea
 }
 
 // Business attributes that differ between the two records — «что именно изменится / будет выбрано».
-function differingAttributes(left: SourceRecordPreview, right: SourceRecordPreview): readonly string[] {
+function differingAttributes(
+  left: SourceRecordPreview,
+  right: SourceRecordPreview,
+  attributeLabel: (name: string) => string,
+): readonly string[] {
   const keys = new Set<string>([...Object.keys(left.payload), ...Object.keys(right.payload)]);
   const result: string[] = [];
   for (const key of keys) {
@@ -89,16 +98,26 @@ function DuplicateComparisonScreenBody(props: BodyProps) {
       </div>
 
       <QueryView state={query.state}>
-        {(matchCase) => {
-          const reasons = naturalReasons(matchCase.explanations);
-          const differing = differingAttributes(matchCase.left, matchCase.right);
-          return (
-            <>
+        {(matchCase) => <MatchCaseView matchCase={matchCase} matchCaseId={props.matchCaseId} onDone={query.reload} />}
+      </QueryView>
+    </div>
+  );
+}
+
+// Ready-state body as its own component so the model presentation hook (labels for the matched
+// entity type) can load once the match case is known.
+function MatchCaseView(props: Readonly<{ matchCase: MatchCase; matchCaseId: string; onDone: () => void }>) {
+  const matchCase = props.matchCase;
+  const presentation = useEntityPresentation(matchCase.entityType);
+  const reasons = naturalReasons(matchCase.explanations, presentation.attributeLabel);
+  const differing = differingAttributes(matchCase.left, matchCase.right, presentation.attributeLabel);
+  return (
+    <>
               <Panel title="Дело о дубликате">
                 <div className="dp-meta">
                   <Badge tone={statusTone(matchCase.status)}>{label("matchCaseStatus", matchCase.status)}</Badge>{" "}
                   <Badge tone={statusTone(matchCase.decision)}>{label("matchDecision", matchCase.decision)}</Badge>{" "}
-                  Тип: {entityTypeLabel(matchCase.entityType)} · Создано: {formatDateTime(matchCase.createdAt)}
+                  Тип: {presentation.singular} · Создано: {formatDateTime(matchCase.createdAt)}
                 </div>
                 <TechnicalDetails
                   entries={[
@@ -126,7 +145,11 @@ function DuplicateComparisonScreenBody(props: BodyProps) {
               </Panel>
 
               <Panel title="Сравнение записей">
-                <ComparisonMatrix left={matchCase.left} right={matchCase.right} />
+                <ComparisonMatrix
+                  left={matchCase.left}
+                  right={matchCase.right}
+                  attributeLabel={presentation.attributeLabel}
+                />
               </Panel>
 
               <Panel title="Если объединить">
@@ -151,12 +174,8 @@ function DuplicateComparisonScreenBody(props: BodyProps) {
               </Panel>
 
               {matchCase.status === "open" ? (
-                <MatchActions matchCaseId={props.matchCaseId} onDone={query.reload} />
+                <MatchActions matchCaseId={props.matchCaseId} onDone={props.onDone} />
               ) : null}
-            </>
-          );
-        }}
-      </QueryView>
-    </div>
+    </>
   );
 }

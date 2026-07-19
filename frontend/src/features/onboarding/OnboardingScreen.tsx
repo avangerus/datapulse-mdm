@@ -13,7 +13,7 @@ import type {
   SourceSystemPage,
 } from "../../shared/api-types";
 import { useApiQuery } from "../../shared/use-api";
-import { attributeLabel, entityTypeLabel } from "../../shared/i18n";
+import { useModelCatalog } from "../../shared/model-presentation";
 import { Badge, EmptyState, Field, Panel, QueryView } from "../../shared/ui/primitives";
 import { EntityTypeSelect } from "../../shared/ui/selectors";
 import { checksumOf } from "../../shared/checksum";
@@ -23,8 +23,8 @@ import {
   EXTERNAL_ID_LABEL,
   EXTERNAL_ID_TARGET,
   buildRecord,
+  modelAttributeLabel,
   modelAttributes,
-  targetLabel,
   validateMapping,
   type ModelAttribute,
 } from "./mapping";
@@ -536,11 +536,12 @@ function MappingStep(props: Readonly<{
   onActivate: () => void;
 }>) {
   const { state } = props;
+  const catalog = useModelCatalog();
   const [confirmWarnings, setConfirmWarnings] = useState(false);
   const validation = validateMapping(state.rows, state.attributes);
   const targetOptions = [
     { value: EXTERNAL_ID_TARGET, label: EXTERNAL_ID_LABEL },
-    ...state.attributes.map((attribute) => ({ value: attribute.name, label: attributeLabel(attribute.name) })),
+    ...state.attributes.map((attribute) => ({ value: attribute.name, label: modelAttributeLabel(state.attributes, attribute.name) })),
   ];
   const sampleValues = state.parsed !== undefined && state.parsed.rows[0] !== undefined
     ? rowValues(state.parsed.columns, state.parsed.rows[0])
@@ -550,7 +551,7 @@ function MappingStep(props: Readonly<{
 
   return (
     <div>
-      <p className="dp-field-hint">Свяжите колонки источника с атрибутами модели «{entityTypeLabel(state.targetType)}». Выберите одну колонку как «Внешний ID».</p>
+      <p className="dp-field-hint">Свяжите колонки источника с атрибутами модели «{catalog.typeLabel(state.targetType)}». Выберите одну колонку как «Внешний ID».</p>
       <div className="dp-table-scroll">
         <table className="dp-table">
           <thead>
@@ -648,7 +649,7 @@ function DryRun(props: Readonly<{ state: WizardState }>) {
                 <tr key={index}>
                   <td>{index + 1}</td>
                   <td>{record.externalId || "—"}</td>
-                  <td>{record.fieldErrors.length > 0 ? record.fieldErrors.map((fieldError) => `${fieldError.field}: ${fieldError.message}`).join("; ") : Object.entries(record.payload).map(([key, value]) => `${attributeLabel(key)}=${String(value)}`).join(", ")}</td>
+                  <td>{record.fieldErrors.length > 0 ? record.fieldErrors.map((fieldError) => `${fieldError.field}: ${fieldError.message}`).join("; ") : Object.entries(record.payload).map(([key, value]) => `${modelAttributeLabel(state.attributes, key)}=${String(value)}`).join(", ")}</td>
                   <td><Badge tone={record.status === "ready" ? "ok" : record.status === "warning" ? "warn" : "danger"}>{record.status === "ready" ? "готово" : record.status === "warning" ? "предупреждение" : "отклонено"}</Badge></td>
                 </tr>
               ))}

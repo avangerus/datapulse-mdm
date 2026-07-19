@@ -5,13 +5,14 @@ import type { AcceptedCommand, ChangeOperation } from "../../shared/api-types";
 import { useApiMutation } from "../../shared/use-api";
 import { Field, MutationStatus, Panel, ReasonField } from "../../shared/ui/primitives";
 import { SchemaField, inferFieldType } from "../../shared/ui/SchemaField";
-import { attributeLabel } from "../../shared/i18n";
 import { formatValue } from "../../shared/format";
 
 export type ChangeRequestFormProps = Readonly<{
   entityId: string;
   baseVersion: number;
   payload: Record<string, unknown>;
+  /** Model-driven attribute label (S1 presentation contract), passed by the owning screen. */
+  attributeLabel: (pathOrName: string) => string;
   onCreated: () => void;
 }>;
 
@@ -89,7 +90,7 @@ export function ChangeRequestForm(props: ChangeRequestFormProps) {
                 <select value={row.attribute} onChange={(event) => updateRow(row.id, { attribute: event.target.value })}>
                   {attributes.map((attribute) => (
                     <option key={attribute} value={attribute}>
-                      {attributeLabel(attribute)}
+                      {props.attributeLabel(attribute)}
                     </option>
                   ))}
                 </select>
@@ -101,7 +102,7 @@ export function ChangeRequestForm(props: ChangeRequestFormProps) {
                 <SchemaField
                   type={inferFieldType(current)}
                   value={row.newValue}
-                  ariaLabel={`Новое значение для «${attributeLabel(row.attribute)}»`}
+                  ariaLabel={`Новое значение для «${props.attributeLabel(row.attribute)}»`}
                   onChange={(value) => updateRow(row.id, { newValue: value })}
                 />
               </Field>

@@ -3,7 +3,7 @@ import { invoke } from "../../platform/http";
 import { mutationContext, readContext } from "../../platform/session";
 import type { AcceptedCommand, QualityIssueStatus, QualityIssuePage } from "../../shared/api-types";
 import { useApiMutation, useApiQuery } from "../../shared/use-api";
-import { attributeLabel, label } from "../../shared/i18n";
+import { label } from "../../shared/i18n";
 import {
   Badge,
   EmptyState,
@@ -20,6 +20,8 @@ import { formatDateTime, formatValue } from "../../shared/format";
 export type QualityPanelProps = Readonly<{
   entityType: string;
   entityId: string;
+  /** Model-driven attribute label (S1 presentation contract), passed by the owning screen. */
+  attributeLabel: (pathOrName: string) => string;
   onChanged?: () => void;
 }>;
 
@@ -141,7 +143,7 @@ export function QualityPanel(props: QualityPanelProps) {
                       const isPending = pending?.issueId === item.issueId;
                       return (
                         <tr key={item.issueId}>
-                          <td>{item.attributePath === undefined ? "—" : attributeLabel(item.attributePath)}</td>
+                          <td>{item.attributePath === undefined ? "—" : props.attributeLabel(item.attributePath)}</td>
                           <td>
                             <Badge tone={severityTone(item.severity)}>{label("severity", item.severity)}</Badge>
                           </td>

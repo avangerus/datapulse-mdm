@@ -123,47 +123,10 @@ export function right(scope: string): string {
   return RIGHTS[scope] ?? scope;
 }
 
-// ---- Unified code -> business-name dictionaries (single source of truth) --------------------------
-// Никаких точечных замен по компонентам: имена атрибутов, правила отбора, типы объектов и достоверность
-// переводятся здесь. Сырые коды (attribute path, rule id, тип) остаются в «Технических сведениях».
-
-const ENTITY_TYPES: Record<string, string> = {
-  supplier: "Поставщик",
-};
-
-// Localized business name for an entity type; falls back to the raw code only for unknown types.
-export function entityTypeLabel(code: string): string {
-  return ENTITY_TYPES[code] ?? code;
-}
-
-const ATTRIBUTES: Record<string, string> = {
-  legalName: "Юридическое наименование",
-  name: "Наименование",
-  fullName: "Полное имя",
-  taxId: "ИНН",
-  registrationNumber: "Регистрационный номер",
-  kpp: "КПП",
-  ogrn: "ОГРН",
-  address: "Адрес",
-  legalAddress: "Юридический адрес",
-  postalAddress: "Почтовый адрес",
-  phone: "Телефон",
-  email: "Электронная почта",
-  website: "Сайт",
-  riskCategory: "Категория риска",
-  status: "Статус",
-  category: "Категория",
-};
-
-// A raw attribute name or JSON-pointer path ("/legalName") -> human business name. Unknown codes are
-// humanised (camelCase -> «Camel case») rather than shown as a raw path.
-export function attributeLabel(pathOrName: string): string {
-  const name = pathOrName.startsWith("/") ? pathOrName.slice(1) : pathOrName;
-  const known = ATTRIBUTES[name];
-  if (known !== undefined) return known;
-  const spaced = name.replace(/([a-z0-9])([A-Z])/gu, "$1 $2").replace(/[_-]+/gu, " ").trim();
-  return spaced.charAt(0).toUpperCase() + spaced.slice(1);
-}
+// ---- System-code dictionaries only ----------------------------------------------------------------
+// Модельные типы и атрибуты сюда НЕ входят: их человекочитаемые имена — часть опубликованной модели
+// (S1 presentation-контракт) и берутся из shared/model-presentation.ts. Здесь остаются только
+// системные enum/status/error-коды, не зависящие от предметной модели.
 
 // Human explanation of how a Golden value was chosen — from the survivorship rule id or a manual/CR
 // origin — WITHOUT leaking the raw rule id (that stays in «Технические сведения»).

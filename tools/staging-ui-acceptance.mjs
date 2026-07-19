@@ -60,16 +60,30 @@ const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
 async function ensureModel(tok) {
   const list = await api(tok, "GET", "/models");
   const existing = (list.body?.items ?? []).find((m) => m.modelId === "supplier");
-  if (existing && existing.status === "published") return;
+  if (existing && existing.status === "published") {
+    // S2: the UI is model-driven, so the published supplier model must carry presentation semantics
+    // (S1 contract). A legacy published version without presentation gets a new labeled version.
+    const current = await api(tok, "GET", "/models/supplier");
+    if (current.status === 200 && current.body?.definition?.presentation !== undefined) return;
+  }
   // Matching tuned so two records that share a taxId but differ in legalName land in the REVIEW band
   // (taxIdExact 70 + legalNameSimilarity 30, autoMatchAt 100) — a real duplicate to compare, not an
   // auto-merge. taxIdFormat pattern yields a real open quality issue on a malformed ИНН.
+  // Presentation + attribute labels are part of the published model (S1): the S2 UI derives the
+  // domain grouping, column headers and search hint from here — nothing is hard-coded client-side.
   const definition = {
     apiVersion: "datapulse.io/v1", domain: "procurement", entityType: "supplier", version: 1,
     attributes: [
-      { name: "legalName", type: "string", required: true, classification: "internal", searchable: true },
-      { name: "taxId", type: "string", required: true, classification: "confidential", searchable: true },
+      { name: "legalName", type: "string", required: true, classification: "internal", searchable: true, label: "Юридическое наименование" },
+      { name: "taxId", type: "string", required: true, classification: "confidential", searchable: true, label: "ИНН" },
     ],
+    presentation: {
+      domainLabel: "Закупки",
+      singularLabel: "Поставщик",
+      pluralLabel: "Поставщики",
+      titleAttribute: "legalName",
+      listAttributes: ["taxId"],
+    },
     matching: {
       blockingKeys: [["taxId"]],
       features: [
@@ -90,14 +104,23 @@ async function ensureModel(tok) {
     approvalPolicies: { supplierPublication: { requiredRoles: ["data_steward"], minApprovals: 1 } },
     lifecycle: { initialState: "draft", states: ["draft", "published"], transitions: [{ event: "publish", from: "draft", to: "published", guards: ["noCriticalIssues", "reasonRequired", "validationPassed"], approvalPolicy: "supplierPublication" }] },
   };
-  if (existing === undefined) {
-    const created = await api(tok, "POST", "/models", { modelId: "supplier", definition });
-    if (created.status !== 202) throw new Error(`prerequisite model create -> ${created.status}`);
-  }
-  const latest = await api(tok, "GET", "/models");
-  const base = (latest.body?.items ?? []).find((m) => m.modelId === "supplier")?.latestVersion ?? 1;
-  const pub = await api(tok, "POST", "/models/supplier/publish", { baseVersion: base, reason: "ui-acceptance prerequisite: publish supplier model" });
+  // Publishing copies the base version's definition, so a presentation upgrade always needs a NEW
+  // draft version first (append-only model history), then a publish of that new latest version.
+  const created = await api(tok, "POST", "/models", { modelId: "supplier", definition });
+  if (created.status !== 202) throw new Error(`prerequisite model create -> ${created.status}`);
+  const latest = await poll("new supplier draft version visible", async () => {
+    const r = await api(tok, "GET", "/models");
+    const m = (r.body?.items ?? []).find((x) => x.modelId === "supplier");
+    if (!m) return null;
+    if (existing !== undefined && m.latestVersion <= existing.latestVersion) return null;
+    return m.latestVersion;
+  });
+  const pub = await api(tok, "POST", "/models/supplier/publish", { baseVersion: latest, reason: "ui-acceptance prerequisite: publish supplier model" });
   if (pub.status !== 202) throw new Error(`prerequisite model publish -> ${pub.status}`);
+  await poll("published supplier model with presentation", async () => {
+    const r = await api(tok, "GET", "/models/supplier");
+    return r.status === 200 && r.body?.definition?.presentation !== undefined ? true : null;
+  });
 }
 
 async function ingest(tok, sourceSystem, externalId, payload) {

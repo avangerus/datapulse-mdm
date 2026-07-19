@@ -1,8 +1,11 @@
 import { useEffect } from "react";
-import { useModels } from "../use-models";
-import { entityTypeLabel, label } from "../i18n";
+import { label } from "../i18n";
+import { useModelCatalog } from "../model-presentation";
 
-// Entity-type <select> populated from GET /models. No модель id is ever hand-typed.
+// Entity-type <select> populated from GET /models and grouped by DOMAIN (S1 presentation contract):
+// each published model appears under its domain label («Закупки», «Оргструктура»…) with its plural
+// label («Поставщики», «Должности»…). A legacy model without presentation shows honest raw codes
+// (domain code / modelId) — never a hard-coded business dictionary. No модель id is ever hand-typed.
 // When `autoSelect` is on (default) and no value is set yet, the first published model
 // (or the first model) is chosen once the catalogue loads.
 export function EntityTypeSelect(
@@ -15,31 +18,34 @@ export function EntityTypeSelect(
     disabled?: boolean;
   }>,
 ) {
-  const { state } = useModels();
-  const models = state.kind === "ready" ? state.data.items : [];
+  const catalog = useModelCatalog();
   const autoSelect = props.autoSelect ?? true;
 
   useEffect(() => {
-    if (!autoSelect || props.value !== "" || state.kind !== "ready") return;
-    const published = models.find((model) => model.status === "published");
-    const chosen = published ?? models[0];
+    if (!autoSelect || props.value !== "" || !catalog.ready) return;
+    const published = catalog.items.find((model) => model.status === "published");
+    const chosen = published ?? catalog.items[0];
     if (chosen !== undefined) props.onChange(chosen.modelId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state.kind]);
+  }, [catalog.ready]);
 
   return (
     <select
       id={props.id}
       value={props.value}
-      disabled={props.disabled === true || state.kind === "loading"}
+      disabled={props.disabled === true || !catalog.ready}
       onChange={(event) => props.onChange(event.target.value)}
     >
       {props.includeAny ? <option value="">любой</option> : props.value === "" ? <option value="">—</option> : null}
-      {models.map((model) => (
-        <option key={model.modelId} value={model.modelId}>
-          {entityTypeLabel(model.modelId)}
-          {model.status === "published" ? "" : ` (${label("modelStatus", model.status)})`}
-        </option>
+      {catalog.domainGroups().map((group) => (
+        <optgroup key={group.domain} label={group.label}>
+          {group.models.map((model) => (
+            <option key={model.modelId} value={model.modelId}>
+              {model.presentation?.pluralLabel ?? model.modelId}
+              {model.status === "published" ? "" : ` (${label("modelStatus", model.status)})`}
+            </option>
+          ))}
+        </optgroup>
       ))}
     </select>
   );

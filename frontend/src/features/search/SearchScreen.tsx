@@ -7,6 +7,7 @@ import { readContext } from "../../platform/session";
 import type { EntityPage, GoldenRecordSummary } from "../../shared/api-types";
 import { useApiQuery } from "../../shared/use-api";
 import { label } from "../../shared/i18n";
+import { useEntityPresentation } from "../../shared/model-presentation";
 import { Badge, EmptyState, Field, Panel, QueryView, TechnicalDetails, statusTone } from "../../shared/ui/primitives";
 import { EntityTypeSelect, LifecycleStateSelect } from "../../shared/ui/selectors";
 import { formatDateTime, formatPercent } from "../../shared/format";
@@ -22,14 +23,25 @@ type Filters = Readonly<{
 
 const DEFAULT_FILTERS: Filters = { entityType: "", q: "", lifecycleState: "", onlyLowQuality: false };
 
-// Master-records list. Business columns only (название, ИНН, статус, качество, источники);
-// entity UUIDs stay in «Технические сведения». Rows open the Golden Record on click.
+// The value of one declared list column for a row, taken from the S1 allowlist projection.
+function summaryValue(item: GoldenRecordSummary, attribute: string): string {
+  const entry = item.summaryValues?.find((value) => value.attribute === attribute);
+  return entry?.value ?? "—";
+}
+
+// Master-records list, fully driven by the published model (S1 presentation contract): the header,
+// search hint, empty state and business columns all come from the model — the first column is the
+// title attribute, the business columns are the declared list attributes in their declared order,
+// their cell values come from the server-side allowlist projection (summaryValues). System columns
+// (sources, quality, status, updated) stay system-owned. Entity UUIDs live in «Технические сведения».
 export function SearchScreen(_props: SearchScreenProps) {
   const [filters, setFilters] = useState<Filters>(DEFAULT_FILTERS);
   const [applied, setApplied] = useState<Filters>(DEFAULT_FILTERS);
   const [pageToken, setPageToken] = useState<string | undefined>(undefined);
   const [items, setItems] = useState<readonly GoldenRecordSummary[]>([]);
   const [nextPageToken, setNextPageToken] = useState<string | undefined>(undefined);
+
+  const presentation = useEntityPresentation(applied.entityType);
 
   const { state } = useApiQuery(() => {
     if (applied.entityType === "") return Promise.resolve<EntityPage>({ items: [] });
@@ -68,15 +80,23 @@ export function SearchScreen(_props: SearchScreenProps) {
 
   const visible = applied.onlyLowQuality ? items.filter((item) => item.qualityScore < 1) : items;
 
+  const plural = applied.entityType === "" ? "Мастер-данные" : presentation.plural;
+  const searchHint =
+    presentation.searchAttributeLabels.length === 0
+      ? "Поиск"
+      : `Поиск (${presentation.searchAttributeLabels.join(", ").toLowerCase()})`;
+
   return (
     <div>
       <div className="dp-page-head">
         <div>
-          <div className="dp-eyebrow">Эталонные записи</div>
-          <h1>Мастер-данные поставщиков</h1>
+          <div className="dp-eyebrow">
+            {presentation.domainLabel === undefined ? "Эталонные записи" : presentation.domainLabel}
+          </div>
+          <h1>{plural}</h1>
           <p>
-            Единые проверенные записи о поставщиках с происхождением каждого значения. Найдите поставщика по
-            названию или ИНН и откройте карточку.
+            Единые проверенные записи с происхождением каждого значения. Найдите запись и откройте её
+            карточку.
           </p>
         </div>
       </div>
@@ -86,10 +106,9 @@ export function SearchScreen(_props: SearchScreenProps) {
           <Field label="Тип объекта">
             <EntityTypeSelect value={filters.entityType} onChange={setEntityType} />
           </Field>
-          <Field label="Поиск (название или ИНН)">
+          <Field label={searchHint}>
             <input
               value={filters.q}
-              placeholder="ООО «Вектор» или 7704123456"
               onChange={(event) => setFilters({ ...filters, q: event.target.value })}
               onKeyDown={(event) => {
                 if (event.key === "Enter") handleSearch();
@@ -120,7 +139,7 @@ export function SearchScreen(_props: SearchScreenProps) {
           {() =>
             visible.length === 0 ? (
               <EmptyState
-                title="Поставщики не найдены"
+                title="Записи не найдены"
                 message="По заданным условиям мастер-записей нет."
                 hint="Измените условия поиска или выберите другой тип объекта."
               />
@@ -130,8 +149,10 @@ export function SearchScreen(_props: SearchScreenProps) {
                   <table className="dp-table">
                     <thead>
                       <tr>
-                        <th>Поставщик</th>
-                        <th>ИНН</th>
+                        <th>{presentation.titleLabel}</th>
+                        {presentation.listColumns.map((column) => (
+                          <th key={column.attribute}>{column.label}</th>
+                        ))}
                         <th>Источники</th>
                         <th>Качество</th>
                         <th>Статус</th>
@@ -148,7 +169,9 @@ export function SearchScreen(_props: SearchScreenProps) {
                           <td>
                             <b>{item.displayName ?? "Без названия"}</b>
                           </td>
-                          <td>{item.taxId ?? "—"}</td>
+                          {presentation.listColumns.map((column) => (
+                            <td key={column.attribute}>{summaryValue(item, column.attribute)}</td>
+                          ))}
                           <td>{item.sourceSystems ?? "—"}</td>
                           <td>
                             <Badge tone={item.qualityScore < 1 ? "warn" : "ok"}>{formatPercent(item.qualityScore)}</Badge>
