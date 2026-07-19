@@ -1,0 +1,132 @@
+{
+  "hardware": {
+    "hostCpus": "24",
+    "hostMemGB": "103",
+    "node": "v22.18.0",
+    "dockerServer": "29.5.3",
+    "dockerNCPU": 24,
+    "dockerMemBytes": 50514231296,
+    "postgres": "18.4",
+    "java": "25"
+  },
+  "stackUpMs": 23956,
+  "seed": {
+    "seedMs": 12146,
+    "masters": 100000,
+    "goldens": 100000,
+    "pubs": 100000
+  },
+  "cold": {
+    "label": "COLD",
+    "snapshotId": "0b214d67-5689-4db8-b13d-e34b3420abdf",
+    "generation": 1,
+    "itemCount": 100000,
+    "partCount": 100,
+    "byteCount": 27688895,
+    "streamSha256": "cda39bb6cbd34df1c3b073999c1f4cdab65e2d62a2dea464cd4d30343350ead6",
+    "timings": {
+      "T_build": 6316,
+      "T_manifest": 22,
+      "T_download": 792,
+      "T_byte_verify": 150,
+      "T_structural_verify": 110,
+      "T_atomic_install": 2709,
+      "T_ack": 17,
+      "T_e2e": 10620
+    },
+    "passList": {
+      "replicaRows": 100000,
+      "staging": 0,
+      "meta": "0b214d67-5689-4db8-b13d-e34b3420abdf|1|supplier|6fbee1b3-5d01-4543-9064-b924b7f701af",
+      "acksInstalled": 1,
+      "acksFailed": 0,
+      "status": "FRESH",
+      "currentPublish": 100000
+    },
+    "profile": {
+      "items": 100000,
+      "minItemBytes": 273,
+      "p50ItemBytes": 277,
+      "p95ItemBytes": 277,
+      "maxItemBytes": 278,
+      "streamBytes": 27688895
+    },
+    "slaOk": true
+  },
+  "repeat": {
+    "label": "REPEAT",
+    "snapshotId": "c9c40822-2e3f-49ad-8f67-2c0bc333547e",
+    "generation": 2,
+    "itemCount": 100000,
+    "partCount": 100,
+    "byteCount": 27688895,
+    "streamSha256": "cda39bb6cbd34df1c3b073999c1f4cdab65e2d62a2dea464cd4d30343350ead6",
+    "timings": {
+      "T_build": 5363,
+      "T_manifest": 12,
+      "T_download": 647,
+      "T_byte_verify": 144,
+      "T_structural_verify": 127,
+      "T_atomic_install": 2747,
+      "T_ack": 12,
+      "T_e2e": 9521
+    },
+    "passList": {
+      "replicaRows": 100000,
+      "staging": 0,
+      "meta": "c9c40822-2e3f-49ad-8f67-2c0bc333547e|2|supplier|6fbee1b3-5d01-4543-9064-b924b7f701af",
+      "acksInstalled": 1,
+      "acksFailed": 0,
+      "status": "FRESH",
+      "currentPublish": 100000
+    },
+    "profile": {
+      "items": 100000,
+      "minItemBytes": 273,
+      "p50ItemBytes": 277,
+      "p95ItemBytes": 277,
+      "maxItemBytes": 278,
+      "streamBytes": 27688895
+    },
+    "slaOk": true
+  },
+  "faults": {
+    "tamper": {
+      "rejectedStage": "byte-level",
+      "ackDelta": 0,
+      "disableInstalls": true
+    },
+    "atomicInstall": {
+      "killOutcome": "REJECTED",
+      "sqlFailOutcome": "INSTALL_FAILED",
+      "noInstalledAck": true,
+      "retryConverges": true
+    },
+    "deadline": {
+      "rejectedStage": "start-window",
+      "noAck": true,
+      "disableInstalls": true
+    }
+  },
+  "reclaim": {
+    "generations": [
+      5,
+      6,
+      7,
+      8
+    ],
+    "reclaimedGeneration": 5,
+    "reclaimedItems": 100000,
+    "snapHoldMs": 1466.007,
+    "reclaimStatementMs": 1466.007,
+    "oldestFreedBytes": 27688895,
+    "storageBeforeBytes": 374956032,
+    "storageAfterBytes": 374956032,
+    "storageReductionBytes": 0,
+    "auditN": 1,
+    "outboxN": 1,
+    "snapHoldUnder1s": false
+  },
+  "project": "datapulse-s3b-cap",
+  "itemTarget": 100000
+}

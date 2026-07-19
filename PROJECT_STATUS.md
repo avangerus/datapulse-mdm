@@ -1805,6 +1805,230 @@ Bundle не устанавливался; git add/commit не выполняли
 координатор/человек после независимых вердиктов Codd/Hoare; приёмка UX/безопасности/инвариантов —
 отдельным независимым проходом.
 
+## P3-I3-S3b — Consumer Delivery V1 capacity certification (100k) (RED на retention SNAP-hold, не самопринято; поверх b19d2f9)
+
+**Статус: RED (частично).** Delivery-конверт (build → download → byte/structural verify → atomic install →
+INSTALLED ack за ≤ 900 с, детерминизм, три fail-closed сценария) СЕРТИФИЦИРОВАН на зафиксированном
+локальном disposable-стенде. НО принятый design-bound retention/GC «SNAP hold < 1 c» на 100k payload
+НЕ выполняется: измерено ~1.47–1.53 c одногенерационно; независимо подтверждено ревью Codd
+(1445–1644 мс на его стенде), с batch-амплификацией production-воркера до ~37 c в худшем случае —
+см. §6. По правилу координаты слайс НЕ объявляется PASS: ниже — измерения и отдельная bounded-GC
+remediation (продуктовая миграция, вне scope S3b — НЕ реализована молча). Независимые вердикты:
+Codd — CONCERNS ONLY, Hoare — CONCERNS ONLY; их находки закрыты корректирующим раундом (см. §7, §9);
+byte-exact детерминизм подтверждён Codd независимо (streamSha256 `cda39bb6…` воспроизведён 8 раз).
+
+### 1. Предел сертификации (явно)
+
+Сертифицирован ОДИН конкретный V1-envelope: **ровно 100 000** current PUBLISH-записей, один tenant /
+subscription / entity type (`supplier`) / validated projection, allowlist `["/legalName","/taxId"]`,
+**измеренный** byte-объём (см. §2). Это НЕ обещание для 1m/10m/100m и НЕ обещание для произвольного
+payload — SLA сформулирован только вместе с измеренным byte-volume. «100k маленьких строк» ≠ «любые 100k».
+
+### 2. Профиль dataset и полный byte-volume
+
+Детерминированный set-based форж (прямой SQL как DB-owner — прецедент `forgePublishedMaster`
+S1 + `generate_series`-фикстура S3a; НЕ HTTP-ingestion, т.к. S3b сертифицирует delivery, а не скорость
+ingestion). Entity-id = `md5('s3b-master-'||n)::uuid`, все timestamp фиксированы (`2026-01-01T00:00:00Z`)
+→ NDJSON-поток и `streamSha256` побайтово воспроизводимы. Payload на мастер: `legalName` (≈40 симв.,
+internal), `taxId` (10 цифр, confidential), `registrationNumber` (confidential — НЕ в allowlist,
+проецирование его отбрасывает на 100k). Спроецированная строка = `{legalName, taxId}`.
+
+- itemCount = **100000**; partCount = **100** (при part_size=1000 — ровно 100, как ожидалось);
+- serialized item bytes: min **273** / p50 **277** / p95 **277** / max **278** (равномерный профиль);
+- полный stream byte count = **27 688 895** байт (≈27.69 MB); ordered-stream SHA-256 =
+  `cda39bb6cbd34df1c3b073999c1f4cdab65e2d62a2dea464cd4d30343350ead6`;
+- `sum(per-item bytes)` из SQL == `manifest.byteCount` (перекрёстная сверка сходится).
+
+### 3. Сегментные тайминги (T_seed отдельно; T_e2e = build start → принятый INSTALLED ACK)
+
+Authoritative full-run на СВЕЖЕМ disposable-стенде (проект `datapulse-s3b-cap`, свои volume, снесён
+`down -v`); подтверждающий повтор — новый build того же детерминированного dataset. Обе T_e2e ≤ 900 с
+с колоссальным запасом.
+
+| сегмент | cold | repeat |
+|---|---|---|
+| T_seed (вне SLA) | 12.1 c (100k masters+golden+PUBLISH одним SQL) | — |
+| T_build (POST→READY) | 6.32 c | 5.4 c |
+| T_manifest | 0.02 c | — |
+| T_download (100 частей) | 0.79 c | 0.6 c |
+| T_byte_verify | 0.15 c | 0.1 c |
+| T_structural_verify | 0.11 c | 0.1 c |
+| T_atomic_install (100k VALUES→replace) | 2.71 c | 2.7 c |
+| T_ack | 0.02 c | — |
+| **T_e2e** | **10.62 c** | **9.52 c** |
+
+Authoritative PASS-лист (обе прогонки; harness бросает при любом расхождении): manifest itemCount=100000;
+current PUBLISH=100000; consumer replica rows=100000; partCount=100; per-part identity/order/count/byte/
+SHA-256/X-Content-SHA256-header сходятся (проверяет реальный reference-consumer); consumer-recomputed
+ordered-stream SHA-256 == manifest.streamSha256; replica meta → установленный snapshot/generation;
+staging пуст после commit; ровно 1 INSTALLED ACK, 0 FAILED; delivery status = FRESH. Повтор:
+`streamSha256` побайтово РАВЕН cold (детерминизм подтверждён на двух независимых стендах).
+
+### 4. Hardware / runtime
+
+Host: 24 CPU, 103 GB RAM. Docker Desktop (WSL2) server **29.5.3**, лимиты движка NCPU=24, MemTotal≈50.5 GB.
+PostgreSQL **18.4** (образ `postgres:18.4-alpine3.23`; и DataPulse-БД, и consumer-реплика). JDK **25**
+(backend). Node **v22.18.0** (runtime harness+reference-consumer; project-target по `versions.json` — 24.18.0).
+Диск — не заявляю (без надёжного способа определить тип из-под контейнера). Полный wall-clock authoritative
+`all`-прогона ≈ 2.5 мин (up 24 c + seed 12 c + cold/repeat/faults/reclaim + teardown) — далеко до 45-мин lock.
+
+### 5. Fail-closed (три различающих сценария; каждый доходит до СВОЕЙ проверки; отключение проверки красит тест)
+
+1. **Порча части** (`bad-content-sha-header`): REJECTED на byte-level (X-Content-SHA256 расходится с
+   manifest); старая 100k-реплика и meta БАЙТ-идентичны (md5-fingerprint не изменился); ack-delta = 0.
+   Load-bearing: `DELIVERY_DISABLE_CHECKS=content-sha-header` → та же порча INSTALLED (проверка
+   несущая — её отключение сделало бы committed-assertion красной).
+2. **Ошибка/kill внутри atomic install** (`kill-before-commit` + `sql-fail-mid-install`): транзакция
+   откатывается (Postgres rollback при обрыве соединения / на invalid statement); старая реплика
+   байт-идентична; staging НЕ становится активной; INSTALLED-ack на сервере НЕ появляется
+   (`kill`→REJECTED, `sql-fail`→INSTALL_FAILED+FAILED-ack). Load-bearing: чистый повтор сходится к INSTALLED
+   (именно fault предотвратил установку, а не сломанный setup).
+3. **Deadline/start-window** (`DELIVERY_START_WINDOW_SECONDS` > оставшегося окна retention): REJECTED на
+   start-window — НИЧЕГО не скачано/установлено, ack нет. Load-bearing: `DELIVERY_DISABLE_CHECKS=start-window`
+   → скачивает и INSTALLED. Плюс harness-watchdog (S3B_BUDGET_MS<45мин): любой fault/timeout → non-zero exit +
+   снос своих контейнеров/стека в `finally` (cleanup и при PASS, и при fault/timeout).
+
+Все три доходят до своей проверки; для сценариев 1 и 3 «disable → устанавливается» прямо доказан.
+
+### 6. Retention/GC на 100k — **корректность PASS, SNAP-hold design-bound НАРУШЕН (RED-финдинг)**
+
+Построены 4 поколения по 100k; oldest lapsed через `makeLapsed` (backdate `retained_at_least_until`,
+`session_replication_role=replica` — единственный санкционированный способ создать eligibility, floor
+24/2/2 НЕ ослаблялся). Reclaim одной действительно eligible старой generation измерен
+детерминированно (worker-race-free): в ОДНОЙ изолированной транзакции `protected_generations` понижен до 2
+**без коммита** — живой PipelineWorker (poll 1 c, отдельная транзакция) через MVCC видит старое
+щит-значение и не гонится; наш `reclaim(1)` внутри транзакции видит 2 и снимает единственный lapsed-кандидат;
+psql `\timing` даёт точную длительность reclaim-стейтмента = удержание SNAP advisory-lock.
+
+Корректность (PASS): reclaimed ровно 1; items/parts освобождены (0/0); tombstone READY→RECLAIMED с
+СОХРАНЁННЫМИ generation/item_count/stream_sha256 (immutable metadata); current + 2 previous остаются READY
+и полностью скачиваемыми (100 частей); audit `delivery-snapshot.reclaimed` = 1, outbox
+`delivery-snapshot.reclaimed.v1` = 1; удалено **27.69 MB ЛОГИЧЕСКОГО part-payload** (сумма part
+byte_count — та же мера, что сама функция пишет в outbox `freedBytes`). Это **НЕ немедленная экономия
+диска** (уточнение по Codd MINOR): физический `pg_total_relation_size` не меняется до VACUUM (Codd:
+before==after=377102336 на его стенде; у меня то же — reduction 0), а on-disk footprint part-payload
+≈5.3 MB/gen из-за TOAST-сжатия — т.е. и после VACUUM физический выигрыш кратно меньше логических 27.69 MB.
+
+**SNAP hold = 1466–1528 мс на ОДНУ generation (> 1000 мс design-bound) → RED; независимо подтверждён
+Codd (1445–1644 мс одногенерационно на его стенде).** Корень (профилирование Codd): ~89% времени
+DELETE 100k `delivery_snapshot_item` — PER-ROW immutability-триггер `guard_snapshot_child_mutation`
+(~1.2 c на 100k строк); план запроса здоров, seq-scan нет. Всё выполняется в ОДНОЙ транзакции ПОД SNAP
+advisory-lock (класс `tenant|delivery-snapshot|subscription`), поэтому конкурентный same-subscription
+build блокируется на ~1.5 c на generation.
+
+**Batch-амплификация (Codd MAJOR — полная оценка хуже одногенерационной).** Мой заявленный «~1.5 c»
+был НИЖНЕЙ границей (изолированный `reclaim(1)`). Production PipelineWorker вызывает
+`reclaim_delivery_snapshots(batchSize=25)` ОДНОЙ транзакцией (`workerDb.inTransaction`), а SNAP-лок
+xact-scoped (`pg_advisory_xact_lock` держится до COMMIT) — при N eligible-генерациях одной подписки
+лок удерживается кумулятивно ~N×1.5 c. Замер Codd: `reclaim(25)` при 2 eligible = **3311 мс**; худший
+случай полного батча — **~37 c** блокировки same-subscription build. Это существенно повышает
+срочность remediation.
+
+**Bounded-GC remediation (РЕКОМЕНДАЦИЯ, НЕ реализована — это продуктовая миграция, вне scope S3b):**
+без ослабления retention — (1) короткая транзакция под SNAP: только tombstone READY→RECLAIMED + audit +
+outbox (суб-мс; убирает contention с build); (2) отдельная транзакция БЕЗ SNAP, чанкованная: DELETE
+items/parts (child-guard уже разрешает DELETE только при родителе RECLAIMED; краш между (1) и (2)
+оставляет tombstone с орфан-payload, добираемым следующим свипом; «READY без частей невозможен»
+сохраняется, т.к. RECLAIMED ≠ READY). С учётом фактов ревью remediation обязана дополнительно:
+(а) НЕ считать вынос DELETE из-под лока решением стоимости — ~1.2-секундная per-row-триггерная цена
+на 100k ОСТАЁТСЯ в воркер-тике (при полном батче — десятки секунд фоновой работы), вынос лишь убирает
+её из критической секции; владельцу отдельно решить судьбу per-row guard'а на RECLAIMED-DELETE-пути
+(statement-level/условный guard — продуктовое решение);
+(б) устранить batch-амплификацию: per-generation транзакции вместо одного xact на весь батч — иначе
+даже суб-мс tombstone-фаза амплифицируется размером батча.
+Оформить отдельным слайсом (новая миграция `reclaim_delivery_snapshots` + возможно worker-петля).
+
+### 7. Gate / release-mode bundle
+
+- **Обычный quality-gate / full-gate НЕ меняются** тяжёлыми 100k-пробами — capacity-стадия mandatory
+  ТОЛЬКО в release-mode. Установленные frozen-копии гейтов НЕ тронуты (production diff по
+  gate-машинерии в main отсутствует).
+- **`tools/delivery-s3b-capacity.mjs` сделан gate-capable** по точному child-proof-протоколу существующих
+  mandatory-проб (`delivery-ack-gc-barrier`): экспортирует `verifyCapacityReceipt`; на genuine full-pass
+  (все mandatory capacity-проверки, ВКЛЮЧАЯ `SNAP hold < 1s`) пишет HMAC-расписку (challenge+секрет+
+  migration-oracle-digest V0024/25/26/30–33 + точный executed-set) и эхом выводит primary-observation
+  строку с root-выбранным nonce.
+  **Коррекция по Hoare MAJOR (мой первоначальный самоотчёт здесь был ОПРОВЕРГНУТ):** исходный emit
+  подписывал executed-set в ОБЪЯВЛЕННОМ порядке, а verify пересобирал HMAC над ОТСОРТИРОВАННЫМ —
+  genuine-рецепт никогда не прошёл бы верификацию, а мой негативы-only «юнит-тест верификатора» был
+  вакуумным (верификатор, отвергающий всё, тривиально проходит любые негативы); доказано live
+  дифф-пробой Hoare. Исправлено по прецеденту barrier-пробы (child подписывает ОТСОРТИРОВАННЫЙ set);
+  добавлена committed-фаза `node tools/delivery-s3b-capacity.mjs receipt-selftest` (без стека и
+  staging-env): POSITIVE emit-faithful round-trip (реальный `emitCapacityProof` → реальный
+  `verifyCapacityReceipt`) обязан быть зелёным, 4 негатива (validly-HMAC'd check-subset / wrong secret /
+  wrong challenge / tampered hmac) обязаны быть красными; исполнена живьём — **5/5**.
+  **Коррекция по Hoare MINOR:** импорт `verifyCapacityReceipt` больше не имеет side effects —
+  staging.env и versions.json читаются ЛЕНИВО первой фазой, которой они нужны, не при импорте
+  (проверено живым импортом модуля с `DATAPULSE_STAGING_ENV` на несуществующий файл: импорт OK,
+  верификатор работает).
+  Пин пробы (sha256) = `5d52ec4cbc5e2a39a3c2e881f37b2de4d1c6c811192fce22834f5819aaaf721d`
+  (пересчитан после корректирующего раунда; предыдущие пины `9501c46c…`/`275019e5…` недействительны).
+- **Release-gate СЕЙЧАС RED by design:** т.к. `SNAP hold < 1s` — mandatory capacity-проверка и она
+  красная, capacity-проба на full-run завершается non-zero (`exit 3`) → расписка НЕ пишется →
+  release-mode НЕ может объявить PASS. Это КОРРЕКТНОЕ поведение: зелёный release-сертификат заблокирован
+  до bounded-GC remediation. Зелёный release-mode PASS СЕЙЧАС недостижим — прямое следствие §6.
+- **Расхождение с ожиданием координаты (§ Proposed bundle):** полная регистрация capacity-стадии в
+  `tools/proposed/{full-gate-runner,full-gate,quality-gate,pre-tool,verify-bundle}.mjs` (перегенерация
+  `RUNNER_SHA256` + 9-записный MANIFEST) + верификация установки в disposable-clone НЕ выполнены как
+  единый проверенный юнит. Причина (явно, без «подгонки»): (а) слайс уже RED по §6, поэтому зелёного
+  release-mode PASS не существует независимо от проводки; (б) правка frozen trust-root машинерии без
+  ПОЛНОЙ live-верификации в клоне (standard full-gate PASS + install/rollback + C4-mutant + release-RED)
+  — это установка непроверенного poka-yoke, что запрещено (CLAUDE.md §5: новая реализация под
+  независимую проверку, не самопринятие). Доставлен проверяемый, самодостаточный кусок (gate-capable
+  проба + verifier), а точная спецификация регистрации по прецеденту C1–C4 описана в
+  `tools/proposed/README.md` (раздел S3b) как оставшийся шаг ПОСЛЕ remediation. Рекомендация владельцу:
+  выполнить регистрацию+clone-верификацию совместно с bounded-GC remediation, когда release-gate станет
+  зелёным.
+
+### 8. Новые / изменённые файлы
+
+- `tools/delivery-s3b-capacity.mjs` (**новый**) — capacity harness: disposable-стек (свой compose-проект,
+  свои volume, `down -v`), детерминированный 100k set-based seed, cold/repeat/faults/reclaim, сегментные
+  тайминги, gate-capable child-proof (`verifyCapacityReceipt`), fail-loud RED на SNAP-нарушении, cleanup в
+  `finally`; фазы `all|up|seed|register|cold|repeat|faults|reclaim|receipt-selftest|down`
+  (`receipt-selftest` — stack-free/env-free positive round-trip + 4 негатива receipt-протокола).
+- `tools/delivery-reference-consumer.mjs` (**изменён, аддитивно**) — env-gated `DELIVERY_TIMING=1`:
+  чисто наблюдательная per-phase wall-clock телеметрия в emit-JSON. При unset — production-путь
+  БАЙТ-в-байт неизменен (как и все прочие `DELIVERY_*`-гейты). Логика verify/install/ack не тронута.
+- `tools/s3b-capacity-receipt.json` (**новый, артефакт прогона**) — машинная расписка authoritative
+  `all`-прогона с точными числами (hardware, seed, cold, repeat, faults, reclaim).
+- `tools/proposed/README.md`, `PROJECT_STATUS.md` — обновлены (этот раздел + S3b-спецификация проводки).
+
+Production diff по `database/`, `backend/`, контрактам (OpenAPI/AsyncAPI/generated `contracts.ts`) —
+ПУСТ (новых миграций нет; runtime/API не трогались). Новые файлы — только в `tools/*` и docs.
+
+### 9. Ключевые самостоятельные решения
+
+- **Disposable-стек как отдельный compose-проект** (`datapulse-s3b-cap`) на штатных портах, а не reset
+  общего `datapulse-staging` — уникально мой, свои volume, снос `down -v`; данные владельца не под угрозой.
+- **Set-based seed + forged published model** (`mdm_control.model_version`) — без него
+  `register_subscription`→`validate_field_allowlist` даёт 422 «no published model for supplier»
+  (обнаружено на живом стенде). Прямой insert модели — прецедент `forgePublishedModel` S1.
+- **Фиксированные timestamp в seed** — детерминированный `streamSha256` (доказательство воспроизводимости
+  cold vs repeat vs два независимых стенда).
+- **Worker-race-free измерение SNAP** через MVCC-изоляцию (иначе живой PipelineWorker reclaim'ит lapsed за
+  ~1 c раньше ручного вызова — первый прогон дал «reclaimed 0» именно из-за гонки с воркером).
+- **partCount ровно 100** — совпало с ожиданием (part_size=1000 в live-config, ceil(100000/1000)=100).
+- **Корректирующий раунд по независимым вердиктам (Codd/Hoare, оба CONCERNS ONLY):** помимо
+  receipt-фиксов §7 — (a) Hoare 5a: все сегментные тайминги/дедлайны harness и timing-телеметрия
+  reference-consumer переведены на монотонный `performance.now()`; записанные в §3 измерения были сняты
+  на `Date.now()` — семантика та же (только дельты), порядок величин независимо воспроизведён Codd
+  (включая 8-кратное воспроизведение streamSha256), перепрогон не требуется; (b) Hoare 5b:
+  `rmSync` ОБЩЕГО каталога `deploy/staging/.rendered` заменён неразрушающей перезаписью realm-файла на
+  месте — уникально именовать каталог нельзя без правки mount-пути в `deploy/compose.staging.yaml`
+  (deploy вне scope S3b), контент идентичен рендеру `staging.mjs` из того же ENV_FILE, гонка с
+  параллельной staging-сборкой устранена.
+
+### 10. Открытые вопросы владельцу
+
+1. Bounded-GC remediation (§6) — отдельным слайсом? Она снимает SNAP-hold RED и разблокирует зелёный
+   release-mode; полную регистрацию release-capacity-стадии в bundle логично делать вместе с ней.
+2. `tools/s3b-capacity-receipt.json` оставить в дереве как evidence или удалить как транзиентный артефакт?
+
+Bundle НЕ устанавливался; NAS push НЕ выполнялся; git add/commit/push в main НЕ выполнялись (оставлено в
+рабочем дереве — делает координатор после независимых вердиктов). Статус — **RED (retention SNAP-hold), не
+самопринято**; delivery-envelope-часть — доказанный PASS, retention/GC — RED с измерениями и remediation.
+
 ## Правило завершения итерации
 
 Итерация получает `DONE` только когда выполнен её exit gate и сохранены

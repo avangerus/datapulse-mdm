@@ -87,6 +87,19 @@ const FAULT_ALT_SNAPSHOT = process.env.DELIVERY_FAULT_ALT_SNAPSHOT || "";
 const DISABLED_CHECKS = new Set((process.env.DELIVERY_DISABLE_CHECKS || "").split(",").map((s) => s.trim()).filter(Boolean));
 const checkOn = (id) => !DISABLED_CHECKS.has(id);
 
+// TEST/OBSERVABILITY-ONLY, env-gated (default OFF). Purely additive wall-clock instrumentation for the
+// P3-I3-S3b capacity certification: when DELIVERY_TIMING=1, the emitted JSON result carries a `timings`
+// object with per-phase millisecond deltas (manifest fetch, part download, byte-level verify, structural
+// verify, atomic install, acknowledge). It changes NOTHING about the verify/install/ack logic or its
+// order — it only reads the wall clock between the already-existing phase boundaries in main(). With the
+// var unset the production path is byte-for-byte unchanged (like every other DELIVERY_* env gate here).
+const TIMING = process.env.DELIVERY_TIMING === "1";
+const _timings = {};
+// Monotonic laps (performance.now(); Date.now() can step under clock adjustment mid-measurement).
+const _mono = () => Math.round(performance.now());
+let _tLast = 0;
+const _lap = (key) => { if (TIMING) { const now = _mono(); _timings[key] = now - _tLast; _tLast = now; } };
+
 // TEST-ONLY, env-gated (default off). Deterministically forces the retention deadline the
 // start-window guard evaluates, so a probe can prove the exact boundary (899/900/901s) and the
 // missing/invalid fail-closed cases without depending on sub-second wall-clock timing:
@@ -800,7 +813,9 @@ async function main() {
     return;
   }
 
+  _tLast = _mono();
   let rawManifest = await resolveManifest(args, token);
+  _lap("manifest");
   log(`manifest snapshot=${rawManifest.snapshotId} generation=${rawManifest.generation} parts=${rawManifest.partCount} items=${rawManifest.itemCount}`);
 
   if (FAULT === "manifest-snapshot-id") {
@@ -836,10 +851,12 @@ async function main() {
     rawManifest = guarded.manifest;
   }
 
+  _tLast = _mono();
   const downloaded = [];
   for (const part of [...rawManifest.parts].sort((a, b) => a.partNumber - b.partNumber)) {
     downloaded.push(await downloadPart(rawManifest.snapshotId, part.partNumber, token));
   }
+  _lap("download");
   log(`downloaded ${downloaded.length} real part(s) from the server`);
 
   const { manifest, partsData } = applyFault(FAULT, rawManifest, downloaded);
@@ -847,6 +864,7 @@ async function main() {
   let stream;
   try {
     stream = verifyByteLevel(manifest, partsData);
+    _lap("byteVerify");
   } catch (error) {
     log(`REJECTED at byte-level verification (fail-closed, before any JSON parse): ${error.message}`);
     emit({ ok: true, outcome: "REJECTED", stage: "byte-level", reason: error.message, snapshotId: rawManifest.snapshotId, subscriptionId: args.subscription, acked: false });
@@ -856,6 +874,7 @@ async function main() {
   let items;
   try {
     items = verifyStructural(manifest, stream);
+    _lap("structuralVerify");
   } catch (error) {
     log(`REJECTED at structural verification (fail-closed, after byte-level passed): ${error.message}`);
     emit({ ok: true, outcome: "REJECTED", stage: "structural", reason: error.message, snapshotId: rawManifest.snapshotId, subscriptionId: args.subscription, acked: false });
@@ -872,7 +891,9 @@ async function main() {
     subscriptionId: rawManifest.subscriptionId, body: ackBody("INSTALLED"),
   };
   const pendingStatement = ackPlan ? pendingAckInsertStatement(ackPlan) : null;
+  _tLast = _mono();
   const install = await installAtomically(rawManifest, items, FAULT, pendingStatement);
+  _lap("atomicInstall");
 
   if (!install.committed) {
     log(`local install did NOT commit: ${install.reason}`);
@@ -910,7 +931,7 @@ async function main() {
 
   if (args.noAck) {
     log("NO acknowledgement sent (--no-ack)");
-    emit({ ok: true, outcome: "INSTALLED", ...installed, ack: { attempted: false } });
+    emit({ ok: true, outcome: "INSTALLED", ...installed, ack: { attempted: false }, ...(TIMING ? { timings: _timings } : {}) });
     return;
   }
 
@@ -922,16 +943,18 @@ async function main() {
   // under the SAME key/body (the DB ack is idempotent on key+body) without ever duplicating it.
   let ackStatus = null;
   let ackError = null;
+  _tLast = _mono();
   try {
     const res = await acknowledge(rawManifest.snapshotId, token, ackPlan.body, ackPlan.idempotencyKey);
     ackStatus = res.status;
   } catch (error) {
     ackError = error.message;
   }
+  _lap("ack");
   if (ackStatus === 202) {
     clearPendingAck({ key: ackPlan.idempotencyKey, snapshotId: ackPlan.snapshotId, subscriptionId: ackPlan.subscriptionId, body: ackPlan.body });
     log(`sent INSTALLED acknowledgement -> HTTP 202 (durable key ${ackPlan.idempotencyKey}); pending cleared`);
-    emit({ ok: true, outcome: "INSTALLED", ...installed, idempotencyKey: ackPlan.idempotencyKey, ack: { attempted: true, status: 202, outcome: "INSTALLED" } });
+    emit({ ok: true, outcome: "INSTALLED", ...installed, idempotencyKey: ackPlan.idempotencyKey, ack: { attempted: true, status: 202, outcome: "INSTALLED" }, ...(TIMING ? { timings: _timings } : {}) });
     return;
   }
   const detail = ackError ? `transport failure: ${ackError}` : `non-202 HTTP ${ackStatus}`;
