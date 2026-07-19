@@ -17,10 +17,12 @@
   Заявки, Качество, Публикации) на основе утверждённого макета, без изменения frozen-артефактов.
 - Состояние: DB/API-инварианты, upgrade safety, executable probes, E2E, локальные механические
   gates, production-like staging и рабочий vertical slice steward готовы.
-- OWNER DECISION: Consumer Delivery V1 назначен текущей итерацией **`P3-I3` (IN PROGRESS)**;
-  Release Candidate перенесён на `P3-I4`, Production rollout — на `P3-I5`.
+- Consumer Delivery V1 **`P3-I3` = ACCEPT / DONE**: финальный reviewed HEAD `a3c3344`,
+  mandatory bundle установлен коммитом `ec6f143`, installed standard full-gate —
+  **ALL QUALITY GATES PASSED (483s)**. Следующая продуктовая координата до RC —
+  `P2-I4` Operations readiness; Release Candidate остаётся `P3-I4`, rollout — `P3-I5`.
 - `P2-I1` — PARTIAL/DEFERRED: Synology Git Server даёт только bare git (нет PR/required CI).
-- Текущая итерация: `P3-I3` — Consumer Delivery V1; **S1 = ACCEPT / DONE (baseline
+- Завершённая итерация: `P3-I3` — Consumer Delivery V1; **S1 = ACCEPT / DONE (baseline
   `2ce7450`)**, **S2 = ACCEPT / DONE (baseline `1173f9a`)**, **S3a = ACCEPT / DONE (baseline
   `763118f`)** — retention/GC принят владельцем окончательно (см. ACCEPT-баннер в разделе S3a).
   **S3b** (capacity certification 100k): delivery-envelope сертифицирован PASS, retention
@@ -29,12 +31,10 @@
   (код `5c73aed`): закрыты underfill-bypass release-сертификации, ложно-GREEN report, честная
   метрика lock-lifetime через COMMIT (envelope MAX 21–31 мс против бюджета 1000 мс, два
   независимых набора замеров), V0036 закрыл устаревший janitor-путь app_worker (см. §10 раздела
-  S3c). Статус — **READY FOR OWNER ACCEPTANCE / WAITING FOR HUMAN INSTALL** по завершении
-  финальной клон-сертификации на финальном reviewed HEAD (результаты — в финальном отчёте
-  координатора), не самопринято. Предложенный bundle (`tools/proposed/*`) НЕ установлен:
-  процедура единственной human-install — в разделе P3-I3-S3c §8. `P2-I4` (operations readiness)
-  и `P2-I5` (NFR/security) остаются PLANNED и являются обязательными prerequisites до Release
-  Candidate.
+  S3c). Раунд C1 закрыл release-proof замечания; human-install выполнена с exact-HEAD verify
+  `a3c3344`, bundle зафиксирован `ec6f143`, installed full-gate зелёный. Статус —
+  **ACCEPT / DONE**. `P2-I4` (operations readiness) — следующая итерация; `P2-I5`
+  (NFR/security) остаётся обязательным prerequisite до Release Candidate.
 - До production: эксплуатационная готовность (`P2-I4`), NFR/security (`P2-I5`), UAT/pilot,
   Release Candidate (`P3-I4`) и контролируемый rollout (`P3-I5`).
 
@@ -73,7 +73,7 @@ Exit gate: ...
 | `P2-I5` | NFR и security | Load/soak, concurrency, tenant penetration, dependency/license checks | PLANNED |
 | `P3-I1` | Supplier Stewardship vertical slice | Рабочий контур ответственного за данные (Обзор, Мастер-данные, Проверка дублей, Заявки, Качество) на реальных API; два раунда независимого UX-аудита пройдены (R1, R2); Публикации и онбординг источников вынесены в P3-I2 | ACCEPT |
 | `P3-I2` | Source onboarding & mapping vertical slice | Контур интеграционного специалиста: источник → CSV → объект → сопоставление → dry run → активация → реальная загрузка через конвейер → мастер-записи; V0018 Control Plane, роль mdm:configure | DONE (CSV) |
-| `P3-I3` | Consumer delivery V1 | Внешний потребитель безопасно обновляет свою локальную реплику периодическим immutable snapshot только явно опубликованного current state | READY FOR OWNER ACCEPTANCE (S1 = ACCEPT @ `2ce7450`; S2 = ACCEPT/DONE @ `1173f9a`; S3a = ACCEPT/DONE @ `763118f`; S3b = envelope PASS / retention RED; S3c = bounded GC @ `c1dbd8d` + C1 release-proof correction @ `5c73aed` — WAITING FOR HUMAN INSTALL) |
+| `P3-I3` | Consumer delivery V1 | Внешний потребитель безопасно обновляет свою локальную реплику периодическим immutable snapshot только явно опубликованного current state | ACCEPT / DONE (`a3c3344`; mandatory bundle installed `ec6f143`; installed full-gate PASS 483s) |
 | `P3-I4` | Release Candidate | Freeze, tag `v0.1.0-rc.1`, SBOM, pinned/signed images, upgrade rehearsal; prerequisites: `P2-I4`, `P2-I5` | PLANNED |
 | `P3-I5` | Production rollout | Backup, миграция, canary, go/no-go и проверенный rollback | PLANNED |
 | `P4-I1` | Post-release stabilization | 24–72 часа наблюдения, triage и подтверждённые SLO | PLANNED |
@@ -2038,9 +2038,9 @@ Bundle НЕ устанавливался; NAS push НЕ выполнялся; gi
 рабочем дереве — делает координатор после независимых вердиктов). Статус — **RED (retention SNAP-hold), не
 самопринято**; delivery-envelope-часть — доказанный PASS, retention/GC — RED с измерениями и remediation.
 
-## P3-I3-S3c — Bounded GC, green capacity certification, release wiring (READY FOR OWNER ACCEPTANCE / WAITING FOR HUMAN INSTALL; код @ `c1dbd8d`, поверх 3adfeed)
+## P3-I3-S3c — Bounded GC, green capacity certification, release wiring (ACCEPT / DONE; final reviewed `a3c3344`, bundle install `ec6f143`)
 
-**Статус: READY FOR OWNER ACCEPTANCE / WAITING FOR HUMAN INSTALL — не самопринято.** S3b-RED
+**Статус: ACCEPT / DONE — mandatory bundle установлен и installed full-gate зелёный.** S3b-RED
 (retention SNAP-hold ~1.5 c, batch-амплификация до ~37 c) снят bounded-GC remediation. Маршрут:
 Scout → Sol (read-only дизайн) → Terra (единственный write-agent) → независимые Codd/Euclid/Hoare →
 correction (C1 MAJOR) → delta-ревью (все APPROVE) → MINOR-2 fix → финальная сертификация в
@@ -2155,7 +2155,7 @@ backend build + tests; standard и release full-gate в клоне.
 - runtime HMAC receipts (challenge/secret) — только temp, под git отсутствуют; release-gate
   проверяет receipt ТЕКУЩЕГО запуска, не исторический report.
 
-### 8. Human install — единственный оставшийся шаг (процедура; SHA намеренно не захардкожен)
+### 8. Human install — COMPLETED (`ec6f143`; процедура сохранена для аудита)
 
 Раунд C1 показал: захардкоженный в документе SHA устаревает следующим docs-коммитом, а
 `verify-bundle` требует точный текущий HEAD. Процедура:
@@ -2172,8 +2172,9 @@ backend build + tests; standard и release full-gate в клоне.
 После установки: активируются reviewed root+runner+quality-gate+pre-tool+settings+e2e; standard
 full-gate получает стадии `bounded-gc-barrier` и `delivery-v0034-upgrade` (без тяжёлой
 capacity); release-режим (`FULL_GATE_RELEASE=1`) требует genuine 100k capacity с current-run
-nonce-bound receipt. Установка транзакционна (journal/backup/rollback доказаны). **Bundle в main
-НЕ установлен; NAS push НЕ выполнялся; ACCEPT/DONE от имени владельца НЕ записан.**
+nonce-bound receipt. Установка транзакционна (journal/backup/rollback доказаны). **Exact-HEAD
+verify `a3c3344` и установка выполнены; активные файлы зафиксированы коммитом `ec6f143`;
+installed standard full-gate — ALL QUALITY GATES PASSED (483s). NAS push не выполнялся.**
 
 ### 9. Открытые заметки владельцу (не блокеры)
 
