@@ -181,13 +181,19 @@ async function main() {
   });
   createModel(runtime, tenantA, actor, "sd", sdModel);
   publishModel(runtime, tenantA, actor, "sd", 1);
+  // Raw fixture seed (superuser, RLS bypassed). Each golden version also gets an author-set row so
+  // the seed satisfies the audit-8 fail-closed invariant (verify-invariants: every golden version has
+  // either an author set or a quarantine record) -- the fixture must not fabricate a permissive gap.
   const seedGolden = (payload) => {
     const masterId = uuid();
+    const goldenId = uuid();
     psql(CONTAINER, `
       INSERT INTO mdm_data.master_entity(id,tenant_id,entity_type,created_at)
        VALUES ('${masterId}'::uuid,'${tenantA}'::uuid,'sd',now());
       INSERT INTO mdm_data.golden_record_version(id,tenant_id,master_entity_id,version,schema_version,payload,quality_score,status,calculated_at)
-       VALUES ('${uuid()}'::uuid,'${tenantA}'::uuid,'${masterId}'::uuid,1,1,${jb(payload)},0.9,'calculated',now());`);
+       VALUES ('${goldenId}'::uuid,'${tenantA}'::uuid,'${masterId}'::uuid,1,1,${jb(payload)},0.9,'calculated',now());
+      INSERT INTO mdm_audit.golden_version_author(tenant_id,golden_record_version_id,author,author_kind)
+       VALUES ('${tenantA}'::uuid,'${goldenId}'::uuid,'seed-ingester','source');`);
   };
   seedGolden(JSON.stringify({ legalName: "Ромашка Лтд", taxId: "7707083893", memo: "zzsecretzz" }));
   seedGolden(JSON.stringify({ legalName: "Лютик", taxId: "5001234567", memo: "public" }));
@@ -203,6 +209,34 @@ async function main() {
   record("search: declared attributes are searchable, undeclared payload fields are NOT (allowlist)",
     declaredHit === "1" && declaredUndeclaredMiss === "0" && fallbackHit === "1",
     `declared 'Ромашка'=${declaredHit} declared 'zzsecretzz'=${declaredUndeclaredMiss} whole-payload 'zzsecretzz'=${fallbackHit}`);
+
+  // ---- V0038 restored validations: undeclared approval policy is rejected (fail-closed) ----
+  const ghostDef = JSON.stringify({
+    apiVersion: "datapulse.io/v1", domain: "ghostdom", entityType: "ghost-e", version: 1,
+    attributes: [{ name: "legalName", type: "string", required: true, classification: "internal", searchable: true }],
+    approvalPolicies: { declaredPolicy: { requiredRoles: ["data_steward"], minApprovals: 1 } },
+    lifecycle: {
+      initialState: "draft", states: ["draft", "published"],
+      transitions: [{ event: "publish", from: "draft", to: "published", guards: ["reasonRequired"], approvalPolicy: "ghostPolicy" }],
+    },
+  });
+  createModel(runtime, tenantA, actor, "ghost-policy-model", ghostDef);
+  const ghostErr = publishModelErr(runtime, tenantA, actor, "ghost-policy-model", 1);
+  const ghostPublished = countPublished(tenantA, "ghost-policy-model");
+  record("V0038: publish with an undeclared approval policy is rejected (22023, fail-closed)",
+    ghostErr !== null && ghostErr.sqlstate === "22023" && /undeclared approval policy/.test(ghostErr.message) && ghostPublished === "0",
+    `sqlstate=${ghostErr ? ghostErr.sqlstate : "none"} published=${ghostPublished}`);
+
+  // ---- the full-gate database oracle on the complete chain V0001..V0038 ----
+  const { spawnSync } = await import("node:child_process");
+  const { join, resolve } = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const root = resolve(fileURLToPath(import.meta.url), "..", "..");
+  const dockerEnv = { ...process.env, MSYS_NO_PATHCONV: "1" };
+  spawnSync("docker", ["cp", join(root, "database", "verify-invariants.sql"), `${CONTAINER}:/tmp/verify.sql`], { env: dockerEnv });
+  const verify = spawnSync("docker", ["exec", CONTAINER, "psql", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "datapulse", "-f", "/tmp/verify.sql"], { encoding: "utf8", env: dockerEnv });
+  record("database/verify-invariants.sql passes on the full chain V0001..V0038",
+    verify.status === 0, verify.status === 0 ? "exit 0" : `exit ${verify.status}: ${(verify.stderr || verify.stdout || "").slice(0, 300)}`);
 
   const passed = results.filter((r) => r.passed).length;
   process.stdout.write(`\nPRESENTATION-S1: ${passed}/${results.length} ${passed === results.length ? "PASS" : "FAIL"}\n`);
