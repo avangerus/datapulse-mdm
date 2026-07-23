@@ -4,8 +4,12 @@ import io.datapulse.controlplane.api.ModelFormatException;
 import io.datapulse.governance.api.JsonPatchException;
 import io.datapulse.governance.api.TransitionRejectedException;
 import io.datapulse.persistence.api.PersistenceException;
+import io.datapulse.persistence.api.PoolExhaustedException;
 import java.net.URI;
 import java.util.UUID;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
 import org.springframework.web.bind.MethodArgumentNotValidException;
@@ -15,6 +19,18 @@ import org.springframework.web.server.ResponseStatusException;
 
 @RestControllerAdvice
 public class ProblemDetailsHandler {
+
+    private static final Logger log = LoggerFactory.getLogger(ProblemDetailsHandler.class);
+
+    // Saturated connection pool is an infrastructure state, not a business rejection: answer
+    // 503 (retryable) with its own title so it can never be misread as a 422 "Command
+    // rejected". Declared before the base PersistenceException handler; Spring picks the most
+    // specific exception type. (P2-I4)
+    @ExceptionHandler(PoolExhaustedException.class)
+    ProblemDetail poolExhausted(PoolExhaustedException exception) {
+        return problem(HttpStatus.SERVICE_UNAVAILABLE, "Service temporarily unavailable",
+                "The service is saturated; please retry shortly");
+    }
 
     @ExceptionHandler(PersistenceException.class)
     ProblemDetail persistence(PersistenceException exception) {
@@ -62,6 +78,36 @@ public class ProblemDetailsHandler {
         return problem(HttpStatus.valueOf(exception.getStatusCode().value()), exception.getReason(), exception.getReason());
     }
 
+    // P2-I4: every error that reaches the web layer must carry the request's requestId, or an
+    // operator cannot correlate the user-visible failure with logs/audit. Unreadable bodies are
+    // ordinary 400s; anything else unhandled is a 500 whose detail deliberately stays generic
+    // (internal messages can echo SQL/state) — the requestId is the pointer to the full story
+    // in the structured log.
+    @ExceptionHandler(org.springframework.http.converter.HttpMessageNotReadableException.class)
+    ProblemDetail unreadable(org.springframework.http.converter.HttpMessageNotReadableException exception) {
+        return problem(HttpStatus.BAD_REQUEST, "Invalid request body", "The request body cannot be read");
+    }
+
+    @ExceptionHandler(Exception.class)
+    ProblemDetail unexpected(Exception exception) throws Exception {
+        // Security decisions belong to the security filter chain (401/403), never to this
+        // advice — rethrow so ExceptionTranslationFilter keeps its semantics.
+        if (exception instanceof org.springframework.security.access.AccessDeniedException
+                || exception instanceof org.springframework.security.core.AuthenticationException) {
+            throw exception;
+        }
+        // Framework web exceptions (missing header/parameter, unknown path, wrong method, ...)
+        // already know their correct status and safe title/detail — keep them, only stamping
+        // the correlating requestId; everything else is a generic 500.
+        if (exception instanceof org.springframework.web.ErrorResponse errorResponse) {
+            var body = errorResponse.getBody();
+            return problem(HttpStatus.valueOf(errorResponse.getStatusCode().value()), body.getTitle(), body.getDetail());
+        }
+        log.error("unhandled exception: {}: {}", exception.getClass().getName(), exception.getMessage());
+        return problem(HttpStatus.INTERNAL_SERVER_ERROR, "Unexpected error",
+                "An unexpected error occurred; quote the requestId when reporting");
+    }
+
     private static ProblemDetail problem(HttpStatus status, String title, String detail) {
         var problem = ProblemDetail.forStatus(status);
         problem.setType(URI.create("https://datapulse.io/problems/" + status.value()));
@@ -69,7 +115,20 @@ public class ProblemDetailsHandler {
         if (detail != null) {
             problem.setDetail(detail);
         }
-        problem.setProperty("requestId", UUID.randomUUID().toString());
+        // The response requestId IS the MDC requestId of this request (set by MdcRequestFilter),
+        // so an operator can find the matching structured log lines and audit rows by one id.
+        // The log line carries status/title only — free-text details can echo database error
+        // text and belong in the response, not the log. (P2-I4)
+        var requestId = MDC.get(MdcRequestFilter.REQUEST_ID);
+        if (requestId == null) {
+            requestId = UUID.randomUUID().toString();
+        }
+        problem.setProperty("requestId", requestId);
+        if (status.is5xxServerError()) {
+            log.error("problem response status={} title=\"{}\" requestId={}", status.value(), problem.getTitle(), requestId);
+        } else {
+            log.warn("problem response status={} title=\"{}\" requestId={}", status.value(), problem.getTitle(), requestId);
+        }
         return problem;
     }
 }

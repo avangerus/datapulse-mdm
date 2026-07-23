@@ -8,6 +8,7 @@ import io.datapulse.persistence.api.IngestionReadPort;
 import io.datapulse.persistence.api.MasterDataReadPort;
 import io.datapulse.persistence.api.ApprovalReadPort;
 import io.datapulse.persistence.api.ModelReadPort;
+import io.datapulse.persistence.api.OpsReadPort;
 import io.datapulse.persistence.api.OverrideReadPort;
 import io.datapulse.persistence.api.Persistence;
 import io.datapulse.persistence.api.PersistenceFactory;
@@ -106,5 +107,10 @@ public class PersistenceConfig {
     @Bean
     SourceConfigReadPort sourceConfigReadPort(Persistence persistence) {
         return persistence.sourceConfig();
+    }
+
+    @Bean
+    OpsReadPort opsReadPort(Persistence persistence) {
+        return persistence.ops();
     }
 }
