@@ -20,10 +20,14 @@
 - Consumer Delivery V1 **`P3-I3` = ACCEPT / DONE**: финальный reviewed HEAD `a3c3344`,
   mandatory bundle установлен коммитом `ec6f143`, installed standard full-gate —
   **ALL QUALITY GATES PASSED (483s)**.
-- **Текущая итерация: `P2-I3-CLOSEOUT` (IN PROGRESS)** — metadata-driven multi-domain
-  workplace + coherent release demo: закрытие supplier-specific UX-долга P2-I3, выявленного
-  живым browser-аудитом (см. раздел P2-I3-CLOSEOUT). Порядок после завершения:
-  `P2-I3-CLOSEOUT` → `P2-I4` Operations readiness → `P2-I5` NFR/Security → UAT →
+- `P2-I3-CLOSEOUT` — **ACCEPT / DONE** (owner decision 2026-07-23 @ `c9f66d1`, code HEAD
+  `1516ed2`): metadata-driven multi-domain workplace + coherent release demo; Codd/Norman/Hoare —
+  все APPROVE, 0 blocker'ов; installed full-gate — ALL QUALITY GATES PASSED (483s). Решения по
+  трём residuals зафиксированы в разделе P2-I3-CLOSEOUT.
+- **Текущая координата: `P2-I4-D0`** — Operations readiness discovery: read-only ground truth,
+  production operating model и исполнимый blueprint (топология, SLI/SLO, RPO/RTO, backup/restore,
+  observability, alerts, runbooks, failure model, ≤3 slices). Production-код в D0 не меняется.
+  Порядок далее: `P2-I4` Operations readiness → `P2-I5` NFR/Security → UAT →
   `P3-I4` Release Candidate → `P3-I5` Production rollout (без перенумерации).
 - `P2-I1` — PARTIAL/DEFERRED: Synology Git Server даёт только bare git (нет PR/required CI).
 - Завершённая итерация: `P3-I3` — Consumer Delivery V1; **S1 = ACCEPT / DONE (baseline
@@ -73,8 +77,8 @@ Exit gate: ...
 | `P2-I1` | Внешняя защита репозитория | Protected `master`, no force-push, CODEOWNERS и все CI jobs required | PARTIAL/DEFERRED |
 | `P2-I2` | Production-like staging | Реальные IdP/DB roles/secrets; deploy, migrate, smoke и E2E воспроизводимы | DONE |
 | `P2-I3` | Product UX и onboarding | Русское рабочее место MDM: Обзор, навигация, выбор вместо UUID, объяснения, browser acceptance | PARTIAL |
-| `P2-I3-CLOSEOUT` | Metadata-driven multi-domain workplace + coherent demo | Три типа мастер-данных в двух доменах проходят реальные пользовательские пути без supplier-specific UI, сырых кодов и backend-угадывания presentation semantics; Codd/Norman/Hoare без blocker'ов | IN PROGRESS |
-| `P2-I4` | Operations readiness | Метрики, логи, алерты, backup/restore и проверенные runbooks | PLANNED |
+| `P2-I3-CLOSEOUT` | Metadata-driven multi-domain workplace + coherent demo | Три типа мастер-данных в двух доменах проходят реальные пользовательские пути без supplier-specific UI, сырых кодов и backend-угадывания presentation semantics; Codd/Norman/Hoare без blocker'ов | ACCEPT / DONE (`c9f66d1`) |
+| `P2-I4` | Operations readiness | Метрики, логи, алерты, backup/restore и проверенные runbooks | D0 discovery IN PROGRESS |
 | `P2-I5` | NFR и security | Load/soak, concurrency, tenant penetration, dependency/license checks | PLANNED |
 | `P3-I1` | Supplier Stewardship vertical slice | Рабочий контур ответственного за данные (Обзор, Мастер-данные, Проверка дублей, Заявки, Качество) на реальных API; два раунда независимого UX-аудита пройдены (R1, R2); Публикации и онбординг источников вынесены в P3-I2 | ACCEPT |
 | `P3-I2` | Source onboarding & mapping vertical slice | Контур интеграционного специалиста: источник → CSV → объект → сопоставление → dry run → активация → реальная загрузка через конвейер → мастер-записи; V0018 Control Plane, роль mdm:configure | DONE (CSV) |
@@ -2249,7 +2253,7 @@ barrier 21/21, v34 12/12 (0 утечек), v0030 28/28, capacity-селфтес�
 mutation 6/6, ack-gc 10/10, ack-recovery 9/9, backend build GREEN, genuine 100k gate-run GREEN
 с verified receipt (measured 100000/100/27688895/`cda39bb6…`/31.443).
 
-## P2-I3-CLOSEOUT — Metadata-driven multi-domain workplace + coherent release demo (IN PROGRESS)
+## P2-I3-CLOSEOUT — Metadata-driven multi-domain workplace + coherent release demo (ACCEPT / DONE @ `c9f66d1`)
 
 ```text
 Coordinate: P2-I3-CLOSEOUT
@@ -2346,9 +2350,22 @@ frontend ModelSummary ожидает domain/entityType, которых факт�
    `verify-invariants.sql` — оба через `tools/proposed/*` + human install; **решение владельца**.
 3. `verify-invariants` использует `prosrc`-substring проверки (pre-existing).
 
-Статус: **READY FOR REVIEW** — не DONE/ACCEPT. Bundle в main не устанавливался, NAS push не выполнялся,
-V0001–V0038 append-only, `.codex/config.toml` и `design/` не тронуты. Финальный статус и порядок
-(следующая координата — `P2-I4` Operations readiness) объявляет владелец после приёмки.
+Статус: **ACCEPT / DONE** — owner decision (2026-07-23) на HEAD `c9f66d1` (code HEAD `1516ed2`).
+Bundle в main не устанавливался, NAS push не выполнялся, V0001–V0038 append-only,
+`.codex/config.toml` и `design/` не тронуты.
+
+**Owner decisions по residuals (2026-07-23, зафиксированы окончательно):**
+
+1. Source display names (`erp`/`zup` вместо «ERP (SAP)»/«1С:ЗУП») — **не блокирует closeout**.
+   Зафиксирован в UAT/product-polish backlog; в `P2-I4` скрытно не протаскивается.
+2. Промоция `presentation-s1-acceptance/upgrade` в mandatory coverage выполняется вместе со
+   **следующим полноценным proposed bundle, создаваемым в рамках `P2-I4`**. Отдельный bundle
+   ради одной стадии сейчас не устанавливается.
+3. Pre-existing `prosrc`-substring проверки в `verify-invariants.sql` остаются известным
+   gate-debt; scope не расширяется без воспроизводимого обхода.
+
+Следующая roadmap-координата — **`P2-I4` Operations readiness** (текущий раунд: `P2-I4-D0`,
+read-only discovery + blueprint). `P2-I5`, UAT, `P3-I4` RC и `P3-I5` rollout не перенумеруются.
 
 ## Правило завершения итерации
 
