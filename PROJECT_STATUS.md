@@ -24,11 +24,14 @@
   `1516ed2`): metadata-driven multi-domain workplace + coherent release demo; Codd/Norman/Hoare —
   все APPROVE, 0 blocker'ов; installed full-gate — ALL QUALITY GATES PASSED (483s). Решения по
   трём residuals зафиксированы в разделе P2-I3-CLOSEOUT.
-- **Текущая координата: `P2-I4-D0` — READY FOR OWNER DECISION** — Operations readiness
-  discovery завершён: read-only ground truth (4 линзы), production operating model и blueprint
-  из трёх slices зафиксированы в разделе P2-I4-D0. Production-код в D0 не менялся; Terra не
-  запускалась; bundle не создавался/не устанавливался. Ждёт: owner decisions §9 раздела
-  P2-I4-D0, затем запуск реализации `P2-I4` по единому program prompt.
+- **Текущая координата: `P2-I4` — IN PROGRESS** — Operations readiness implementation
+  program запущен по единому owner prompt (2026-07-23). Все семь owner decisions D0 приняты
+  и заморожены (см. раздел «P2-I4 — Operations readiness (IN PROGRESS)»): single-host
+  controlled pilot, SLO, RPO ≤ 1ч / RTO ≤ 1ч same-host / ≤ 4ч clean-host, 7 daily + 4 weekly
+  encrypted off-host backups, один webhook alert destination, maintenance window вс 02:00–04:00
+  Europe/Moscow. Terra — единственный write-agent; три macro outcomes (A observability/alerting,
+  B backup/restore/DR, C runbooks/release operations) выполняются одним автономным маршрутом
+  до финального review (Codd, Hoare, независимый operator drill) и единого proposed bundle.
   Порядок далее: `P2-I4` Operations readiness → `P2-I5` NFR/Security → UAT →
   `P3-I4` Release Candidate → `P3-I5` Production rollout (без перенумерации).
 - `P2-I1` — PARTIAL/DEFERRED: Synology Git Server даёт только bare git (нет PR/required CI).
@@ -80,7 +83,7 @@ Exit gate: ...
 | `P2-I2` | Production-like staging | Реальные IdP/DB roles/secrets; deploy, migrate, smoke и E2E воспроизводимы | DONE |
 | `P2-I3` | Product UX и onboarding | Русское рабочее место MDM: Обзор, навигация, выбор вместо UUID, объяснения, browser acceptance | PARTIAL |
 | `P2-I3-CLOSEOUT` | Metadata-driven multi-domain workplace + coherent demo | Три типа мастер-данных в двух доменах проходят реальные пользовательские пути без supplier-specific UI, сырых кодов и backend-угадывания presentation semantics; Codd/Norman/Hoare без blocker'ов | ACCEPT / DONE (`c9f66d1`) |
-| `P2-I4` | Operations readiness | Метрики, логи, алерты, backup/restore и проверенные runbooks | D0 READY FOR OWNER DECISION |
+| `P2-I4` | Operations readiness | Метрики, логи, алерты, backup/restore и проверенные runbooks | IN PROGRESS |
 | `P2-I5` | NFR и security | Load/soak, concurrency, tenant penetration, dependency/license checks | PLANNED |
 | `P3-I1` | Supplier Stewardship vertical slice | Рабочий контур ответственного за данные (Обзор, Мастер-данные, Проверка дублей, Заявки, Качество) на реальных API; два раунда независимого UX-аудита пройдены (R1, R2); Публикации и онбординг источников вынесены в P3-I2 | ACCEPT |
 | `P3-I2` | Source onboarding & mapping vertical slice | Контур интеграционного специалиста: источник → CSV → объект → сопоставление → dry run → активация → реальная загрузка через конвейер → мастер-записи; V0018 Control Plane, роль mdm:configure | DONE (CSV) |
@@ -2562,6 +2565,74 @@ ops-стадии advisory. Разрыв CI↔full-gate (5/10 стадий) — �
 Статус: **READY FOR OWNER DECISION + IMPLEMENTATION** — не IN IMPLEMENTATION, не DONE, не
 ACCEPT. Terra не запускалась; staging не менялся; bundle не создавался/не устанавливался;
 runtime/migrations/OpenAPI/frontend/tools — без diff; NAS push не выполнялся.
+
+## P2-I4 — Operations readiness (IN PROGRESS)
+
+```text
+Coordinate: P2-I4
+Goal: Operations readiness for DataPulse v0.1 controlled production pilot
+Exit gate: независимый оператор наблюдает систему, получает различающие fire→clear alerts,
+восстанавливает clean disposable instance из зашифрованного backup в пределах RPO/RTO,
+исполняет deploy/upgrade/rollback/incident runbooks без скрытого знания автора; Codd и Hoare
+не имеют blocker'ов; единый финальный proposed bundle полностью проверен и ожидает human install.
+```
+
+Единый автономный implementation program (запущен 2026-07-23 поверх baseline `7c8783f`,
+P2-I4-D0 = READY FOR OWNER DECISION принят владельцем). Terra — единственный write-agent;
+внутренние slices не возвращаются владельцу; финальный статус может быть только
+READY FOR OWNER ACCEPTANCE / WAITING FOR HUMAN INSTALL.
+
+### Frozen owner decisions (не эскалируются повторно)
+
+**Release model.** DataPulse v0.1 — single-host controlled production pilot, не HA/enterprise
+GA. Docker Compose остаётся поддерживаемым deployment mechanism; один host — единый failure
+domain; management endpoints — только loopback/private management network; TLS termination —
+вне DataPulse (доверенный внешний контур); API и worker — один JVM; upgrade не zero-downtime.
+
+**SLO.** API/UI availability 99.0% за rolling 30 days; oldest actionable worker backlog
+p95 < 10 минут; внутренняя publication processing success ≥ 99% без скрытого dead-letter;
+Consumer Delivery freshness — в targetFreshnessSeconds конкретной subscription. SLO считается
+только после того, как S1 создаст реальные измеримые SLI. Validation/business rejection не
+считается infrastructure failure.
+
+**Recovery.** RPO ≤ 1 час; RTO: same-host ≤ 1 час, clean-host ≤ 4 часа. Backup model —
+логические backup обеих PostgreSQL DB (не PITR); retention 7 daily + 4 weekly; зашифрованная
+off-host copy обязательна; реальный production target задаётся оператором через
+secret/configuration; локальная acceptance — отдельный disposable external target, не compose
+volumes. Backup manifest содержит commit, image identifiers/digests, migration checksum digest,
+realm/config digest и временные метки — но не секреты. Consumer-owned replica вне backup
+boundary DataPulse (reference consumer — только restore oracle). Ad-hoc изменения Keycloak
+через Admin UI запрещены operating model: identity configuration восстанавливается как
+code/configuration.
+
+**Alerts.** Один конфигурируемый webhook destination, без pager в v0.1. Production URL —
+secret, не попадает в git. Acceptance — локальный disposable webhook receiver. Alert обязан
+реально перейти FIRING → RESOLVED; alert без доказанной доставки не считается реализованным.
+
+**Maintenance.** Еженедельное maintenance window: воскресенье 02:00–04:00 Europe/Moscow.
+Deploy, schema upgrade, restore, secret rotation и bundle install требуют human go/no-go.
+Production restore, reset, destructive cleanup и secret rotation не автоматизируются без
+человеческого подтверждения.
+
+**Принятые residual decisions.** Source display names erp/zup — в UAT/product-polish backlog;
+presentation-s1 acceptance/upgrade промотируются единым финальным proposed bundle P2-I4;
+pre-existing prosrc-substring debt не расширяется без воспроизводимого обхода; CI coverage gap
+не закрывается в P2-I4; capacity contract не расширяется сверх 100000 projected records
+(~27.7 MB).
+
+### Ход работ
+
+- **Scout-сверка live-кода с D0 blueprint (2026-07-23): противоречий нет.** Подтверждено
+  чтением кода: micrometer-registry-prometheus отсутствует (только spring-boot-starter-actuator,
+  exposure `health,info,prometheus` не материализуется); `PipelineWorker` — `@Scheduled poll()`
+  в том же JVM без heartbeat; `ProblemDetailsHandler.problem()` штампует случайный `requestId`
+  (строка 72), не связанный с логами; `Db.java` — ArrayBlockingQueue-пул, исчерпание → 422;
+  compose: loopback-only порты, `SPRING_PROFILES_ACTIVE=production` без production-профиля,
+  без resource limits, web без healthcheck; backup-скриптов 0; staging живой (5 контейнеров
+  healthy). Sol не вызывался — контраргументов frozen decisions нет.
+- Далее: Outcome A (observability/alerting) → Outcome B (backup/restore/DR) → Outcome C
+  (runbooks, independent drill, единый финальный proposed bundle) → Codd/Hoare/operator drill →
+  максимум один consolidated correction-pass → полная регрессия → финальный отчёт.
 
 ## Правило завершения итерации
 
