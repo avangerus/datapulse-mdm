@@ -383,8 +383,14 @@ async function main() {
       tokens.ingest = await passwordToken("ingest-user", dotenv.INGEST_USER_PASSWORD);
       tokens.reviewer = await passwordToken("reviewer-user", dotenv.REVIEWER_USER_PASSWORD);
       const correlationId = randomUUID();
-      const bad = await api("POST", "/source-records", tokens.ingest, {}, undefined, { "X-Correlation-Id": correlationId });
-      if (bad.status < 400 || bad.status >= 500) throw new Error(`invalid body expected 4xx, got ${bad.status}`);
+      // A well-formed body with a WRONG checksum: rejected by the application's checksum
+      // authority as a ProblemDetail (the raw parser-limit shape is pinned by the frozen
+      // numeric corpus to Spring's default body and deliberately carries no ProblemDetail).
+      const bad = await api("POST", "/source-records", tokens.ingest, {
+        sourceSystem: "opsacc", sourceEntityType: "s3probe", externalId: `s3-${Date.now()}`,
+        schemaVersion: 1, payload: { legalName: "S3 Probe" }, checksum: "0".repeat(64),
+      }, undefined, { "X-Correlation-Id": correlationId });
+      if (bad.status < 400 || bad.status >= 500) throw new Error(`checksum-mismatch probe expected 4xx problem, got ${bad.status}: ${JSON.stringify(bad.body).slice(0, 200)}`);
       const requestId = bad.body?.requestId;
       if (!requestId) throw new Error(`problem response carries no requestId: ${JSON.stringify(bad.body).slice(0, 200)}`);
       const headerId = bad.headers.get("x-request-id");
