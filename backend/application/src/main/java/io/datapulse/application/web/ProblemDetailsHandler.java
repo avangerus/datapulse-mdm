@@ -79,21 +79,23 @@ public class ProblemDetailsHandler {
     }
 
     // P2-I4: every error that reaches the web layer must carry the request's requestId, or an
-    // operator cannot correlate the user-visible failure with logs/audit. Unreadable bodies are
-    // ordinary 400s; anything else unhandled is a 500 whose detail deliberately stays generic
-    // (internal messages can echo SQL/state) — the requestId is the pointer to the full story
-    // in the structured log.
-    @ExceptionHandler(org.springframework.http.converter.HttpMessageNotReadableException.class)
-    ProblemDetail unreadable(org.springframework.http.converter.HttpMessageNotReadableException exception) {
-        return problem(HttpStatus.BAD_REQUEST, "Invalid request body", "The request body cannot be read");
-    }
-
+    // operator cannot correlate the user-visible failure with logs/audit. Anything unhandled is
+    // a 500 whose detail deliberately stays generic (internal messages can echo SQL/state) —
+    // the requestId is the pointer to the full story in the structured log.
     @ExceptionHandler(Exception.class)
     ProblemDetail unexpected(Exception exception) throws Exception {
         // Security decisions belong to the security filter chain (401/403), never to this
         // advice — rethrow so ExceptionTranslationFilter keeps its semantics.
         if (exception instanceof org.springframework.security.access.AccessDeniedException
                 || exception instanceof org.springframework.security.core.AuthenticationException) {
+            throw exception;
+        }
+        // The frozen numeric-boundary corpus PINS the parser-limit rejection to Spring's
+        // default body-not-readable shape (no ProblemDetail type/detail): rethrow so
+        // DefaultHandlerExceptionResolver keeps producing exactly that classic 400. The
+        // response still carries X-Request-Id and the access log still records the requestId,
+        // so operator correlation survives without touching the frozen contract.
+        if (exception instanceof org.springframework.http.converter.HttpMessageNotReadableException) {
             throw exception;
         }
         // Framework web exceptions (missing header/parameter, unknown path, wrong method, ...)

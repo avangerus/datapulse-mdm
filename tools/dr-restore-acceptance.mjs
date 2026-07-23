@@ -323,28 +323,44 @@ async function main() {
       ];
       let consumerToken = null;
       let current = null;
+      const attempts = [];
       for (const [clientId, secretVar] of candidates) {
         const token = await clientToken(clientId, secretVar);
-        const subscriptions = await api("GET", "/delivery/subscriptions", token, undefined, 200);
-        for (const sub of subscriptions.body.items ?? []) {
-          const response = await api("GET", `/delivery/subscriptions/${sub.id}/snapshots/current`, token, undefined);
+        const claims = decodeJwt(token);
+        const subscriptions = await api("GET", "/delivery/subscriptions", token, undefined);
+        if (subscriptions.status !== 200) {
+          attempts.push(`${clientId}: HTTP ${subscriptions.status} (token iss=${claims.iss} sub=${claims.sub} azp=${claims.azp} tenant=${claims.tenant_id})`);
+          continue;
+        }
+        // The subscriptions endpoint returns a BARE ARRAY of {subscriptionId, ...} items.
+        const subs = Array.isArray(subscriptions.body) ? subscriptions.body : (subscriptions.body?.items ?? []);
+        for (const sub of subs) {
+          const subscriptionId = sub.subscriptionId ?? sub.id;
+          const response = await api("GET", `/delivery/subscriptions/${subscriptionId}/snapshots/current`, token, undefined);
           if (response.status === 200 && response.body.state === "READY") { consumerToken = token; current = response.body; break; }
+          attempts.push(`${clientId}/${subscriptionId}: current -> ${response.status} state=${response.body?.state ?? "-"}`);
         }
         if (current) break;
+        if (!subs.length) attempts.push(`${clientId}: 200 but zero subscriptions`);
       }
-      if (!current) throw new Error("restored instance offers no READY current snapshot to any reference consumer");
-      const dbSha = restoredPsql(CLEAN_PROJECT, `SELECT stream_sha256 FROM mdm_delivery.delivery_snapshot WHERE id='${current.id}';`);
+      if (!current) {
+        const registered = restoredPsql(CLEAN_PROJECT,
+          "SELECT string_agg(iss || '#' || sub || '#' || coalesce(azp,'-') || '#' || active, ' | ') FROM mdm_delivery.delivery_consumer;");
+        throw new Error(`no reference consumer reached a READY current snapshot: [${attempts.join("; ")}]; registered consumers: ${registered}`);
+      }
+      const snapshotId = current.snapshotId;
+      const dbSha = restoredPsql(CLEAN_PROJECT, `SELECT stream_sha256 FROM mdm_delivery.delivery_snapshot WHERE id='${snapshotId}';`);
       const parts = [];
       for (let part = 1; part <= current.partCount; part++) {
-        const response = await fetch(`${API}/delivery/snapshots/${current.id}/parts/${part}`,
+        const response = await fetch(`${API}/delivery/snapshots/${snapshotId}/parts/${part}`,
           { headers: { Authorization: `Bearer ${consumerToken}`, "X-Correlation-Id": randomUUID() } });
         if (response.status !== 200) throw new Error(`part ${part} -> ${response.status}`);
         parts.push(Buffer.from(await response.arrayBuffer()));
       }
       const streamSha = sha256(Buffer.concat(parts));
       if (streamSha !== dbSha) throw new Error(`restored payload stream sha ${streamSha.slice(0, 12)} != stored ${dbSha.slice(0, 12)}`);
-      const ack = await api("POST", `/delivery/snapshots/${current.id}/ack`, consumerToken, { outcome: "INSTALLED" }, 202);
-      return `snapshot ${current.id.slice(0, 8)} re-fetched (${current.partCount} part(s)); stream sha256 matches stored (${streamSha.slice(0, 12)}); ACK INSTALLED 202 (${ack.body?.commandId ? "receipted" : "accepted"})`;
+      const ack = await api("POST", `/delivery/snapshots/${snapshotId}/ack`, consumerToken, { outcome: "INSTALLED" }, 202);
+      return `snapshot ${snapshotId.slice(0, 8)} re-fetched (${current.partCount} part(s)); stream sha256 matches stored (${streamSha.slice(0, 12)}); ACK INSTALLED 202 (${ack.body?.commandId ? "receipted" : "accepted"})`;
     });
 
     // ---------------------------------------------------------------- D8 same-host re-restore (RTO)
