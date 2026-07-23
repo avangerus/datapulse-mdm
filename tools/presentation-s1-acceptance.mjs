@@ -18,7 +18,9 @@
 //
 // Usage: node tools/presentation-s1-acceptance.mjs
 
-import { randomUUID } from "node:crypto";
+import { createHash, createHmac, randomUUID } from "node:crypto";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join, resolve as resolvePath } from "node:path";
 import {
   startDatabase, stopDatabase, setRolePasswords, roleUrl,
   psql, psqlValue, sha256Hex, parseError, PsqlSession, observeBlocked, lastLine,
@@ -32,6 +34,86 @@ const results = [];
 function record(name, passed, detail) {
   results.push({ name, passed });
   process.stdout.write(`[${passed ? "PASS" : "FAIL"}] ${name}${detail ? " -- " + detail : ""}\n`);
+}
+
+// =====================================================================
+// P2-I4 promotion: child-proof completion receipt + primary-observation line (the exact
+// tools/delivery-v0034-upgrade.mjs discipline), so this probe can be a MANDATORY full-gate
+// stage whose acceptance is anchored on the runner OBSERVING a real spawn, not on a receipt
+// that a parent holding the same inputs could compute without running anything.
+// =====================================================================
+const PRES_ACCEPT_PROTOCOL = "datapulse-presentation-s1-acceptance/1";
+const PRES_ACCEPT_ROOT = resolvePath(import.meta.dirname, "..");
+
+// sha256 over the exact bytes of the migrations whose live behaviour this probe certifies.
+export function presentationS1AcceptanceOracleDigest(root) {
+  const dir = join(root, "database", "migrations");
+  const files = readdirSync(dir).filter((f) => /^V00(37|38)__.*\.sql$/u.test(f)).sort();
+  const h = createHash("sha256");
+  for (const f of files) h.update(readFileSync(join(dir, f)));
+  return h.digest("hex");
+}
+
+const PRES_ACCEPT_MANDATORY_CHECKS = [
+  "consistency: two models in one domain with the same domainLabel both publish",
+  "N5: conflicting domainLabel is rejected before side effects (23514, 0 published/audit/outbox)",
+  "N5c: concurrent first-publishers serialize on the domain lock; the loser is rejected (23514)",
+  "N7: another tenant may use a different domainLabel for the same domain, isolated from tenant A",
+  "search: declared attributes are searchable, undeclared payload fields are NOT (allowlist)",
+  "V0038: publish with an undeclared approval policy is rejected (22023, fail-closed)",
+  "database/verify-invariants.sql passes on the full chain V0001..V0038",
+];
+
+function presAcceptReceiptMessage({ challenge, oracleDigest, executedNames, count }) {
+  return [PRES_ACCEPT_PROTOCOL, challenge, oracleDigest, executedNames.join(""), String(count)].join("\n");
+}
+
+export function verifyPresentationS1AcceptanceReceipt({ root, receiptPath, challenge, secret }) {
+  let receipt;
+  try { receipt = JSON.parse(readFileSync(receiptPath, "utf8")); }
+  catch (error) { return { ok: false, reason: `receipt unreadable at ${receiptPath} (${error.message}) — the acceptance probe did not run to completion` }; }
+  if (receipt.protocol !== PRES_ACCEPT_PROTOCOL) return { ok: false, reason: `receipt protocol mismatch (${receipt.protocol})` };
+  if (receipt.challenge !== challenge) return { ok: false, reason: "receipt challenge does not match this run's challenge" };
+  const oracleDigest = presentationS1AcceptanceOracleDigest(root);
+  if (receipt.oracleDigest !== oracleDigest) return { ok: false, reason: "receipt migration-oracle digest does not match the on-disk V0037/V0038" };
+  const executed = Array.isArray(receipt.executedNames) ? [...receipt.executedNames].sort() : [];
+  const mandatory = [...PRES_ACCEPT_MANDATORY_CHECKS].sort();
+  if (executed.length !== mandatory.length || executed.some((n, i) => n !== mandatory[i])) {
+    return { ok: false, reason: "receipt executed-check set is not exactly the mandatory set" };
+  }
+  if (receipt.count !== executed.length) return { ok: false, reason: "receipt count does not match its executed set" };
+  const expected = createHmac("sha256", secret)
+    .update(presAcceptReceiptMessage({ challenge, oracleDigest, executedNames: executed, count: receipt.count }))
+    .digest("hex");
+  if (typeof receipt.hmac !== "string" || receipt.hmac.length !== expected.length) return { ok: false, reason: "receipt hmac missing or malformed" };
+  let diff = 0;
+  for (let i = 0; i < expected.length; i++) diff |= expected.charCodeAt(i) ^ receipt.hmac.charCodeAt(i);
+  if (diff !== 0) return { ok: false, reason: "receipt hmac does not verify under this run's secret" };
+  return { ok: true, reason: "ok", proof: receipt.hmac };
+}
+
+const PRES_ACCEPT_OBSERVE_MARK = "[presentation-s1-acceptance-observed]";
+function emitPresAcceptObservation(checks) {
+  const nonce = process.env.PRESENTATION_S1_ACCEPTANCE_RECEIPT_OBSERVE_NONCE;
+  if (!nonce) return;
+  const resultsDigest = createHash("sha256").update(Buffer.from(checks.map((c) => `${c.name}=${c.passed}`).join("|"), "utf8")).digest("hex");
+  process.stdout.write(`${PRES_ACCEPT_OBSERVE_MARK} ${PRES_ACCEPT_PROTOCOL} ${nonce} ${resultsDigest}\n`);
+}
+
+function writePresAcceptReceipt(checks) {
+  const passedNames = new Set(checks.filter((c) => c.passed).map((c) => c.name));
+  const executedNames = [...PRES_ACCEPT_MANDATORY_CHECKS].filter((n) => passedNames.has(n)).sort();
+  const allPassed = checks.every((c) => c.passed) && executedNames.length === PRES_ACCEPT_MANDATORY_CHECKS.length;
+  const rp = process.env.PRESENTATION_S1_ACCEPTANCE_RECEIPT_PATH;
+  const rc = process.env.PRESENTATION_S1_ACCEPTANCE_RECEIPT_CHALLENGE;
+  const rs = process.env.PRESENTATION_S1_ACCEPTANCE_RECEIPT_SECRET;
+  if (!allPassed || !rp || !rc || !rs) return null;
+  const oracleDigest = presentationS1AcceptanceOracleDigest(PRES_ACCEPT_ROOT);
+  const count = executedNames.length;
+  const hmac = createHmac("sha256", rs)
+    .update(presAcceptReceiptMessage({ challenge: rc, oracleDigest, executedNames, count })).digest("hex");
+  writeFileSync(rp, JSON.stringify({ protocol: PRES_ACCEPT_PROTOCOL, challenge: rc, oracleDigest, executedNames, count, hmac }));
+  return rp;
 }
 
 // A minimal but real published-model definition carrying presentation.domainLabel.
@@ -239,15 +321,22 @@ async function main() {
     verify.status === 0, verify.status === 0 ? "exit 0" : `exit ${verify.status}: ${(verify.stderr || verify.stdout || "").slice(0, 300)}`);
 
   const passed = results.filter((r) => r.passed).length;
+  emitPresAcceptObservation(results);
+  writePresAcceptReceipt(results);
   process.stdout.write(`\nPRESENTATION-S1: ${passed}/${results.length} ${passed === results.length ? "PASS" : "FAIL"}\n`);
   if (passed !== results.length) process.exitCode = 1;
 }
 
-try {
-  await main();
-} catch (error) {
-  process.stderr.write(`\nPRESENTATION-S1 FAILED: ${error.stack || error.message}\n`);
-  process.exitCode = 1;
-} finally {
-  stopDatabase(CONTAINER);
+// Import guard: the full-gate runner imports the receipt verifier from this module; only a
+// direct spawn runs the probe.
+const { pathToFileURL } = await import("node:url");
+if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
+  try {
+    await main();
+  } catch (error) {
+    process.stderr.write(`\nPRESENTATION-S1 FAILED: ${error.stack || error.message}\n`);
+    process.exitCode = 1;
+  } finally {
+    stopDatabase(CONTAINER);
+  }
 }

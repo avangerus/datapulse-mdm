@@ -20,17 +20,19 @@
 // Reuses tools/probe-concurrency.mjs helpers; mirrors tools/upgrade-probe.mjs's partial-migration
 // docker pattern. Usage: node tools/presentation-s1-upgrade.mjs
 
-import { randomUUID } from "node:crypto";
+import { createHash, createHmac, randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { readdirSync } from "node:fs";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { stopDatabase, psql, psqlValue, setRolePasswords, roleUrl, parseError, sha256Hex } from "./probe-concurrency.mjs";
 
 const ROOT = resolve(fileURLToPath(import.meta.url), "..", "..");
 const POSTGRES_IMAGE = "postgres:18.4-alpine3.23";
 const PG_PW = "upgradeharness";
-const DEFAULT_NAMESPACE = "presentation-upgrade-db-";
+// Run-scoped namespace when spawned by the full-gate runner (safe signal-sweep of exactly this
+// run's containers), with the historical fixed prefix for standalone/CI runs.
+const DEFAULT_NAMESPACE = process.env.PROBE_CONTAINER_NAMESPACE ?? "presentation-upgrade-db-";
 const DOCKER_ENV = { ...process.env, MSYS_NO_PATHCONV: "1" };
 const jb = (json) => `$j$${json}$j$::jsonb`;
 
@@ -51,6 +53,83 @@ const results = [];
 function record(id, name, passed, detail) {
   results.push({ id, name, passed });
   process.stdout.write(`[upgrade ${id}] ${passed ? "PASS" : "FAIL"}: ${name}${detail ? " -- " + detail : ""}\n`);
+}
+
+// =====================================================================
+// P2-I4 promotion: child-proof completion receipt + primary-observation line (the exact
+// tools/delivery-v0034-upgrade.mjs discipline) so this populated-upgrade probe can be a
+// MANDATORY full-gate stage anchored on an OBSERVED real spawn.
+// =====================================================================
+const PRES_UPG_PROTOCOL = "datapulse-presentation-s1-upgrade/1";
+
+export function presentationS1UpgradeOracleDigest(root) {
+  const dir = join(root, "database", "migrations");
+  const files = readdirSync(dir).filter((f) => /^V00(37|38)__.*\.sql$/u.test(f)).sort();
+  const h = createHash("sha256");
+  for (const f of files) h.update(readFileSync(join(dir, f)));
+  return h.digest("hex");
+}
+
+const PRES_UPG_MANDATORY_CHECKS = [
+  "throwaway postgres built; only V0001..V0037 applied (V0038 withheld)",
+  "legacy no-presentation 'supplier' model publishes on the V0037 baseline",
+  "V0038 applies with exit 0 on the populated database",
+  "legacy no-presentation model still re-publishes after V0038 (invariant skips unlabeled models)",
+  "domainLabel invariant is active after V0038: labeled model publishes, conflicting label rejected (23514, 0 side effect)",
+  "restored validation: undeclared approval policy is rejected (22023, 0 published) -- the fallen full-gate case",
+  "database/verify-invariants.sql passes on V0001..V0038 (the fallen full-gate oracle)",
+];
+
+function presUpgReceiptMessage({ challenge, oracleDigest, executedNames, count }) {
+  return [PRES_UPG_PROTOCOL, challenge, oracleDigest, executedNames.join(""), String(count)].join("\n");
+}
+
+export function verifyPresentationS1UpgradeReceipt({ root, receiptPath, challenge, secret }) {
+  let receipt;
+  try { receipt = JSON.parse(readFileSync(receiptPath, "utf8")); }
+  catch (error) { return { ok: false, reason: `receipt unreadable at ${receiptPath} (${error.message}) — the upgrade probe did not run to completion` }; }
+  if (receipt.protocol !== PRES_UPG_PROTOCOL) return { ok: false, reason: `receipt protocol mismatch (${receipt.protocol})` };
+  if (receipt.challenge !== challenge) return { ok: false, reason: "receipt challenge does not match this run's challenge" };
+  const oracleDigest = presentationS1UpgradeOracleDigest(root);
+  if (receipt.oracleDigest !== oracleDigest) return { ok: false, reason: "receipt migration-oracle digest does not match the on-disk V0037/V0038" };
+  const executed = Array.isArray(receipt.executedNames) ? [...receipt.executedNames].sort() : [];
+  const mandatory = [...PRES_UPG_MANDATORY_CHECKS].sort();
+  if (executed.length !== mandatory.length || executed.some((n, i) => n !== mandatory[i])) {
+    return { ok: false, reason: "receipt executed-check set is not exactly the mandatory set" };
+  }
+  if (receipt.count !== executed.length) return { ok: false, reason: "receipt count does not match its executed set" };
+  const expected = createHmac("sha256", secret)
+    .update(presUpgReceiptMessage({ challenge, oracleDigest, executedNames: executed, count: receipt.count }))
+    .digest("hex");
+  if (typeof receipt.hmac !== "string" || receipt.hmac.length !== expected.length) return { ok: false, reason: "receipt hmac missing or malformed" };
+  let diff = 0;
+  for (let i = 0; i < expected.length; i++) diff |= expected.charCodeAt(i) ^ receipt.hmac.charCodeAt(i);
+  if (diff !== 0) return { ok: false, reason: "receipt hmac does not verify under this run's secret" };
+  return { ok: true, reason: "ok", proof: receipt.hmac };
+}
+
+const PRES_UPG_OBSERVE_MARK = "[presentation-s1-upgrade-observed]";
+function emitPresUpgObservation(checks) {
+  const nonce = process.env.PRESENTATION_S1_UPGRADE_RECEIPT_OBSERVE_NONCE;
+  if (!nonce) return;
+  const resultsDigest = createHash("sha256").update(Buffer.from(checks.map((c) => `${c.name}=${c.passed}`).join("|"), "utf8")).digest("hex");
+  process.stdout.write(`${PRES_UPG_OBSERVE_MARK} ${PRES_UPG_PROTOCOL} ${nonce} ${resultsDigest}\n`);
+}
+
+function writePresUpgReceipt(checks) {
+  const passedNames = new Set(checks.filter((c) => c.passed).map((c) => c.name));
+  const executedNames = [...PRES_UPG_MANDATORY_CHECKS].filter((n) => passedNames.has(n)).sort();
+  const allPassed = checks.every((c) => c.passed) && executedNames.length === PRES_UPG_MANDATORY_CHECKS.length;
+  const rp = process.env.PRESENTATION_S1_UPGRADE_RECEIPT_PATH;
+  const rc = process.env.PRESENTATION_S1_UPGRADE_RECEIPT_CHALLENGE;
+  const rs = process.env.PRESENTATION_S1_UPGRADE_RECEIPT_SECRET;
+  if (!allPassed || !rp || !rc || !rs) return null;
+  const oracleDigest = presentationS1UpgradeOracleDigest(ROOT);
+  const count = executedNames.length;
+  const hmac = createHmac("sha256", rs)
+    .update(presUpgReceiptMessage({ challenge: rc, oracleDigest, executedNames, count })).digest("hex");
+  writeFileSync(rp, JSON.stringify({ protocol: PRES_UPG_PROTOCOL, challenge: rc, oracleDigest, executedNames, count, hmac }));
+  return rp;
 }
 
 function startDatabaseUpTo(cutoff) {
@@ -194,15 +273,21 @@ async function main() {
   return container;
 }
 
-let container;
-try {
-  container = await main();
-} catch (error) {
-  process.stderr.write(`\nPRESENTATION-S1-UPGRADE FAILED: ${error.stack || error.message}\n`);
-  process.exitCode = 1;
-} finally {
-  stopDatabase(container);
+// Import guard: the full-gate runner imports the receipt verifier from this module; only a
+// direct spawn runs the probe.
+if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
+  let container;
+  try {
+    container = await main();
+  } catch (error) {
+    process.stderr.write(`\nPRESENTATION-S1-UPGRADE FAILED: ${error.stack || error.message}\n`);
+    process.exitCode = 1;
+  } finally {
+    stopDatabase(container);
+  }
+  const passed = results.filter((r) => r.passed).length;
+  emitPresUpgObservation(results);
+  writePresUpgReceipt(results);
+  process.stdout.write(`\nPRESENTATION-S1-UPGRADE: ${passed}/${results.length} ${passed === results.length && results.length === 7 ? "PASS" : "FAIL"}\n`);
+  if (passed !== results.length || results.length !== 7) process.exitCode = 1;
 }
-const passed = results.filter((r) => r.passed).length;
-process.stdout.write(`\nPRESENTATION-S1-UPGRADE: ${passed}/${results.length} ${passed === results.length && results.length === 7 ? "PASS" : "FAIL"}\n`);
-if (passed !== results.length || results.length !== 7) process.exitCode = 1;

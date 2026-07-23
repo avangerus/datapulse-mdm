@@ -837,6 +837,67 @@ retention-секцию capacity GREEN (tombstone SNAP hold MAX ≈ 9 ms из 5 �
   `delivery-gate-proof-mutation-battery` C4 parent-mutant RED → INSTALL_FAULT install/rollback. Bundle НЕ
   устанавливается этим проходом.
 
+### P2-I4 — operations readiness: промоция presentation-проб + V0039 observability oracle + защита операционных скриптов
+
+Единый финальный bundle итерации P2-I4 (frozen owner decisions: presentation-s1
+acceptance/upgrade промотируются именно этим bundle; standard gate остаётся быстрым,
+тяжёлый clean-host restore и operational drill выделены в ОТДЕЛЬНЫЙ release/DR-гейт).
+
+**full-gate-runner.mjs:**
+1. ТРИ новые ОБЯЗАТЕЛЬНЫЕ STANDARD child-proof стадии в точном шаблоне
+   `stageDeliveryV34Upgrade()` (runTrackedCapture + primary-observation nonce + независимая
+   верификация child-расписки + stage-расписка, привязанная к proof):
+   - `presentation-acceptance` → `tools/presentation-s1-acceptance.mjs` (V0037 domainLabel
+     инвариант live: конфликт 23514 без side effect, TOCTOU-free под реальной конкуренцией,
+     cross-tenant изоляция, search-allowlist, V0038 restored validations,
+     verify-invariants на V0001..V0038);
+   - `presentation-upgrade` → `tools/presentation-s1-upgrade.mjs` (populated V0037 → V0038
+     upgrade oracle — падший full-gate кейс 22023 восстановлен);
+   - `ops-v0039-upgrade` → `tools/ops-v0039-upgrade.mjs` (clean V0001..V0039 least-privilege
+     поверхность двух read-only observability-функций: EXECUTE только app_worker, STABLE;
+     populated V0038 → V0039: rows+schema byte-identical, backlog/delivery агрегаты равны
+     ТОЧНО засеянной правде включая deliverability-правило unvalidated-ack, live 42501 для
+     app_runtime, anti-vacuous drain-мутация).
+   Оба presentation-проба и ops-оракул несут child-proof HMAC-расписку
+   (challenge/secret/observe-nonce от рана, digest соответствующих миграций, точный состав
+   mandatory-checks) — приняты только через OBSERVED-приёмку.
+2. `verifyMandatoryStageReceipts()` передаёт quality-gate receipt path/challenge/secret всех
+   трёх новых стадий (PRESENTATION_S1_ACCEPTANCE_RECEIPT_* / PRESENTATION_S1_UPGRADE_RECEIPT_* /
+   OPS_V39_UPGRADE_RECEIPT_*).
+
+**quality-gate.mjs:**
+3. `MANDATORY_STAGE_NAMES` += `presentation-acceptance`, `presentation-upgrade`,
+   `ops-v0039-upgrade` (авторитетная расписочная проверка); `CHILD_PROOF_STAGES` — их
+   независимая ре-верификация.
+4. Три новых pinned-sha гейта `PRESENTATION_ACCEPTANCE` / `PRESENTATION_UPGRADE` /
+   `OPS_V39_UPGRADE` через общий `checkChildProofStage` (пин байтов пробы + импорт verifier +
+   точный observed-вызов + observeNonce/observeMark в receipt-конфиге).
+5. Поведенческая deny-матрица `gateHookIntegrity` расширена: установленный pre-tool обязан
+   ОТКАЗАТЬ Bash-записи каждого из восьми новых замороженных файлов (см. ниже).
+
+**pre-tool.mjs:**
+6. В `PROTECTED_PATHS` / `PROTECTED_NAME_PATTERN` добавлены: промотированные оракулы
+   `presentation-s1-acceptance.mjs`, `presentation-s1-upgrade.mjs`, `ops-v0039-upgrade.mjs`
+   и защищённые операционные скрипты P2-I4 `backup.mjs`, `restore.mjs`,
+   `ops-observability-acceptance.mjs`, `dr-restore-acceptance.mjs`, `release-dr-gate.mjs`
+   (их integrity — несущая для release/DR-гейта: шифрование бэкапов, fail-closed restore,
+   fire→clear alert-приёмка, populated DR-оракул). Их канонические single-line
+   `node tools/<name>.mjs`-формы добавлены в Bash exec-allowlist (оператор и drill-агент
+   должны уметь их запускать).
+
+**full-gate.mjs (trust root):**
+7. `RUNNER_SHA256` перепинован на новый runner.
+
+**Осознанные решения состава (зафиксированы, не упущения):**
+- Тяжёлые суиты (`ops-observability-acceptance.mjs` ~45 мин на собственном disposable-стеке;
+  `dr-restore-acceptance.mjs` ~15 мин против живого populated staging) в standard full-gate НЕ
+  проведены: frozen owner decision разделяет standard gate и release/DR-гейт. Их
+  оркестрирует `tools/release-dr-gate.mjs` (замороженный этим bundle) — запускается
+  оператором на pilot-хосте по runbooks (weekly-maintenance/RC-процесс); суиты сами
+  fail-closed и пишут evidence в `~/.datapulse/release-dr-evidence/`.
+- `.github/workflows/quality-gates.yml` по-прежнему не меняется (прецедент Аудита-8 /
+  S3a: авторитетное принуждение — mandatory-стадии full-gate, CI-разрыв — принятый residual).
+
 ## Принципиальная граница (не решается внутри репозитория)
 
 Текстовый hook не может остановить команду, которая **не упоминает** защищённый путь:
