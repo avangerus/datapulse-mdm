@@ -1,0 +1,161 @@
+# P2-I4 — DataPulse alert rules. Thresholds come from the accepted operating model (P2-I4-D0):
+# heartbeat stale -> critical; backlog oldest > 30m warning / > 2h critical; dead-letter > 0;
+# freshness beyond the subscription's contracted window; pool exhaustion; disk < 20% / < 10%;
+# DB/Keycloak unreachable -> critical; backup age beyond RPO. Every alert is self-clearing
+# (state-based expressions), and every green signal here has a distinguishing fault in
+# tools/ops-observability-acceptance.mjs. Validation/business rejections are NOT alerted —
+# they are product outcomes, not infrastructure failures.
+groups:
+  - name: datapulse-availability
+    rules:
+      - alert: DataPulseAppDown
+        expr: up{job="datapulse-app"} == 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "DataPulse application is not scrapeable"
+          runbook: "runbooks/incident-db-outage.md / incident-app-down"
+      - alert: DataPulseDatabaseDown
+        expr: min without(dependency) (datapulse_dependency_up{dependency=~"database|database-worker"}) == 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "PostgreSQL is unreachable from the application (out-of-pool probe failing)"
+          runbook: "runbooks/incident-db-outage.md"
+      - alert: DataPulseKeycloakDown
+        expr: datapulse_dependency_up{dependency="keycloak"} == 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "Identity provider (Keycloak) is unreachable — logins/token refresh will fail"
+          runbook: "runbooks/incident-keycloak-outage.md"
+
+  - name: datapulse-worker
+    rules:
+      - alert: DataPulseWorkerUnhealthy
+        expr: datapulse_worker_healthy == 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "Pipeline worker heartbeat is stale (silent death / persistent tick failure)"
+          runbook: "runbooks/incident-worker-stale.md"
+      - alert: DataPulseBacklogAgeWarning
+        expr: max by(consumer) (datapulse_pipeline_backlog_oldest_seconds) > 1800
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Oldest actionable backlog event is over 30 minutes old"
+          runbook: "runbooks/incident-backlog-growth.md"
+      - alert: DataPulseBacklogAgeCritical
+        expr: max by(consumer) (datapulse_pipeline_backlog_oldest_seconds) > 7200
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "Oldest actionable backlog event is over 2 hours old"
+          runbook: "runbooks/incident-backlog-growth.md"
+      - alert: DataPulsePublicationDeadLetter
+        expr: datapulse_delivery_dead_letter_events > 0
+        for: 1m
+        labels: { severity: warning }
+        annotations:
+          summary: "Dead-lettered pipeline events exist (hidden publication loss)"
+          runbook: "runbooks/incident-backlog-growth.md"
+
+  - name: datapulse-delivery
+    rules:
+      - alert: DataPulseDeliveryStale
+        expr: datapulse_delivery_freshness_stale > 0
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "Consumer delivery freshness violated (installed snapshot older than its target window)"
+          runbook: "runbooks/incident-delivery-freshness.md"
+      - alert: DataPulseDeliveryAckFailed
+        expr: datapulse_delivery_ack_failed > 0
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "A consumer's effective acknowledgement is FAILED"
+          runbook: "runbooks/incident-delivery-freshness.md"
+      - alert: DataPulseSnapshotBuildStuck
+        expr: datapulse_delivery_snapshots_building_oldest_seconds > 900
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "A delivery snapshot has been BUILDING for over 15 minutes"
+          runbook: "runbooks/incident-delivery-freshness.md"
+      - alert: DataPulseGcBacklogStuck
+        expr: datapulse_delivery_reclaimed_pending_cleanup > 0
+        for: 30m
+        labels: { severity: warning }
+        annotations:
+          summary: "RECLAIMED snapshots keep residual payload — bounded GC is not draining"
+          runbook: "runbooks/incident-delivery-freshness.md"
+
+  - name: datapulse-resources
+    rules:
+      - alert: DataPulsePoolExhausted
+        expr: increase(datapulse_db_pool_exhausted_total[5m]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "Connection-pool borrow timeouts occurred (requests answered 503)"
+          runbook: "runbooks/incident-pool-exhaustion.md"
+      - alert: DataPulsePoolExhaustedSustained
+        expr: increase(datapulse_db_pool_exhausted_total[5m]) > 0
+        for: 10m
+        labels: { severity: critical }
+        annotations:
+          summary: "Connection-pool exhaustion is sustained for 10+ minutes"
+          runbook: "runbooks/incident-pool-exhaustion.md"
+      - alert: DataPulseScratchDiskLow
+        expr: datapulse_scratch_disk_free_bytes / datapulse_scratch_disk_total_bytes < 0.20
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "Application scratch space (writable tmpfs) is below 20% free"
+          runbook: "runbooks/incident-disk-pressure.md"
+      - alert: DataPulseScratchDiskCritical
+        expr: datapulse_scratch_disk_free_bytes / datapulse_scratch_disk_total_bytes < 0.10
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "Application scratch space (writable tmpfs) is below 10% free"
+          runbook: "runbooks/incident-disk-pressure.md"
+      - alert: HostDiskLow
+        expr: node_filesystem_avail_bytes{mountpoint="/", fstype!~"tmpfs|ramfs|overlay"} / node_filesystem_size_bytes{mountpoint="/", fstype!~"tmpfs|ramfs|overlay"} < 0.20
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Host root filesystem below 20% free"
+          runbook: "runbooks/incident-disk-pressure.md"
+      - alert: HostDiskCritical
+        expr: node_filesystem_avail_bytes{mountpoint="/", fstype!~"tmpfs|ramfs|overlay"} / node_filesystem_size_bytes{mountpoint="/", fstype!~"tmpfs|ramfs|overlay"} < 0.10
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "Host root filesystem below 10% free"
+          runbook: "runbooks/incident-disk-pressure.md"
+
+  - name: datapulse-meta
+    rules:
+      - alert: DataPulseObservabilityStale
+        expr: time() - datapulse_ops_refresh_last_success_epoch_seconds > 120
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "DB-backed observability refresh has not succeeded for 2+ minutes — gauges may be stale"
+          runbook: "runbooks/routine-health-check.md"
+      - alert: DataPulseBackupStale
+        expr: time() - datapulse_backup_last_success_timestamp_seconds > 5400
+        for: 15m
+        labels: { severity: critical }
+        annotations:
+          summary: "Latest successful backup is older than the RPO promise (1h + slack)"
+          runbook: "runbooks/backup-verification.md"
+      - alert: DataPulseBackupMissing
+        expr: absent(datapulse_backup_last_success_timestamp_seconds)
+        for: 6h
+        labels: { severity: warning }
+        annotations:
+          summary: "No backup-freshness metric has ever been published on this host"
+          runbook: "runbooks/backup-verification.md"

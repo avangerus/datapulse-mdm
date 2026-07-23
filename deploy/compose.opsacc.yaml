@@ -1,0 +1,38 @@
+# P2-I4 — DISPOSABLE observability-acceptance overlay. Composed as:
+#   compose.yaml + compose.staging.yaml + compose.ops.yaml + compose.opsacc.yaml
+# under the dedicated project name `datapulse-opsacc` (own volumes, own realm render, own
+# host ports), so the long-running staging stack and its data are never touched. Driven by
+# tools/ops-observability-acceptance.mjs; never use this overlay for a real deployment.
+services:
+  web:
+    ports: !override
+      - "127.0.0.1:18080:8080"
+
+  keycloak:
+    environment:
+      KC_HOSTNAME: http://localhost:18081
+    ports: !override
+      - "127.0.0.1:18081:8080"
+    volumes: !override
+      - ${OPSACC_REALM_DIR:?OPSACC_REALM_DIR is required}:/opt/keycloak/data/import:ro
+
+  application:
+    environment:
+      OIDC_ISSUER_URI: http://localhost:18081/realms/datapulse
+      PIPELINE_ENABLED: ${OPSACC_PIPELINE_ENABLED:-true}
+
+  prometheus:
+    ports: !override
+      - "127.0.0.1:19090:9090"
+
+  alertmanager:
+    # The acceptance webhook receiver runs on the HOST (a disposable in-process HTTP server);
+    # host-gateway makes host.docker.internal resolvable on plain Linux engines too.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports: !override
+      - "127.0.0.1:19093:9093"
+
+  grafana:
+    ports: !override
+      - "127.0.0.1:13000:3000"

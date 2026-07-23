@@ -1,0 +1,19 @@
+# P2-I4 — Alertmanager: ONE configurable webhook destination (frozen owner decision, no pager
+# in v0.1). The URL is a SECRET: it lives in an operator-owned file outside git, mounted by the
+# overlay, and is read via url_file so it never appears in this config, in env vars or in logs.
+# Acceptance runs point the file at a local disposable receiver; production points it at the
+# real operator endpoint. send_resolved:true is mandatory — every alert must prove FIRING and
+# RESOLVED delivery.
+route:
+  receiver: ops-webhook
+  group_by: [alertname]
+  group_wait: 10s
+  group_interval: 1m
+  repeat_interval: 4h
+
+receivers:
+  - name: ops-webhook
+    webhook_configs:
+      - url_file: /etc/alertmanager/webhook-url
+        send_resolved: true
+        max_alerts: 20

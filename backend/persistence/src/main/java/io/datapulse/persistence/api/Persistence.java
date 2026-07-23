@@ -2,9 +2,11 @@ package io.datapulse.persistence.api;
 
 import io.datapulse.delivery.api.OutboxReadPort;
 import io.datapulse.persistence.internal.Db;
+import java.util.List;
 import io.datapulse.persistence.internal.JdbcAtomicMutationStore;
 import io.datapulse.persistence.internal.JdbcChangeReadPort;
 import io.datapulse.persistence.internal.JdbcDeliveryReadPort;
+import io.datapulse.persistence.internal.JdbcOpsReadPort;
 import io.datapulse.persistence.internal.JdbcIngestionReadPort;
 import io.datapulse.persistence.internal.JdbcMasterDataReadPort;
 import io.datapulse.persistence.internal.JdbcModelReadPort;
@@ -33,6 +35,7 @@ public final class Persistence implements AutoCloseable {
     private final OverrideReadPort overrides;
     private final ApprovalReadPort approvals;
     private final SourceConfigReadPort sourceConfig;
+    private final OpsReadPort ops;
 
     Persistence(Db db, Db workerDb, int deliveryCleanupChunkRows, int deliveryCleanupMaxChunksPerTick) {
         this.db = db;
@@ -53,6 +56,8 @@ public final class Persistence implements AutoCloseable {
         this.overrides = new JdbcOverrideReadPort(db, workerDb);
         this.approvals = new JdbcApprovalReadPort(db);
         this.sourceConfig = new JdbcSourceConfigReadPort(db);
+        // Cross-tenant read-only observability aggregates (V0039) run on the worker pool too.
+        this.ops = new JdbcOpsReadPort(workerDb);
     }
 
     public AtomicMutationStore mutations() {
@@ -105,6 +110,25 @@ public final class Persistence implements AutoCloseable {
 
     public SourceConfigReadPort sourceConfig() {
         return sourceConfig;
+    }
+
+    public OpsReadPort ops() {
+        return ops;
+    }
+
+    /** Observability snapshots of both pools (runtime first, worker second). */
+    public List<PoolStats> poolStats() {
+        return List.of(db.stats(), workerDb.stats());
+    }
+
+    /** Fresh out-of-pool SELECT 1 on the runtime credentials; throws when the database is unreachable. */
+    public void probeRuntimeDatabase() {
+        db.probe();
+    }
+
+    /** Fresh out-of-pool SELECT 1 on the worker credentials; throws when the database is unreachable. */
+    public void probeWorkerDatabase() {
+        workerDb.probe();
     }
 
     Db db() {

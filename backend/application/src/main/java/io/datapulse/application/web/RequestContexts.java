@@ -69,12 +69,31 @@ public class RequestContexts {
     }
 
     public CommandContext commandContext(Jwt jwt, UUID correlationId) {
+        var tenant = tenantOf(jwt);
+        // Reuse the MDC requestId established by MdcRequestFilter so the audit trail
+        // (audit_event.request_id), the Problem response and every structured log line of this
+        // request share ONE id; commands issued outside a request keep a fresh random id.
+        var requestId = requestIdFromMdc();
+        org.slf4j.MDC.put("tenantId", tenant.value().toString());
+        org.slf4j.MDC.put("actorId", jwt.getSubject());
         return new CommandContext(
-                tenantOf(jwt),
+                tenant,
                 jwt.getSubject(),
-                UUID.randomUUID(),
+                requestId,
                 correlationId,
                 Instant.now()
         );
+    }
+
+    private static UUID requestIdFromMdc() {
+        var mdcRequestId = org.slf4j.MDC.get(io.datapulse.application.web.MdcRequestFilter.REQUEST_ID);
+        if (mdcRequestId != null) {
+            try {
+                return UUID.fromString(mdcRequestId);
+            } catch (IllegalArgumentException ignored) {
+                // fall through to a fresh id
+            }
+        }
+        return UUID.randomUUID();
     }
 }

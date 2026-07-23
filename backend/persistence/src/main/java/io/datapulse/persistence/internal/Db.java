@@ -2,6 +2,8 @@ package io.datapulse.persistence.internal;
 
 import io.datapulse.kernel.TenantId;
 import io.datapulse.persistence.api.PersistenceException;
+import io.datapulse.persistence.api.PoolExhaustedException;
+import io.datapulse.persistence.api.PoolStats;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
@@ -9,16 +11,20 @@ import java.util.Properties;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 public final class Db implements AutoCloseable {
 
     private static final int BORROW_TIMEOUT_SECONDS = 30;
     private static final int VALIDATION_TIMEOUT_SECONDS = 2;
 
+    private final String name;
     private final String url;
     private final Properties properties;
+    private final int capacity;
     private final ArrayBlockingQueue<Connection> pool;
     private final AtomicBoolean closed = new AtomicBoolean(false);
+    private final AtomicLong exhaustedTimeouts = new AtomicLong();
 
     @FunctionalInterface
     public interface SqlWork<T> {
@@ -26,8 +32,14 @@ public final class Db implements AutoCloseable {
     }
 
     public Db(String url, String user, String password, int poolSize) {
+        this("db", url, user, password, poolSize);
+    }
+
+    public Db(String name, String url, String user, String password, int poolSize) {
         if (url == null || url.isBlank()) throw new IllegalArgumentException("url is required");
         if (poolSize < 1) throw new IllegalArgumentException("poolSize must be positive");
+        this.name = name;
+        this.capacity = poolSize;
         this.url = url;
         this.properties = new Properties();
         this.properties.setProperty("user", user);
@@ -103,7 +115,10 @@ public final class Db implements AutoCloseable {
         try {
             var connection = pool.poll(BORROW_TIMEOUT_SECONDS, TimeUnit.SECONDS);
             if (connection == null) {
-                throw new PersistenceException("Timed out waiting for a database connection", "", null);
+                // Saturation is a distinct diagnosable state (P2-I4): count it and throw the
+                // dedicated type so the web layer answers 503, never a business-shaped 422.
+                exhaustedTimeouts.incrementAndGet();
+                throw new PoolExhaustedException(name);
             }
             if (!connection.isValid(VALIDATION_TIMEOUT_SECONDS)) {
                 closeQuietly(connection);
@@ -151,6 +166,23 @@ public final class Db implements AutoCloseable {
 
     private static PersistenceException wrap(String message, SQLException exception) {
         return new PersistenceException(message + ": " + exception.getMessage(), exception.getSQLState(), exception);
+    }
+
+    public PoolStats stats() {
+        return new PoolStats(name, capacity, pool.size(), exhaustedTimeouts.get());
+    }
+
+    // Dependency probe: opens a FRESH connection outside the pool and runs SELECT 1, so a
+    // saturated pool never masquerades as "database down" and a down database is detected
+    // even while every pooled connection is blocked. Throws on any connectivity/auth failure.
+    public void probe() {
+        try (var connection = open(); var statement = connection.createStatement()) {
+            try (var resultSet = statement.executeQuery("SELECT 1")) {
+                resultSet.next();
+            }
+        } catch (SQLException exception) {
+            throw wrap("Database probe failed", exception);
+        }
     }
 
     @Override

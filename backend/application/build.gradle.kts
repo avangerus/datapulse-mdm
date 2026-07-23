@@ -15,6 +15,8 @@ dependencies {
   implementation(project(":backend:persistence"))
   implementation(project(":backend:integrations"))
   implementation("org.springframework.boot:spring-boot-starter-actuator")
+  // P2-I4: materialises the already-exposed /actuator/prometheus endpoint (version from the BOM).
+  implementation("io.micrometer:micrometer-registry-prometheus")
   implementation("org.springframework.boot:spring-boot-starter-web")
   implementation("org.springframework.boot:spring-boot-starter-validation")
   implementation("org.springframework.boot:spring-boot-starter-security")

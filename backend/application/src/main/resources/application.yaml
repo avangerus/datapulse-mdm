@@ -21,6 +21,13 @@ server:
   error:
     include-message: never
     include-stacktrace: never
+# P2-I4: machine-readable structured logs. Every log line is one ECS JSON object; MDC keys
+# (requestId/correlationId/tenantId/actorId, worker eventId/consumer) become top-level fields,
+# so the requestId returned in a Problem response is directly searchable in the log stream.
+logging:
+  structured:
+    format:
+      console: ecs
 management:
   endpoints:
     web:
@@ -30,6 +37,18 @@ management:
     health:
       probes:
         enabled: true
+      # Component details are visible only inside the private management contour (the actuator
+      # is not proxied by the edge nginx); they carry states and ages, never secrets.
+      show-details: always
+      # A real database or identity-provider outage turns readiness DOWN (503) while liveness
+      # stays UP — degraded, not restart-looping.
+      group:
+        readiness:
+          include: readinessState,database,keycloak
+  metrics:
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true
 datapulse:
   db:
     url: ${DB_URL}
@@ -51,6 +70,16 @@ datapulse:
       # cleanup-max-chunks-per-tick chunks per tick, resumably across ticks.
       cleanup-chunk-rows: ${DELIVERY_RETENTION_CLEANUP_CHUNK_ROWS:5000}
       cleanup-max-chunks-per-tick: ${DELIVERY_RETENTION_CLEANUP_MAX_CHUNKS_PER_TICK:40}
+  # P2-I4 observability knobs. Refresh/probe cadences are deliberately modest so the ops
+  # surface can never crowd out product work; worker staleness = max(floor, multiplier x poll
+  # interval). scratch-path watches the writable tmpfs of the container (bounded, host-safe).
+  ops:
+    refresh-interval-ms: ${OPS_REFRESH_INTERVAL_MS:15000}
+    dependency-probe-interval-ms: ${OPS_DEPENDENCY_PROBE_INTERVAL_MS:10000}
+    worker-stale-multiplier: ${OPS_WORKER_STALE_MULTIPLIER:10}
+    worker-stale-floor-ms: ${OPS_WORKER_STALE_FLOOR_MS:30000}
+    scratch-path: ${OPS_SCRATCH_PATH:/tmp}
+    scratch-min-free-bytes: ${OPS_SCRATCH_MIN_FREE_BYTES:16777216}
   pipeline:
     enabled: ${PIPELINE_ENABLED:true}
     poll-interval-ms: ${PIPELINE_POLL_INTERVAL_MS:2000}

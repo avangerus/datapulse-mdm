@@ -13,8 +13,8 @@ public final class PersistenceFactory {
             int deliveryCleanupChunkRows, int deliveryCleanupMaxChunksPerTick) {
         Db db = null;
         try {
-            db = new Db(url, user, password, poolSize);
-            return new Persistence(db, new Db(workerUrl, workerUser, workerPassword, workerPoolSize),
+            db = new Db("runtime", url, user, password, poolSize);
+            return new Persistence(db, new Db("worker", workerUrl, workerUser, workerPassword, workerPoolSize),
                     deliveryCleanupChunkRows, deliveryCleanupMaxChunksPerTick);
         } catch (RuntimeException failure) {
             if (db != null) {

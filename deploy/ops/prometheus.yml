@@ -1,0 +1,33 @@
+# P2-I4 — Prometheus configuration for the DataPulse single-host pilot.
+# Scraping happens ONLY over the private compose `backend` network; the UI is published
+# loopback-only by the overlay. No tenant/consumer/entity identifiers exist as labels
+# (enforced on the application side and probed by the observability acceptance).
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - /etc/prometheus/rules/*.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
+scrape_configs:
+  - job_name: datapulse-app
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ["application:8080"]
+
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  - job_name: alertmanager
+    static_configs:
+      - targets: ["alertmanager:9093"]
+
+  - job_name: node
+    static_configs:
+      - targets: ["node-exporter:9100"]

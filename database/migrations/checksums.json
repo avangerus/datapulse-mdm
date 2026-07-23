@@ -38,6 +38,7 @@
     "database/migrations/V0035__consumer_delivery_bounded_gc_correction.sql": "b1799acc276b51ff6869ae4804c2bb4a6b6255022868c83f08ea00d49f789170",
     "database/migrations/V0036__consumer_delivery_close_obsolete_janitor.sql": "f011455b10bc45bd91ca3ba4ac7675bf2a5872f7d8991ca32135e4646bbbc088",
     "database/migrations/V0037__model_presentation_domain_label.sql": "8182c01501c8f62709f56b50b0c6287be9ebc93f8651be8327d5bb2e1a2c5d54",
-    "database/migrations/V0038__model_publish_validation_restore.sql": "a3d8400c885a9e32f4d66c34ff4367ae4e6e09b837e084467ed8284331da7a57"
+    "database/migrations/V0038__model_publish_validation_restore.sql": "a3d8400c885a9e32f4d66c34ff4367ae4e6e09b837e084467ed8284331da7a57",
+    "database/migrations/V0039__ops_observability.sql": "5be904f6c2f2d352fc5895973b4d9cb456593234c7f87690220127f528534c11"
   }
 }

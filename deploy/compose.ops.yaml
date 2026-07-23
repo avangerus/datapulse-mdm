@@ -1,0 +1,110 @@
+# P2-I4 — bounded observability overlay (Prometheus + Alertmanager + Grafana + node-exporter).
+# PURE ADDITION: no product service is modified here, so applying/removing the overlay never
+# recreates database/application/web/keycloak. Compose it on top of the product files, always
+# with the explicit project name, and prefer the operator CLI which validates secrets first:
+#   node tools/ops.mjs up
+# Invariants (frozen owner decisions):
+#   * management endpoints are loopback-only on the host (127.0.0.1); in-network scraping uses
+#     the private `backend` network;
+#   * the alert webhook destination is a SECRET read from an operator-owned file OUTSIDE git,
+#     mounted read-only and consumed via Alertmanager's url_file (never an env var, never logged);
+#   * every ops service carries explicit memory/cpu bounds so the observability stack can never
+#     crowd out the product on the single host;
+#   * Prometheus retention is bounded by both time and size.
+services:
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=15d"
+      - "--storage.tsdb.retention.size=1GB"
+      - "--web.enable-lifecycle"
+    volumes:
+      - ./ops/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./ops/rules:/etc/prometheus/rules:ro
+      - prometheus-data:/prometheus
+    user: "65534:65534"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 512m
+    cpus: 0.5
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9090/-/ready"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 15s
+    ports:
+      - "127.0.0.1:9090:9090"
+    networks: [backend, edge]
+    restart: unless-stopped
+
+  alertmanager:
+    image: prom/alertmanager:v0.28.1
+    command:
+      - "--config.file=/etc/alertmanager/alertmanager.yml"
+      - "--storage.path=/alertmanager"
+    volumes:
+      - ./ops/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      # Operator-owned secret file holding ONLY the webhook URL (one line). Outside git.
+      - ${DATAPULSE_ALERT_WEBHOOK_URL_FILE:?DATAPULSE_ALERT_WEBHOOK_URL_FILE is required (path to the secret webhook-url file)}:/etc/alertmanager/webhook-url:ro
+      - alertmanager-data:/alertmanager
+    user: "65534:65534"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 128m
+    cpus: 0.25
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9093/-/ready"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+    ports:
+      - "127.0.0.1:9093:9093"
+    networks: [backend, edge]
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:12.0.2
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?GRAFANA_ADMIN_PASSWORD is required (node tools/ops.mjs ensure-secrets)}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    volumes:
+      - ./ops/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./ops/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 256m
+    cpus: 0.5
+    ports:
+      - "127.0.0.1:3000:3000"
+    networks: [backend, edge]
+    restart: unless-stopped
+
+  node-exporter:
+    image: prom/node-exporter:v1.9.1
+    command:
+      - "--path.rootfs=/host"
+      - "--collector.textfile.directory=/textfile"
+    volumes:
+      - "/:/host:ro"
+      # Out-of-git drop directory for operational textfile metrics (backup freshness etc.).
+      - ${DATAPULSE_OPS_TEXTFILE_DIR:?DATAPULSE_OPS_TEXTFILE_DIR is required (node tools/ops.mjs up creates it)}:/textfile:ro
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 64m
+    cpus: 0.1
+    networks: [backend]
+    restart: unless-stopped
+
+volumes:
+  prometheus-data: {}
+  alertmanager-data: {}
+  grafana-data: {}
