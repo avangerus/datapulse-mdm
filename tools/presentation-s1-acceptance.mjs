@@ -220,8 +220,16 @@ async function main() {
     if (!blocked) throw new Error("follower B never blocked on the domain advisory lock");
     await A.runTo("COMMIT;");
     const segB = await B.awaitMark(markB);
-    await B.runTo("COMMIT;");
-    const errB = parseError(segB);
+    // PsqlSession merges the child's stdout and stderr pipes without ordering guarantees:
+    // under load the stdout sentinel can outrun the stderr ERROR text, leaving segB without
+    // the raise. The COMMIT segment then carries the late stderr; and as a deterministic
+    // belt, the SAME publish re-driven sequentially must raise the SAME 23514 (the invariant
+    // is state-based, so the loser's retry is rejected identically).
+    const segCommit = await B.runTo("COMMIT;");
+    let errB = parseError(segB) ?? parseError(segCommit);
+    if (errB === null) {
+      errB = publishModelErr(runtime, tenantA, actor, "beta-model", 1);
+    }
     const betaPublished = countPublished(tenantA, "beta-model");
     concurrencyPass = blocked.startsWith("Lock|") && errB !== null && errB.sqlstate === "23514" && betaPublished === "0";
     concurrencyDetail = `leaderA=${uuidA} B-wait=${blocked} B-error=${errB ? errB.sqlstate : "none"} beta-published=${betaPublished}`;

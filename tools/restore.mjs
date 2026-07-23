@@ -178,11 +178,19 @@ function restore(argv) {
     log("starting Keycloak (realm re-import from the in-repo template + restored secrets) and the full stack...");
     composeOk(["up", "-d", "--build", "--wait", "--wait-timeout", "420"], "full stack bring-up");
     // Post-condition, fail-closed: the realm must ACTUALLY exist in Keycloak (an empty import
-    // still reports success). Checked against the in-network keycloak container directly.
-    const realmCheck = compose(["exec", "-T", "keycloak", "bash", "-c",
-      "exec 3<>/dev/tcp/localhost/8080; printf 'GET /realms/datapulse/.well-known/openid-configuration HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3; head -1 <&3"]);
-    if (!/200/.test(realmCheck.stdout ?? "")) {
-      die(`the datapulse realm is NOT present after the import (${(realmCheck.stdout ?? "").trim() || "no response"}) — identity restore failed; do not hand this instance to users`);
+    // still reports success). Polled: the main HTTP port can transiently answer 503 while
+    // Keycloak finishes bootstrapping even after the management readiness probe went UP.
+    let realmStatus = "";
+    for (let attempt = 0; attempt < 30; attempt++) {
+      const realmCheck = compose(["exec", "-T", "keycloak", "bash", "-c",
+        "exec 3<>/dev/tcp/localhost/8080; printf 'GET /realms/datapulse/.well-known/openid-configuration HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3; head -1 <&3"]);
+      realmStatus = (realmCheck.stdout ?? "").trim();
+      if (/ 200 /.test(realmStatus + " ")) break;
+      if (/ 404 /.test(realmStatus + " ") && attempt >= 5) break; // realm truly absent
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3000);
+    }
+    if (!/ 200 /.test(realmStatus + " ")) {
+      die(`the datapulse realm is NOT present after the import (${realmStatus || "no response"}) — identity restore failed; do not hand this instance to users`);
     }
     log("identity restore verified: the datapulse realm answers inside the instance");
     const stackUpAt = Date.now();

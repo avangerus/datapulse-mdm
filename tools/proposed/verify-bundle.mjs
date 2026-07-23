@@ -48,13 +48,13 @@ const SELF_NAME = "verify-bundle.mjs";
 const MANIFEST = {
   "full-gate.mjs": "67a2c3028292e9333c73681d6d4ee9eb6314069bc2ef29d5752599740a01281f",
   "full-gate-runner.mjs": "4846103ebfb6cabf5ee329807f1e064be7adc6f43a2159ec7cd1afd618af4b62",
-  "quality-gate.mjs": "2f45b0070bc33662866e7cbcae16764b916bbc6cde94d6cfcad0fffb8351e538",
+  "quality-gate.mjs": "d863a6f041f4ef54b9fd564c0e9dafc6ded56b02f2a9646ead2c3623373b05d6",
   "pre-tool.mjs": "c2da41878c821ffddc293e379dbbe1b87c8398461555e42110f7afbc633f4fde",
   "settings.json": "b5e65b7cb8c4231d00324bfac35200fbc5f85ef7d6a255ab96381c5248d6f183",
   "README.md": "9a0660861d90cd1b5d3ae9dd24790172a292ffe39c83698c1e0e6b27aaeef03a",
   "e2e-phase1.mjs": "fcb07d95e5212999cf36371e1fcf088a9b302985a3a25554357d42c6beab90e9",
   "install-bundle.mjs": "046428f386f8a2fc3c765f8ea0ea0003f854b827039556d1e289dfa033ecb829",
-  [SELF_NAME]: "0dbaa8b2caf12afb9dfc0d7505ed00c20b3a5d47d13061608ae8e0be7671cf14",
+  [SELF_NAME]: "5012a79f84ebc975929be7e7fe539c601450b403f8a799a8a5792ea0287ff7ec",
 };
 
 function sha256Of(path) {
