@@ -24,9 +24,11 @@
   `1516ed2`): metadata-driven multi-domain workplace + coherent release demo; Codd/Norman/Hoare —
   все APPROVE, 0 blocker'ов; installed full-gate — ALL QUALITY GATES PASSED (483s). Решения по
   трём residuals зафиксированы в разделе P2-I3-CLOSEOUT.
-- **Текущая координата: `P2-I4-D0`** — Operations readiness discovery: read-only ground truth,
-  production operating model и исполнимый blueprint (топология, SLI/SLO, RPO/RTO, backup/restore,
-  observability, alerts, runbooks, failure model, ≤3 slices). Production-код в D0 не меняется.
+- **Текущая координата: `P2-I4-D0` — READY FOR OWNER DECISION** — Operations readiness
+  discovery завершён: read-only ground truth (4 линзы), production operating model и blueprint
+  из трёх slices зафиксированы в разделе P2-I4-D0. Production-код в D0 не менялся; Terra не
+  запускалась; bundle не создавался/не устанавливался. Ждёт: owner decisions §9 раздела
+  P2-I4-D0, затем запуск реализации `P2-I4` по единому program prompt.
   Порядок далее: `P2-I4` Operations readiness → `P2-I5` NFR/Security → UAT →
   `P3-I4` Release Candidate → `P3-I5` Production rollout (без перенумерации).
 - `P2-I1` — PARTIAL/DEFERRED: Synology Git Server даёт только bare git (нет PR/required CI).
@@ -78,7 +80,7 @@ Exit gate: ...
 | `P2-I2` | Production-like staging | Реальные IdP/DB roles/secrets; deploy, migrate, smoke и E2E воспроизводимы | DONE |
 | `P2-I3` | Product UX и onboarding | Русское рабочее место MDM: Обзор, навигация, выбор вместо UUID, объяснения, browser acceptance | PARTIAL |
 | `P2-I3-CLOSEOUT` | Metadata-driven multi-domain workplace + coherent demo | Три типа мастер-данных в двух доменах проходят реальные пользовательские пути без supplier-specific UI, сырых кодов и backend-угадывания presentation semantics; Codd/Norman/Hoare без blocker'ов | ACCEPT / DONE (`c9f66d1`) |
-| `P2-I4` | Operations readiness | Метрики, логи, алерты, backup/restore и проверенные runbooks | D0 discovery IN PROGRESS |
+| `P2-I4` | Operations readiness | Метрики, логи, алерты, backup/restore и проверенные runbooks | D0 READY FOR OWNER DECISION |
 | `P2-I5` | NFR и security | Load/soak, concurrency, tenant penetration, dependency/license checks | PLANNED |
 | `P3-I1` | Supplier Stewardship vertical slice | Рабочий контур ответственного за данные (Обзор, Мастер-данные, Проверка дублей, Заявки, Качество) на реальных API; два раунда независимого UX-аудита пройдены (R1, R2); Публикации и онбординг источников вынесены в P3-I2 | ACCEPT |
 | `P3-I2` | Source onboarding & mapping vertical slice | Контур интеграционного специалиста: источник → CSV → объект → сопоставление → dry run → активация → реальная загрузка через конвейер → мастер-записи; V0018 Control Plane, роль mdm:configure | DONE (CSV) |
@@ -2366,6 +2368,200 @@ Bundle в main не устанавливался, NAS push не выполнял
 
 Следующая roadmap-координата — **`P2-I4` Operations readiness** (текущий раунд: `P2-I4-D0`,
 read-only discovery + blueprint). `P2-I5`, UAT, `P3-I4` RC и `P3-I5` rollout не перенумеруются.
+
+## P2-I4-D0 — Operations readiness discovery (READY FOR OWNER DECISION)
+
+```text
+Coordinate: P2-I4-D0
+Goal: Operations readiness — ground truth, production operating model и исполнимый blueprint
+Exit gate: владелец получает доказательный план P2-I4 с production topology, SLI/SLO, RPO/RTO,
+backup/restore, observability, alerts, runbooks, failure model, максимум тремя implementation
+slices и готовым program prompt; production-код в этом раунде не меняется.
+```
+
+Раунд read-only: 4 параллельные Scout-линзы (runtime/deployment, observability,
+backup/recovery, operations/gates) + Sol operating model. Каждый факт привязан к
+file:line / compose-сервису / DB-объекту / живому endpoint. Секреты не читались и не выводились.
+
+### 1. Ground truth (сводка, полные отчёты — в scratchpad раунда)
+
+**Runtime/deployment.** Стек — Docker Compose: база `deploy/compose.yaml` + оверлей
+`deploy/compose.staging.yaml`; живьём 5 контейнеров (database, keycloak-db, keycloak,
+application, web), все healthy, 0 рестартов. Worker — НЕ отдельный процесс:
+`PipelineWorker` — `@Component` c `@Scheduled poll()` в том же JVM (PipelineWorker.java:15-47),
+один тик = expireOverrides / reclaimSnapshots(GC) / drain(MATCHING) / drain(GOLDEN) /
+drainPublication. Хост-порты только `127.0.0.1:8080` (web) и `127.0.0.1:8081` (Keycloak);
+actuator недостижим снаружи (nginx проксирует только `/api/`, app не в edge-сети).
+Production-профиля НЕТ (`SPRING_PROFILES_ACTIVE=production` в compose.yaml:43 без
+application-production.yaml); TLS НЕТ; resource limits НЕТ; healthcheck у web НЕТ; CD НЕТ;
+rollback-команды НЕТ (staging.mjs: up/status/logs/down/reset/accept; up = rebuild+restart).
+Миграции — только механизм docker-entrypoint-initdb.d на ПУСТОМ томе (V0001..V0038 + Z999
+под суперпользователем); Flyway/таблицы версий в БД НЕТ — по БД нельзя определить применённый
+набор; при сбое init — fail-closed (database не healthy → app не стартует).
+
+**Observability.** Метрик НЕТ: единственная зависимость spring-boot-starter-actuator,
+`micrometer-registry-prometheus` отсутствует → `/actuator/prometheus` не материализуется
+(живой лог «Exposing 2 endpoints»). Логирует РОВНО ОДИН класс (PipelineWorker); за 3 суток —
+12 строк boilerplate; logback-конфига и MDC нет нигде; heartbeat тика нет — «worker жив без
+работы» неотличимо от «worker мёртв». `ProblemDetailsHandler.problem()` штампует НОВЫЙ
+случайный requestId (:72), не связанный с обязательным `X-Correlation-Id` и нигде не
+логируемый — ошибку невозможно скоррелировать с логом/аудитом. Backlog очереди
+(`mdm_delivery.outbox_event` анти-джойн `delivery_attempt`) виден только ручным SQL; fleet-wide
+статуса доставки нет (только per-subscription по известному ID). DB-пул самодельный
+(Db.java: ArrayBlockingQueue, 8 runtime / 4 worker), исчерпание = тихий HTTP 422 без
+лога/метрики. Дашбордов/алертов/экспортёров — 0.
+
+**Backup/recovery.** Скриптов pg_dump/pg_restore/basebackup — 0 во всём репо. Две независимые
+PG-БД: datapulse (~12MB) и keycloak (~13MB), volumes `postgres-data` / `keycloak-db-data`.
+Всё состояние в PostgreSQL (jsonb/bytea), файловых артефактов вне БД нет. Секреты —
+`~/.datapulse/staging.env` (16 переменных, вне git, chmod 600), backup-манифеста секретов нет;
+потеря файла = невозможность CLI-операций и пересоздания с нуля. Keycloak realm воспроизводим
+как код (datapulse-realm.template.json + плейсхолдеры + `--import-realm`; фиксированные sub;
+плюс идемпотентный bootstrapRoleBindings в app DB). Связь БД — только по значению
+`actor_role_binding.actor_id = Keycloak sub`, без FK. Downgrade-пути нет (append-only enforced);
+restore на старый образ/набор не имеет описанного пути. Consumer-реплика — вне периметра
+backup DataPulse (кроме reference consumer как acceptance-оракула).
+
+**Operations/gates.** Full-gate: trust-root `full-gate.mjs` (sha-пин runner) + runner
+(HMAC-расписки стадий, child-proof primary observation); MANDATORY_STAGES = 10 standard /
+11 release (quality-gate.mjs:529); текущий installed прогон 483s. Proposed-bundle механизм
+отработан (verify-bundle → install-bundle одной durable-транзакцией, human install вне Claude
+Code); неустановленной дельты в tools/proposed/* сейчас нет. Fault-injection — 0; runbooks — 0
+(docs/ нет, README в корне нет); incident/severity/escalation — 0. `presentation-s1-acceptance/
+upgrade` — non-mandatory (owner: промоция со следующим bundle в P2-I4). Разрыв CI↔full-gate:
+5 из 10 mandatory-стадий не в CI (осознанный residual). Центральный операционный риск,
+подтверждённый чтением кода: необёрнутое исключение из `outbox.claim()`/`drainPublication()`
+внутри `@Scheduled poll()` подавляет дальнейшие тики — worker умирает ТИХО при живом liveness.
+
+### 2. Принятый operating model (Sol, рекомендация координатору и владельцу)
+
+1. **Release positioning:** v0.1 — controlled pilot / limited production на одном хосте,
+   loopback/доверенная сеть (TLS нет). НЕ enterprise HA GA: без failover, zero-downtime
+   upgrade, PITR, горизонтального масштабирования. Capacity остаётся ровно 100k envelope
+   (~27.7MB stream) — ops-работа её не расширяет.
+2. **Topology:** один хост, Docker Compose (уже поддержанный механизм). Stateful: два
+   PG-volume + out-of-tree секреты (+ derivable rendered realm). Failure domain — весь хост.
+   Не переживается автоматически: потеря хоста/volume, disk-full, тихая смерть worker (до S1),
+   потеря секретов.
+3. **SLO (пилот, окончательные числа — owner decision):** API/UI availability 99.0%/30д
+   (rolling); ingestion p95 < 5 мин; backlog oldest-age p95 < 10 мин (alert > 30 мин);
+   publication ≥ 99% без dead-letter; delivery freshness в пределах contracted window;
+   error budget advisory (не контрактный SLA). Предпосылка: S1 сначала делает SLI измеримыми —
+   нельзя коммитить SLO, который нечем измерить.
+4. **Recovery:** логический дамп обеих БД (`pg_dump --format=custom`), НЕ PITR. RPO ≤ 1ч
+   (ежечасный дамп; безопасный fallback 24ч), RTO ≤ 4ч clean-host / ≤ 1ч same-host —
+   фактический RTO доказывается замером дрилла. Retention 7 daily + 4 weekly; off-host копия
+   и шифрование at-rest ОБЯЗАТЕЛЬНЫ (дамп = полные данные тенантов). Backup-манифест
+   `{commit sha, image digests, migration checksum-digest, realm-template hash, timestamp}`
+   без значений секретов — restore обязан сверять digest и отказывать при несовпадении
+   (закрывает «нет таблицы версий миграций в БД»). Restore ordering: секреты из off-host →
+   пустой том + frozen-миграции (схема/роли) → data-only load → Keycloak реимпорт realm из
+   шаблона (identity-as-code; ad-hoc Admin-UI мутации identity в v0.1 ЗАПРЕЩЕНЫ) →
+   `staging.mjs up`. Acceptance: verify-invariants зелёный + byte-identical pre/post inventory
+   (payload-хэши, golden, streamSha256, счётчики) + изоляционная проба + reference consumer
+   ACK восстановленной generation + те же Keycloak sub + непрерывный audit.
+5. **Observability:** ввести micrometer-registry-prometheus (материализует существующий
+   exposure); HealthContributor'ы: worker-heartbeat (детектор тихой смерти), оба DB-пула,
+   JWKS, disk; structured logs (встроенный механизм Spring Boot) + MDC
+   (correlationId/requestId/tenantId/actorId; worker — из WorkerCommandContexts); исправить
+   ProblemDetailsHandler — requestId ответа = id из MDC/audit; санитизация
+   PersistenceException-сообщений; fail-loud при исчерпании пула; read-only fleet
+   ops-эндпоинты (все подписки + статус; backlog-сводка). Дашборды/алерты — ops-overlay
+   compose (Prometheus + Alertmanager + минимальный Grafana, loopback-only) — рекомендован
+   вариант A из трёх (B script-only не доказывает fire→clear; C external managed отклонён).
+   Метрики БЕЗ tenant/actor/event-меток (кардинальность + leakage); проба «нет tenant-UUID
+   в /prometheus» обязательна. Resource-bounds на все сервисы (сейчас 0).
+   Пороги: heartbeat stale > 5–10× poll-interval → critical; backlog oldest > 30 мин warning /
+   > 2ч critical; dead-letter > 0 warning; freshness > contracted window warning;
+   pool-exhaustion > 0 warning / sustained critical; disk < 20% warning / < 10% critical;
+   DB/Keycloak unreachable, health DOWN → critical. Все self-clearing; одно alert-назначение.
+6. **Failure model:** 13 сценариев (application crash; worker crash — тихая смерть в том же
+   JVM; DB unavailable; Keycloak unavailable; disk pressure; expired credentials; stuck
+   migrations — fail-closed; stuck backlog; failed snapshot/ACK; corrupted backup —
+   обнаружим ТОЛЬКО restore-дриллом; partial upgrade; host loss; restore на несовместимый
+   образ — отказ по манифесту) с обнаружением/воздействием/реакцией/восстановлением —
+   полная таблица в Sol-документе, вошла в program prompt.
+7. **Operational authority:** owner — необратимые решения, кастодия секретов, авторизация
+   restore-в-прод/ротации/bundle-install/NAS-push; operator — up/restart/backup/дриллы/алерты.
+   Запрещено автоматизировать в v0.1: production restore, ротацию секретов, bundle install,
+   деструктивный reset. Разрешено: cron-бэкапы, идемпотентный up; production upgrade — только
+   с human go/no-go. Ops-действия — в append-only журнал.
+
+### 3. Blueprint: три observable slices (порядок S1 → S2 → S3)
+
+Дисциплина evidence: каждому green-доказательству — парная mutation/fault, делающая проверку
+RED; «файл существует» не считается доказательством.
+
+**S1 — Observability and alerting.** Operator result: видны живость worker, backlog
+(размер/возраст), freshness, GC, pool-exhaustion, диск; ошибка коррелируется с логом и audit
+по одному id; алерт fires и clears. Позитив: /actuator/prometheus отдаёт заявленные семейства;
+heartbeat растёт; backlog-метрика == прямой SQL; JSON-лог с correlation/tenant; id из
+error-ответа находится в логе; алерт fire→clear. Негативы: заставить claim()/drainPublication
+бросить → heartbeat стынет → health DOWN → alert (детектор тихой смерти); насыщение
+runtime-пула → отличимый сигнал pool-exhaustion; стоп database/Keycloak → readiness DOWN +
+alert; disk-pressure на ограниченном scratch без вреда хосту; мутация с tenant-меткой в
+метрике → RED; удаление micrometer-зависимости → анти-false-green. Clean + populated. Ревью:
+Codd (tenant-safe кардинальность, leakage, correlation↔audit), Hoare (fire→clear, fault
+evidence, анти-false-green); Norman — только если появится operator-facing UI. Deferred:
+ops-UI, tracing, долгосрочное хранение метрик.
+
+**S2 — Backup / restore / DR.** Operator result: шифрованный off-host бэкап обеих БД +
+манифест (без секретов в git); восстановление на чистом хосте по runbook с замеренными
+RPO/RTO и populated restore-оракулом. Позитив: clean-host restore → acceptance green;
+byte-identical inventory; reference consumer ACK; steward-логин с теми же sub. Негативы:
+порча одного компонента дампа → loud fail; отсутствие realm/секрет-манифеста → отказ на
+чекпоинте; образ с другим migration-digest → отказ по манифесту; «дамп создан» без реального
+restore → НЕ зелёный. Ревью: Codd (консистентность, ordering, роли, RLS после restore,
+audit-continuity), Hoare (corrupt/omit/incompatible RED, timed evidence, «backup≠restore»);
+независимый operator drill: clean-host restore по runbook в одиночку. Deferred: PITR/WAL,
+авто-restore, cross-region, авто-ротация секретов, downgrade схемы.
+
+**S3 — Operational runbooks and release operations.** Operator result: независимый оператор
+по runbook исполняет deploy/upgrade/rollback, disk pressure, stuck worker/backlog, failed
+migration, Keycloak outage, failed delivery/freshness; severity/escalation; go/no-go;
+operational acceptance drill; в конце — ОДИН финальный mandatory proposed bundle: промоция
+`presentation-s1-acceptance/upgrade` (residual владельца) + wiring новых ops-acceptance-стадий
+в MANDATORY_STAGES/runner/CHILD_PROOF/PROTECTED_PATHS/sha-пины — всё через tools/proposed/* +
+human install вне Claude Code. Негативы: runbook неисполним независимым оператором → RED;
+открытый install-журнал → красный INSTALL_JOURNAL; невписанная стадия → ловится
+MANDATORY_STAGES; сломанная промотированная presentation-s1-проба → стадия краснеет. Ревью:
+Hoare (mandatory wiring, bundle integrity), Codd (DB-шаги runbook, промоция presentation-s1),
+независимый operator drill. Deferred: bundle ради одной стадии; авто-rollback схемы;
+branch-protection (P2-I1 residual); включение 5 стадий в CI.
+
+Review-модель всего P2-I4: Terra — единственный write-agent; reviewer не правит свои находки;
+все findings — в ОДИН consolidated correction-pass; новый архитектурный класс blocker'а после
+delta → STOP (не C2…C10); установка bundle — только человеком после reviewed HEAD.
+
+### 4. Owner decisions (блокируют запуск Terra)
+
+| # | Решение | Рекомендация Sol | Нужно до |
+|---|---|---|---|
+| 1 | Production topology: single-host controlled pilot, loopback/доверенная сеть, без HA | принять | S1 |
+| 2 | Availability/SLO: API/UI ≥ X%/30д; freshness window | 99.0%/мес; freshness = contracted window | exit S1 |
+| 3 | RPO | ≤ 1ч (ежечасный дамп); безопасный fallback 24ч | S2 |
+| 4 | RTO | ≤ 4ч clean-host / ≤ 1ч same-host | S2 |
+| 5 | Backup retention + off-site граница | 7 daily + 4 weekly; off-host + шифрование at-rest | S2 |
+| 6 | Alert destination + escalation | одно email/webhook назначение, self-clearing, без pager | exit S1 |
+| 7 | Maintenance window для upgrade (не zero-downtime: один JVM) | еженедельное низконагруженное окно | S3 |
+
+Принятые как безопасные обратимые assumptions (НЕ эскалируются): loopback-only management;
+отсутствие ротации секретов в v0.1; ops-overlay как compose-механизм.
+
+### 5. Риски и честные ограничения
+
+Single host = единственный failure domain (потеря хоста → простой до DR). Один JVM = общая
+судьба API и worker; тихая смерть worker до S1 невидима. Нет PITR — RPO ограничен интервалом
+дампа. Нет таблицы версий миграций — совместимость restore держится на вводимом манифесте.
+Нет TLS — пилот только loopback/доверенная сеть; actuator неаутентифицирован — наружу нельзя.
+Keycloak-recovery опирается на identity-as-code — ad-hoc мутации ломают реконструкцию.
+Бэкапы — новый класс secret-adjacent данных (полные данные тенантов). Ops-overlay конкурирует
+за ресурсы single host — resource-bounds обязательны. До human install финального bundle новые
+ops-стадии advisory. Разрыв CI↔full-gate (5/10 стадий) — осознанный residual, не расширяется.
+
+Статус: **READY FOR OWNER DECISION + IMPLEMENTATION** — не IN IMPLEMENTATION, не DONE, не
+ACCEPT. Terra не запускалась; staging не менялся; bundle не создавался/не устанавливался;
+runtime/migrations/OpenAPI/frontend/tools — без diff; NAS push не выполнялся.
 
 ## Правило завершения итерации
 
