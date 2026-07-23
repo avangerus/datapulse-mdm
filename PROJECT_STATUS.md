@@ -24,15 +24,18 @@
   `1516ed2`): metadata-driven multi-domain workplace + coherent release demo; Codd/Norman/Hoare —
   все APPROVE, 0 blocker'ов; installed full-gate — ALL QUALITY GATES PASSED (483s). Решения по
   трём residuals зафиксированы в разделе P2-I3-CLOSEOUT.
-- **Текущая координата: `P2-I4` — IN PROGRESS** — Operations readiness implementation
-  program запущен по единому owner prompt (2026-07-23). Все семь owner decisions D0 приняты
-  и заморожены (см. раздел «P2-I4 — Operations readiness (IN PROGRESS)»): single-host
-  controlled pilot, SLO, RPO ≤ 1ч / RTO ≤ 1ч same-host / ≤ 4ч clean-host, 7 daily + 4 weekly
-  encrypted off-host backups, один webhook alert destination, maintenance window вс 02:00–04:00
-  Europe/Moscow. Terra — единственный write-agent; три macro outcomes (A observability/alerting,
-  B backup/restore/DR, C runbooks/release operations) выполняются одним автономным маршрутом
-  до финального review (Codd, Hoare, независимый operator drill) и единого proposed bundle.
-  Порядок далее: `P2-I4` Operations readiness → `P2-I5` NFR/Security → UAT →
+- **Текущая координата: `P2-I4` — READY FOR OWNER ACCEPTANCE / WAITING FOR HUMAN INSTALL**
+  (2026-07-23). Все три macro outcomes доказаны живьём: A — observability acceptance 12/12 c
+  реальными fire→RESOLVED; B — DR acceptance 10/10 (clean-host restore 41–164 c при лимите
+  4 ч, same-host 39–48 c при лимите 1 ч, RPO 105–239 c при лимите 1 ч, 40 таблиц
+  byte-identical); C — 18 runbooks + независимый operator drill PASS + единый proposed
+  bundle сертифицирован в disposable clone (verify → atomic install → 27 гейтов →
+  full-gate 562 c PASS → crash/rollback/mutation RED). Codd — APPROVE (0 blocker),
+  Hoare — APPROVE (0 blocker), correction-pass не потребовался. Installed full-gate на
+  нетронутом active bundle — ALL QUALITY GATES PASSED (507 c). Финальный release/DR-гейт —
+  ALL PASS (1920 c). Staging реально апгрейжен по runbook (V0039 + новый образ +
+  ops-оверлей), delivery-регрессия 23/23. Ждёт: owner acceptance, затем human install
+  bundle (см. команды в разделе P2-I4). Порядок далее: `P2-I5` NFR/Security → UAT →
   `P3-I4` Release Candidate → `P3-I5` Production rollout (без перенумерации).
 - `P2-I1` — PARTIAL/DEFERRED: Synology Git Server даёт только bare git (нет PR/required CI).
 - Завершённая итерация: `P3-I3` — Consumer Delivery V1; **S1 = ACCEPT / DONE (baseline
@@ -83,7 +86,7 @@ Exit gate: ...
 | `P2-I2` | Production-like staging | Реальные IdP/DB roles/secrets; deploy, migrate, smoke и E2E воспроизводимы | DONE |
 | `P2-I3` | Product UX и onboarding | Русское рабочее место MDM: Обзор, навигация, выбор вместо UUID, объяснения, browser acceptance | PARTIAL |
 | `P2-I3-CLOSEOUT` | Metadata-driven multi-domain workplace + coherent demo | Три типа мастер-данных в двух доменах проходят реальные пользовательские пути без supplier-specific UI, сырых кодов и backend-угадывания presentation semantics; Codd/Norman/Hoare без blocker'ов | ACCEPT / DONE (`c9f66d1`) |
-| `P2-I4` | Operations readiness | Метрики, логи, алерты, backup/restore и проверенные runbooks | IN PROGRESS |
+| `P2-I4` | Operations readiness | Метрики, логи, алерты, backup/restore и проверенные runbooks | READY FOR OWNER ACCEPTANCE / WAITING FOR HUMAN INSTALL |
 | `P2-I5` | NFR и security | Load/soak, concurrency, tenant penetration, dependency/license checks | PLANNED |
 | `P3-I1` | Supplier Stewardship vertical slice | Рабочий контур ответственного за данные (Обзор, Мастер-данные, Проверка дублей, Заявки, Качество) на реальных API; два раунда независимого UX-аудита пройдены (R1, R2); Публикации и онбординг источников вынесены в P3-I2 | ACCEPT |
 | `P3-I2` | Source onboarding & mapping vertical slice | Контур интеграционного специалиста: источник → CSV → объект → сопоставление → dry run → активация → реальная загрузка через конвейер → мастер-записи; V0018 Control Plane, роль mdm:configure | DONE (CSV) |
@@ -2630,9 +2633,154 @@ pre-existing prosrc-substring debt не расширяется без воспр
   compose: loopback-only порты, `SPRING_PROFILES_ACTIVE=production` без production-профиля,
   без resource limits, web без healthcheck; backup-скриптов 0; staging живой (5 контейнеров
   healthy). Sol не вызывался — контраргументов frozen decisions нет.
-- Далее: Outcome A (observability/alerting) → Outcome B (backup/restore/DR) → Outcome C
-  (runbooks, independent drill, единый финальный proposed bundle) → Codd/Hoare/operator drill →
-  максимум один consolidated correction-pass → полная регрессия → финальный отчёт.
+
+**Outcome A — Observability and alerting: DONE, доказано живьём.**
+`5dceed0` (+фиксы `9243cb6`, `ffc7293`): micrometer-prometheus материализует
+`/actuator/prometheus`; V0039 — две read-only SECURITY DEFINER ops-функции (канонический
+anti-join backlog из V0014; deliverability-семантика стьюард-статуса; dirty-GC сигнал V0034),
+EXECUTE только app_worker, без tenant-идентификаторов в выдаче; worker heartbeat +
+`WorkerHealthIndicator` (тихая смерть/зависание = алертуемое состояние, вне liveness-группы);
+ECS JSON-логи + MDC (requestId/correlationId/tenantId/actorId; worker: eventId/consumer);
+requestId Problem-ответа = MDC id и ищется в логах; catch-all сохраняет requestId на любом
+статусе (security-исключения и parser-limit форма frozen-корпуса пробрасываются нетронутыми);
+pool-exhaustion — различимый 503 + счётчик (`PoolExhaustedException`), out-of-pool пробы
+БД/Keycloak; bounded ops-оверлей (Prometheus 3.5/Alertmanager 0.28/Grafana 12/node-exporter,
+loopback-only, mem/cpu-лимиты, retention-каппы), 20 self-clearing alert-правил, webhook
+url_file (секрет вне git), дашборд «DataPulse Operations» (24 панели), операторский
+`tools/ops.mjs`. **Приёмка `tools/ops-observability-acceptance.mjs` на disposable-стеке —
+12/12 PASS** (scratchpad/opsacc-run3.log): SQL==metric (канонический анти-джойн), корреляция
+requestId→ECS-лог с анти-пробой, leakage-скан (15 секретов + tenant-UUID + UUID-метки),
+живые fire→RESOLVED вебхук-циклы для BacklogAgeCritical (worker-outage + 3h событие),
+DeliveryStale (реальный delivery-журнал), WorkerUnhealthy (revoke гранта; DB-сигналы
+остались зелёными), DatabaseDown (readiness DOWN/liveness UP), KeycloakDown (без каскада),
+PoolExhausted (8×200+2×503+0×422 при насыщении), ScratchDiskCritical (bounded tmpfs);
+целостность правил/дашборда + окно-скоуп доставки алертов. Оракул
+`tools/ops-v0039-upgrade.mjs` — 9/9 (clean install least-privilege + populated V0038→V0039 с
+точно засеянной правдой, включая unvalidated-ack deliverability и live 42501).
+
+**Outcome B — Backup/restore/DR: DONE, доказано живьём.**
+`31890f6` (+фиксы `3e1fc72`, `9243cb6`): `tools/backup.mjs` (pg_dump -Fc обеих БД +
+config-бандл, AES-256-GCM/scrypt, манифест с commit/images/migration+realm/env digests и БЕЗ
+секретов, crash-safe partial→rename, обязательный off-host, retention 7d+4w, textfile-метрика
+свежести → алерт BackupStale); `tools/restore.mjs` (fail-closed verify ДО касания цели;
+ordering: пустые тома → frozen-миграции → data-only load → realm re-import identity-as-code →
+живые verify-invariants; bind-visibility guard + polled realm post-check — закрыты две
+Windows/KC-гонки, найденные приёмкой). **Приёмка `tools/dr-restore-acceptance.mjs` — 10/10
+PASS** (scratchpad/dr-run6.log): бэкап 1.1 c; retention 9 представителей из 21; clean-host
+restore с off-host копии **154.5 c** (лимит 4 ч), same-host **48.3 c** (лимит 1 ч), RPO age
+**229 c** (лимит 1 ч); **40 mdm_%-таблиц byte-identical** (counts+digests, чувствительность
+компаратора доказана); логин с теми же sub + authenticated ingest 202 + непрерывный audit;
+reference consumer перечитал snapshot (stream sha256 == хранимому) и ACK 202; негативы
+corrupt/missing/tampered/wrong-passphrase/missing-config — RED до side effects; kill во время
+backup (детерминированное BACKUP_FAULT-окно) — только .partial, метрика не тронута.
+
+**Outcome C — Runbooks/release operations: DONE.**
+`0a78ae5` (+`66117c2`): runbooks/ — README (топология, границы, SLO→сигналы, severity,
+эскалация, go/no-go, evidence, human-only) + 17 исполнимых процедур. **Промоция
+presentation-s1-acceptance/upgrade** (residual владельца): child-proof HMAC-receipts +
+primary observation добавлены в оба проба (7/7 и 7/7 standalone; дефлейк N5c —
+stderr/stdout-гонка PsqlSession закрыта детерминированной добивкой). **Единый proposed
+bundle** (tools/proposed/*): runner+quality-gate+pre-tool+full-gate — три новые MANDATORY
+child-proof стадии со sha-пинами, CHILD_PROOF_STAGES, deny-матрицей и exec-allowlist;
+verify-bundle манифест перегенерирован; операционные скрипты (backup/restore/приёмки/
+release-dr-gate) замораживаются установкой. Тяжёлый гейт выделен в `tools/release-dr-gate.mjs`
+(frozen decision: standard gate быстрый; clean-host restore + drill — отдельно).
+
+**Реальный upgrade staging по runbooks/upgrade.md (2026-07-23):** пред-upgrade бэкап+verify →
+checksum V0039 == манифест → psql -f на живой БД → `staging.mjs up` (новый образ) →
+`ops.mjs up` (порт Grafana 3001 через операторскую переменную). Пост-проверки: up==1,
+worker_healthy==1, backup-метрика видна через node-exporter. Регрессия:
+**delivery-s1-acceptance 23/23 PASS** на апгрейженном staging; e2e/smoke — в составе
+full-gate. `staging-acceptance.mjs` 6/7 — единственный FAIL (плоский `entity.taxId` в
+list-ответе) вызван сменой list-формы ещё в P2-I3-CLOSEOUT (suite не обновлялся с P3-I1) —
+pre-existing residual, НЕ регрессия P2-I4; занесено в UAT/product-polish backlog.
+
+**Сертификация proposed bundle в disposable clone (HEAD 9243cb6):** verify-bundle PASS (9
+файлов, reviewed-HEAD binding) → атомарная установка + nonce post-verify (27 гейтов PASS,
+включая PRESENTATION_ACCEPTANCE/PRESENTATION_UPGRADE/OPS_V39_UPGRADE) → **standard full-gate
+в клоне: ALL QUALITY GATES PASSED (562 s)** со всеми тремя новыми стадиями (7/7, 7/7, 9/9);
+негативы: crash-install → INSTALL_JOURNAL RED + смешанная root/runner-пара RED (10
+violations) → recover-first восстановил; INSTALL_FAULT=fail-restore → RECOVERY_REQUIRED,
+новые установки отвергаются; мутация runner (снятие стадии) → EXTERNAL_ROOT RED по хешу;
+мутация пробы (1 байт) → pin RED; восстановление → зелёный.
+
+**Standard installed full-gate на НЕИЗМЕНЁННОМ active bundle (HEAD ffc7293):
+ALL QUALITY GATES PASSED (507 s).** По ходу full-gate поймал реальную регрессию формы
+parser-limit ответа (frozen numeric-corpus) — исправлена откатом формы к frozen-контракту
+(`9243cb6`), анти-false-green сработал по назначению.
+
+**Независимый operator drill (2026-07-23): PASS.** Отдельный агент получил ТОЛЬКО runbooks и
+premise «алерт DataPulseWorkerUnhealthy»; инжектированный fault — отзыв EXECUTE-гранта на
+живом staging. Оператор: routine-health-check → incident-worker-stale → диагноз
+ticks-failing → `has_function_privilege = f` → GRANT по санкции владельца → доказал
+восстановление (грант t, healthy==1, health UP, алерт ушёл из firing, backlog 0) → evidence
+в ~/datapulse-evidence/. Подсказки автора не потребовались. 6 замечаний по неоднозначностям
+runbooks исправлены (`66117c2`).
+
+### Независимые ревью (2026-07-23, HEAD 66117c2)
+
+- **Codd (DB): APPROVE, 0 blocker'ов.** Проверено против канона (не самоотчёта): anti-join
+  V0039 ≡ claim_pipeline_events; eff-латераль ≡ продуктовому deliveryStatus (включая
+  tie-break); dirty-GC ≡ V0034; least-privilege/search_path/tenancy целы; restore data path
+  корректен (session-scoped disable-triggers, sequences через setval, RLS/append-only активны
+  после load; verify-invariants — реальный гейт); pinned service-account subs переживают
+  restore. 1 MINOR (жёсткий список consumer'ов в OpsMetrics без гейта к SQL-сиду — новый
+  consumer стал бы невидим метрике) → backlog. NOTEs — в residual-риски ниже.
+- **Hoare (gates/anti-false-green): APPROVE, 0 blocker'ов.** Пины и MANIFEST пересчитаны
+  независимо — совпали побайтово; проводка трёх новых стадий повторяет прецедент
+  delivery-v0034 во всех 6 точках защиты; parent-forgery/stub/комментирование → RED
+  (observation-anchor + байт-пин root); приёмки имеют различающий fault у каждого green;
+  alert-правила без мёртвых выражений. NOTEs — ниже.
+- **Independent operator drill: PASS** (см. выше), replika-замечания к runbooks исправлены.
+- Consolidated correction-pass НЕ потребовался: 0 blocker'ов у обоих ревьюеров.
+
+### Финальный статус (2026-07-23)
+
+**Финальный release/DR-гейт (`node tools/release-dr-gate.mjs`) — ALL PASS (1920 c):**
+observability acceptance 12/12 (в т.ч. исправленная S3-проба — checksum-mismatch problem c
+requestId) + DR acceptance 10/10 (clean-host RTO 41 c, same-host 39 c, RPO age 105 c);
+evidence: `~/.datapulse/release-dr-evidence/release-dr-gate-2026-07-23T19-26-47-717Z.json`.
+Попутная находка гейта: post-restore verify-invariants ВПЕРВЫЕ поймал permissive-gap
+фикстуры delivery-s1-суиты на staging (см. residual №9) — два ряда классифицированы
+карантином по V0017, staging инвариантно-зелёный.
+
+**Human install (после owner acceptance, вне Claude Code, на финальном reviewed HEAD):**
+
+```
+node tools/proposed/verify-bundle.mjs <final-HEAD-sha>
+node tools\proposed\install-bundle.mjs <final-HEAD-sha>
+node tools/full-gate.mjs
+git add tools .claude && git commit  (зафиксировать установленные файлы)
+```
+
+До установки три новые mandatory-стадии (presentation-acceptance, presentation-upgrade,
+ops-v0039-upgrade) — advisory; операционные скрипты не заморожены. Статус итерации может
+стать ACCEPT/DONE только решением владельца после install.
+
+### Residual-риски и backlog (не blocker'ы, зафиксированы)
+
+1. (Codd MINOR) `OpsMetrics.CONSUMERS` жёстко зашит: consumer, добавленный в
+   `consumer_event_policy` будущей миграцией, не станет метрикой без правки Java —
+   backlog: динамическая регистрация gauge по факту строк функции.
+2. (Codd) Keycloak-дамп в бэкапе — форензик-компонент; restore-путь identity — только
+   realm-as-code; drift от запрещённых Admin-UI правок не детектируется механически.
+3. (Codd) Реальный обрыв соединения БД в borrow() по-прежнему может дать 422 (pre-existing;
+   новый 503 покрывает именно saturation) — кандидат P2-I5.
+4. (Codd) Non-rehearsal restore оставляет rendered realm (secrets, 0600, gitignored) на
+   диске — как и штатный staging-деплой.
+5. (Hoare) `release-dr-gate` и тяжёлые приёмки не в механическом full-gate (frozen
+   owner-решение о split) — их green операторски-заверенный, воспроизводимый.
+6. (Hoare) 14 из 20 alert-правил проверяются на присутствие/резолвинг имён, fire→clear
+   гоняется для 6 drilled — ренейм не-drilled метрики гейт не поймает (имена сверены
+   ревью вручную).
+7. `tools/staging-acceptance.mjs` шаг 4 устарел к P2-I3 list-форме (pre-existing) —
+   UAT/product-polish backlog вместе с source display names erp/zup.
+8. Alert webhook на pilot-хосте — placeholder до ввода реального секретного URL оператором.
+9. `tools/delivery-s1-acceptance.mjs` (staging-суита P3-I3) оставляет на staging
+   superuser-фикстуры golden-версий без author-set (permissive gap): пойман ВПЕРВЫЕ именно
+   post-restore verify-invariants'ом P2-I4 (fail-closed сработал по назначению); два
+   residual-ряда классифицированы карантином по семантике V0017; гигиена суиты (сид author
+   rows, как делает presentation-s1) — backlog.
 
 ## Правило завершения итерации
 
