@@ -101,7 +101,8 @@ function up() {
   log("starting observability services (product services are not touched)...");
   const result = compose(env, ["up", "-d", "--wait", "--wait-timeout", "180", "--no-deps", ...OPS_SERVICES]);
   if (result.status !== 0) die("ops overlay did not become healthy; check: node tools/ops.mjs status");
-  log("ops overlay is up. Prometheus: http://127.0.0.1:9090 | Alertmanager: http://127.0.0.1:9093 | Grafana: http://127.0.0.1:3000");
+  const port = (name, fallback) => env[name] || process.env[name] || fallback;
+  log(`ops overlay is up. Prometheus: http://127.0.0.1:${port("DATAPULSE_PROMETHEUS_PORT", "9090")} | Alertmanager: http://127.0.0.1:${port("DATAPULSE_ALERTMANAGER_PORT", "9093")} | Grafana: http://127.0.0.1:${port("DATAPULSE_GRAFANA_PORT", "3000")}`);
 }
 
 function status() {
