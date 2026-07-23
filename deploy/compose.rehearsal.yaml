@@ -1,0 +1,16 @@
+# P2-I4 — DR-rehearsal overlay: restore a backup into a DISPOSABLE project on a host that is
+# already running the real stack. Only HOST ports and the realm-render mount differ; the token
+# issuer (KC_HOSTNAME / OIDC_ISSUER_URI, http://localhost:8081) is deliberately IDENTICAL to
+# production semantics so restored issuer-bound identities (delivery consumers, audit actors)
+# verify exactly as they would on a true clean-host restore. Driven by tools/restore.mjs
+# --rehearsal; never use this overlay for a real production restore.
+services:
+  web:
+    ports: !override
+      - "127.0.0.1:${REHEARSAL_WEB_PORT:-28080}:8080"
+
+  keycloak:
+    ports: !override
+      - "127.0.0.1:${REHEARSAL_KC_PORT:-28081}:8080"
+    volumes: !override
+      - ${REHEARSAL_REALM_DIR:?REHEARSAL_REALM_DIR is required}:/opt/keycloak/data/import:ro
