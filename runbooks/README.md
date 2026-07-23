@@ -95,14 +95,21 @@ alert-правила, любого действия из списка «толь
 mkdir -p ~/datapulse-evidence/$(date +%Y%m%dT%H%M%S)
 cd ~/datapulse-evidence/<каталог>
 node tools/staging.mjs status                                  > compose-status.txt 2>&1
-docker compose -p datapulse-staging -f deploy/compose.yaml -f deploy/compose.staging.yaml logs --no-color --tail 2000 application > app.log 2>&1
-docker compose -p datapulse-staging -f deploy/compose.yaml -f deploy/compose.staging.yaml logs --no-color --tail 500 database    > db.log 2>&1
+docker logs --tail 2000 datapulse-staging-application-1        > app.log 2>&1
+docker logs --tail 500  datapulse-staging-database-1           > db.log 2>&1
 curl -s "http://127.0.0.1:9090/api/v1/query?query=ALERTS"      > alerts.json
 curl -s "http://127.0.0.1:9090/api/v1/query?query=datapulse_worker_healthy" > worker.json
 ```
 
-(команды `docker compose ... logs` выполняются из корня репозитория). Приложите requestId
-из Problem-ответов пользователей: по нему в `app.log` ищется полная JSON-строка ошибки.
+`node tools/staging.mjs status` выполняется из корня репозитория; `docker logs` берёт
+контейнер по имени НАПРЯМУЮ (форма `docker compose ... logs` требует полного набора
+env-переменных интерполяции и в отрыве от `staging.mjs` падает — не использовать её в
+инцидентных процедурах). Приложите requestId из Problem-ответов пользователей: по нему в
+`app.log` ищется полная JSON-строка ошибки.
+
+**Важно:** `Up (healthy)` в статусе контейнера — это ТОЛЬКО liveness JVM. Тихая смерть
+worker'а, недоступность зависимостей и деградация readiness при этом остаются «healthy»
+на уровне Docker. Истина об инциденте — дашборд/алерты (`ALERTS`), а не колонка статуса.
 
 ## 8. Каталог runbooks
 
