@@ -222,22 +222,30 @@ async function main() {
         return name;
       };
       const now = Date.now();
-      const names = [];
-      for (let hour = 3; hour <= 6; hour++) names.push(mk(new Date(now - hour * 3600e3).toISOString().slice(0, 19) + "Z"));
-      for (let day = 1; day <= 10; day++) names.push(mk(new Date(now - day * 86400e3).toISOString().slice(0, 19) + "Z"));
-      for (let week = 2; week <= 8; week++) names.push(mk(new Date(now - week * 7 * 86400e3).toISOString().slice(0, 19) + "Z"));
-      tool([join(ROOT, "tools", "backup.mjs"), "retention"]);
-      const kept = readdirSync(LOCAL_DIR).filter((n) => /^datapulse-backup-\d{8}T\d{6}Z$/.test(n)).sort();
-      if (!kept.includes(backupName)) throw new Error("retention deleted the newest real backup");
-      const days = new Set(kept.map((n) => n.slice(17, 25)));
-      if (days.size > 12) throw new Error(`retention left too many distinct days (${days.size})`);
-      const oldest = kept[0];
-      const oldestAgeDays = (now - Date.parse(`${oldest.slice(17, 21)}-${oldest.slice(21, 23)}-${oldest.slice(23, 25)}T00:00:00Z`)) / 86400e3;
-      if (oldestAgeDays < 21) throw new Error(`weekly retention lost history (oldest kept is only ${oldestAgeDays.toFixed(0)}d old)`);
-      if (kept.length < 10 || kept.length > 13) throw new Error(`unexpected kept-count ${kept.length} (want ~11 = newest + 7 daily + 4 weekly overlaps)`);
-      // Cleanup synthetic history, keep the real backup.
-      for (const n of kept) if (n !== backupName) rmSync(join(LOCAL_DIR, n), { recursive: true, force: true });
-      return `synthetic 21-backup history reduced to ${kept.length} (7 daily + 4 weekly + newest); real backup retained`;
+      try {
+        for (let hour = 3; hour <= 6; hour++) mk(new Date(now - hour * 3600e3).toISOString().slice(0, 19) + "Z");
+        for (let day = 1; day <= 10; day++) mk(new Date(now - day * 86400e3).toISOString().slice(0, 19) + "Z");
+        for (let week = 2; week <= 8; week++) mk(new Date(now - week * 7 * 86400e3).toISOString().slice(0, 19) + "Z");
+        tool([join(ROOT, "tools", "backup.mjs"), "retention"]);
+        const kept = readdirSync(LOCAL_DIR).filter((n) => /^datapulse-backup-\d{8}T\d{6}Z$/.test(n)).sort();
+        if (!kept.includes(backupName)) throw new Error("retention deleted the newest real backup");
+        const days = new Set(kept.map((n) => n.slice(17, 25)));
+        if (days.size > 12) throw new Error(`retention left too many distinct days (${days.size})`);
+        const oldest = kept[0];
+        const oldestAgeDays = (now - Date.parse(`${oldest.slice(17, 21)}-${oldest.slice(21, 23)}-${oldest.slice(23, 25)}T00:00:00Z`)) / 86400e3;
+        if (oldestAgeDays < 21) throw new Error(`weekly retention lost history (oldest kept is only ${oldestAgeDays.toFixed(0)}d old)`);
+        // 7 day-representatives + up to 4 week-representatives; week reps overlap day reps
+        // depending on the weekday alignment, so the honest bound is 9..13 (the newest always
+        // coincides with today's day representative).
+        if (kept.length < 9 || kept.length > 13) throw new Error(`unexpected kept-count ${kept.length} (want 9..13 = 7 daily + 4 weekly with alignment-dependent overlaps)`);
+        return `synthetic 21-backup history reduced to ${kept.length} (7 daily + 4 weekly + newest); real backup retained`;
+      } finally {
+        // The synthetic history must never leak into later steps (D10 counts final artifacts),
+        // no matter how this step's assertions end.
+        for (const n of readdirSync(LOCAL_DIR)) {
+          if (/^datapulse-backup-\d{8}T\d{6}Z$/.test(n) && n !== backupName) rmSync(join(LOCAL_DIR, n), { recursive: true, force: true });
+        }
+      }
     });
 
     // ---------------------------------------------------------------- D3 pre-inventory + reference fixture
@@ -401,9 +409,14 @@ async function main() {
     // ---------------------------------------------------------------- D10 kill-safety + RPO/RTO verdicts
     await step(10, "killed backup leaves no COMPLETE artifact; RPO/RTO measured within frozen promises", async () => {
       const metricBefore = readFileSync(join(TEXTFILE_DIR, "datapulse-backup.prom"), "utf8");
+      // Deterministic kill point: BACKUP_FAULT pauses the run right before the atomic
+      // finalize rename, so the SIGKILL always lands with only a .partial on disk.
       const child = spawn(process.execPath, [join(ROOT, "tools", "backup.mjs"), "run", "--project", SOURCE_PROJECT],
-        { cwd: ROOT, env: backupEnv });
-      await asleep(1500);
+        { cwd: ROOT, env: { ...backupEnv, BACKUP_FAULT: "pause-before-finalize" } });
+      await poll("killed-run reaches its pre-finalize pause (manifest inside .partial)", () => {
+        return readdirSync(LOCAL_DIR).some((n) => n.endsWith(".partial") && existsSync(join(LOCAL_DIR, n, "manifest.json"))) ? true : null;
+      }, 60_000, 500);
+      await asleep(700);
       child.kill("SIGKILL");
       await asleep(1000);
       const finals = readdirSync(LOCAL_DIR).filter((n) => /^datapulse-backup-\d{8}T\d{6}Z$/.test(n));

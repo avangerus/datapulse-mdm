@@ -22,7 +22,7 @@
 // runbook): it requires --confirm to repeat the exact project name.
 
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync, chmodSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync, rmSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -103,7 +103,13 @@ function restore(argv) {
   const env = parseEnv(envText);
   const scratch = join(tmpdir(), `datapulse-restore-${process.pid}-${randomBytes(4).toString("hex")}`);
   mkdirSync(scratch, { recursive: true });
-  const realmDir = rehearsal ? join(scratch, "keycloak-import") : join(ROOT, "deploy", "staging", ".rendered", "keycloak-import");
+  // The rehearsal realm render lives under the SAME gitignored repo directory the staging
+  // render uses (a proven Docker Desktop bind source; a fresh %TEMP% directory intermittently
+  // presents as EMPTY to a new container's bind on Windows, which silently skips the realm
+  // import). Project-scoped subdirectory; removed in finally.
+  const realmDir = rehearsal
+    ? join(ROOT, "deploy", "staging", ".rendered", `rehearsal-${project}`, "keycloak-import")
+    : join(ROOT, "deploy", "staging", ".rendered", "keycloak-import");
   renderRealm(env, realmDir);
   if (envOut) {
     if (existsSync(envOut) && createHash("sha256").update(readFileSync(envOut)).digest("hex") !== manifest.envFileSha256) {
@@ -154,8 +160,31 @@ function restore(argv) {
     const dataLoadedAt = Date.now();
 
     // ---------- identity as code + full stack ----------
+    // Docker Desktop (Windows) file-sharing can lag a freshly created bind-source directory:
+    // a container created within seconds of the render sees an EMPTY mount, Keycloak "imports"
+    // nothing, and login silently breaks. Fail-closed guard: poll a throwaway container's view
+    // of the rendered dir until the realm file is REALLY visible through the bind layer.
+    log("verifying the rendered realm is visible through the container bind layer...");
+    const versions = JSON.parse(readFileSync(join(ROOT, "versions.json"), "utf8"));
+    const probeImage = `postgres:${versions.postgres}-alpine${versions.alpine}`;
+    let bindVisible = false;
+    for (let attempt = 0; attempt < 30; attempt++) {
+      const probe = spawnSync("docker", ["run", "--rm", "-v", `${realmDir}:/bindprobe:ro`, "--entrypoint", "ls", probeImage, "/bindprobe"],
+        { encoding: "utf8", env: { ...process.env, MSYS_NO_PATHCONV: "1" } });
+      if ((probe.stdout ?? "").includes("datapulse-realm.json")) { bindVisible = true; break; }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2000);
+    }
+    if (!bindVisible) die("the rendered realm never became visible to a container bind — refusing to start Keycloak against an empty import (login would silently break)");
     log("starting Keycloak (realm re-import from the in-repo template + restored secrets) and the full stack...");
     composeOk(["up", "-d", "--build", "--wait", "--wait-timeout", "420"], "full stack bring-up");
+    // Post-condition, fail-closed: the realm must ACTUALLY exist in Keycloak (an empty import
+    // still reports success). Checked against the in-network keycloak container directly.
+    const realmCheck = compose(["exec", "-T", "keycloak", "bash", "-c",
+      "exec 3<>/dev/tcp/localhost/8080; printf 'GET /realms/datapulse/.well-known/openid-configuration HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3; head -1 <&3"]);
+    if (!/200/.test(realmCheck.stdout ?? "")) {
+      die(`the datapulse realm is NOT present after the import (${(realmCheck.stdout ?? "").trim() || "no response"}) — identity restore failed; do not hand this instance to users`);
+    }
+    log("identity restore verified: the datapulse realm answers inside the instance");
     const stackUpAt = Date.now();
 
     // ---------- live post-checks ----------
@@ -175,8 +204,9 @@ function restore(argv) {
       : "production endpoints: UI http://localhost:8080 | Keycloak http://localhost:8081");
   } finally {
     if (rehearsal) {
-      // The rendered realm (contains secrets) is scratch-only for rehearsals.
+      // The rendered realm (contains secrets) is transient for rehearsals.
       rmSync(scratch, { recursive: true, force: true });
+      rmSync(join(ROOT, "deploy", "staging", ".rendered", `rehearsal-${project}`), { recursive: true, force: true });
     }
   }
 }
