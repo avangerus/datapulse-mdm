@@ -259,6 +259,14 @@ function run(argv) {
     };
     writeFileSync(join(partial, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n", "utf8");
 
+    // Deterministic fault window for the kill-safety drill (the install-bundle INSTALL_FAULT
+    // precedent): a drill kills this process INSIDE the pause, proving a killed run leaves
+    // only a .partial and never advances the freshness metric. Never set in production.
+    if (process.env.BACKUP_FAULT === "pause-before-finalize") {
+      const buffer = new SharedArrayBuffer(4);
+      Atomics.wait(new Int32Array(buffer), 0, 0, 15000);
+    }
+
     renameSync(partial, join(LOCAL_DIR, name));
     log(`local backup complete: ${join(LOCAL_DIR, name)}`);
 
@@ -279,8 +287,13 @@ function run(argv) {
     if (!localOnly) applyRetention(TARGET_DIR, "target");
 
     const totalBytes = Object.values(files).reduce((sum, f) => sum + f.encryptedBytes, 0);
-    writeFreshnessMetric(manifest, totalBytes);
-    log(`freshness metric updated (${TEXTFILE_DIR})`);
+    if (localOnly) {
+      // A drill without the mandatory off-host copy must never advance the freshness promise.
+      log("local-only drill: freshness metric NOT advanced (off-host copy is the promise)");
+    } else {
+      writeFreshnessMetric(manifest, totalBytes);
+      log(`freshness metric updated (${TEXTFILE_DIR})`);
+    }
     log(`BACKUP COMPLETE ${name} in ${((Date.now() - startedAt) / 1000).toFixed(1)}s (${totalBytes} encrypted bytes${localOnly ? ", LOCAL-ONLY DRILL" : ""})`);
   } catch (error) {
     rmSync(partial, { recursive: true, force: true });
