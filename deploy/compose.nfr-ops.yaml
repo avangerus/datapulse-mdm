@@ -1,0 +1,28 @@
+# P2-I5 — observability overlay for the DISPOSABLE certification stack.
+#
+# Compose it after deploy/compose.ops.yaml when a certification run needs REAL alert evaluation
+# (Prometheus rules firing and resolving against the stack under fault), not just raw metric
+# values. Two changes over the shared ops overlay, both isolation-driven:
+#
+#   * ports move off the operator's 9090/9093/3000 defaults, so the certification Prometheus and
+#     Alertmanager can run while the owner's staging observability stack keeps running;
+#   * Alertmanager gets host-gateway resolution so its webhook can reach the certification run's
+#     own sink on the host, which is what turns "the rule would fire" into an observed
+#     FIRING -> RESOLVED cycle.
+#
+# The webhook destination is still read from an operator-owned file outside git (unchanged
+# contract): the certification run writes its own sink URL into its own file.
+services:
+  prometheus:
+    ports: !override
+      - "127.0.0.1:${NFR_PROMETHEUS_PORT:-29090}:9090"
+
+  alertmanager:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports: !override
+      - "127.0.0.1:${NFR_ALERTMANAGER_PORT:-29093}:9093"
+
+  grafana:
+    ports: !override
+      - "127.0.0.1:${NFR_GRAFANA_PORT:-23000}:3000"
