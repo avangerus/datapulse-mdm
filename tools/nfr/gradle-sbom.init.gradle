@@ -1,0 +1,68 @@
+// P2-I5 — Gradle init script that dumps the resolved RUNTIME component inventory (and each
+// component's declared POM licenses) for every backend module.
+//
+// It is an INIT script on purpose: the product build files stay untouched, so the certification
+// does not silently add a build-time plugin dependency to the shipped build. Nothing here changes
+// how the application is compiled or packaged; it only resolves metadata that is already pinned.
+//
+// Output contract (stdout, one line per unique component):
+//   NFRDEP<TAB>group:name:version<TAB>license|license<TAB>module,module
+// A component whose license could not be determined is emitted with an empty license field, which
+// the caller reports as UNKNOWN — never as "no license problem".
+gradle.projectsEvaluated {
+  def seen = new LinkedHashMap()
+
+  rootProject.allprojects.each { p ->
+    p.configurations.matching { it.name == 'runtimeClasspath' && it.canBeResolved }.each { c ->
+      try {
+        c.incoming.resolutionResult.allDependencies.each { d ->
+          if (d instanceof org.gradle.api.artifacts.result.ResolvedDependencyResult) {
+            def mv = d.selected.moduleVersion
+            if (mv != null && mv.group && mv.name && mv.version) {
+              def key = "${mv.group}:${mv.name}:${mv.version}".toString()
+              def entry = seen.get(key)
+              if (entry == null) { entry = [owner: p, modules: new LinkedHashSet()]; seen.put(key, entry) }
+              entry.modules.add(p.path)
+            }
+          }
+        }
+      } catch (Exception ignored) { /* an unresolvable configuration is reported by its absence */ }
+    }
+  }
+
+  rootProject.tasks.register('nfrSbom') {
+    doLast {
+      seen.each { key, entry ->
+        def licenses = new LinkedHashSet()
+        try {
+          def owner = entry.owner
+          def cfg = owner.configurations.detachedConfiguration(owner.dependencies.create(key + '@pom'))
+          cfg.setTransitive(false)
+          cfg.files.each { f ->
+            def pom = new groovy.xml.XmlSlurper(false, false).parse(f)
+            pom.licenses.license.each { l ->
+              def name = l.name.text()?.trim()
+              def url = l.url.text()?.trim()
+              if (name) { licenses.add(name) } else if (url) { licenses.add(url) }
+            }
+            if (licenses.isEmpty() && pom.parent.size() > 0) {
+              def pk = "${pom.parent.groupId.text()}:${pom.parent.artifactId.text()}:${pom.parent.version.text()}".toString()
+              def pcfg = owner.configurations.detachedConfiguration(owner.dependencies.create(pk + '@pom'))
+              pcfg.setTransitive(false)
+              pcfg.files.each { pf ->
+                def ppom = new groovy.xml.XmlSlurper(false, false).parse(pf)
+                ppom.licenses.license.each { l ->
+                  def name = l.name.text()?.trim()
+                  def url = l.url.text()?.trim()
+                  if (name) { licenses.add(name) } else if (url) { licenses.add(url) }
+                }
+              }
+            }
+          }
+        } catch (Exception ignored) { /* leave licenses empty -> caller records UNKNOWN */ }
+        println "NFRDEP\t${key}\t${licenses.join('|')}\t${entry.modules.join(',')}"
+      }
+      println "NFRDEP-COUNT\t${seen.size()}"
+    }
+  }
+}

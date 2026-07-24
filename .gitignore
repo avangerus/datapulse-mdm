@@ -11,8 +11,11 @@ dist/
 .vscode/
 .mimocode/
 
-# P2-I2 staging: local rendered Keycloak realm carries generated test-user secrets
-deploy/staging/.rendered/
+# P2-I2 staging / P2-I5 certification: every locally rendered Keycloak realm carries generated
+# credentials. The pattern is deliberately a PREFIX match, not one exact directory: the previous
+# exact rule (deploy/staging/.rendered/) did not cover the certification stack's own render
+# directory, and a rendered realm reached the index once because of it.
+deploy/staging/.rendered*/
 
 
 # P2-I3 browser-test transient artifacts
