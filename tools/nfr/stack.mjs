@@ -16,6 +16,7 @@
 // business state that the workload was supposed to create through the API.
 import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import {
@@ -23,11 +24,22 @@ import {
   RUNTIME, SEED_RUNTIME, TOKEN_URL, WEB_PORT,
 } from "./profile.mjs";
 
-const COMPOSE_FILES = [
+const PRODUCT_COMPOSE_FILES = [
   "-f", join(ROOT, "deploy", "compose.yaml"),
   "-f", join(ROOT, "deploy", "compose.staging.yaml"),
   "-f", join(ROOT, "deploy", "compose.nfr.yaml"),
 ];
+
+// The observability overlay is a PURE ADDITION (it modifies no product service), so adding it later
+// never recreates database/application/web/keycloak — a certification run can bring alerting up in
+// front of an already-populated corpus without disturbing it.
+const OPS_COMPOSE_FILES = [
+  "-f", join(ROOT, "deploy", "compose.ops.yaml"),
+  "-f", join(ROOT, "deploy", "compose.nfr-ops.yaml"),
+];
+
+const COMPOSE_FILES = PRODUCT_COMPOSE_FILES;
+export const WITH_OPS_FILES = [...PRODUCT_COMPOSE_FILES, ...OPS_COMPOSE_FILES];
 
 const REALM_TEMPLATE = join(ROOT, "deploy", "staging", "keycloak", "datapulse-realm.template.json");
 
@@ -151,8 +163,8 @@ function composeEnv(env, extra = {}) {
 }
 
 export function compose(env, args, opts = {}) {
-  const { capture = false, extraEnv = {}, ...rest } = opts;
-  return spawnSync("docker", ["compose", "-p", PROJECT, ...COMPOSE_FILES, ...args], {
+  const { capture = false, extraEnv = {}, files = COMPOSE_FILES, ...rest } = opts;
+  return spawnSync("docker", ["compose", "-p", PROJECT, ...files, ...args], {
     stdio: capture ? "pipe" : "inherit",
     cwd: ROOT,
     env: composeEnv(env, extraEnv),
@@ -267,8 +279,34 @@ export function applyCadence(env, { seedCadence }) {
 export function stackDown(env = null) {
   const e = env ?? (existsSync(ENV_FILE) ? parseEnvFile(ENV_FILE) : {});
   log(`tearing down project ${PROJECT} (its containers, networks and volumes only)`);
+  // Tear down with the ops overlay in scope too, so an observability stack brought up mid-run is
+  // removed by the same command rather than left behind as an orphan.
+  compose(e, ["down", "-v", "--remove-orphans"], { capture: true, files: WITH_OPS_FILES, extraEnv: opsEnvDefaults() });
   compose(e, ["down", "-v", "--remove-orphans"], { capture: true });
   rmSync(join(REALM_DIR, ".."), { recursive: true, force: true });
+}
+
+// The ops overlay declares three required-by-`:?` variables. They are paths/values the certification
+// run owns; defaults keep `down` working even when the overlay was never brought up.
+export function opsEnvDefaults(extra = {}) {
+  return {
+    GRAFANA_ADMIN_PASSWORD: process.env.NFR_GRAFANA_ADMIN ?? "certification-only-not-a-secret",
+    DATAPULSE_ALERT_WEBHOOK_URL_FILE: process.env.NFR_ALERT_WEBHOOK_FILE ?? join(homedir(), ".datapulse", "nfr-alert-webhook-url"),
+    DATAPULSE_OPS_TEXTFILE_DIR: process.env.NFR_OPS_TEXTFILE_DIR ?? join(homedir(), ".datapulse", "nfr-ops-textfile"),
+    ...extra,
+  };
+}
+
+// Run a SQL script file (e.g. the frozen invariant oracle) against the certification database.
+export function psqlScript(path, { user = "postgres", db = "datapulse", env = null } = {}) {
+  const e = env ?? parseEnvFile(ENV_FILE);
+  const sql = readFileSync(path, "utf8");
+  const r = compose(e, ["exec", "-T", "database", "psql", "-tAX", "-v", "ON_ERROR_STOP=1", "-U", user, "-d", db], { capture: true, input: sql });
+  return { status: r.status, out: (r.stdout ?? "").trim(), err: (r.stderr ?? "").trim() };
+}
+
+export function serviceCommand(env, action, service, extra = []) {
+  return compose(env, [action, ...extra, service], { capture: true });
 }
 
 // DB-authoritative SoD binding the stewardship paths need. app_runtime cannot write

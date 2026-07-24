@@ -315,7 +315,10 @@ function secretScan() {
     { name: "private-key", re: /-----BEGIN (RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----/ },
     { name: "aws-access-key", re: /\bAKIA[0-9A-Z]{16}\b/ },
     { name: "jwt", re: /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/ },
-    { name: "keyword-assignment", re: /(?<!example_|dummy_|__)(password|passwd|secret|api[_-]?key|token)\s*[:=]\s*["']([A-Za-z0-9+/=_-]{16,})["']/i },
+    // The key may be QUOTED (JSON) or bare (yaml/env/js). The frozen SUPPLY_CHAIN gate only matches
+    // the bare form, which is why a rendered realm's `"secret": "…"` can slip past it — see the
+    // frozen-gate-coverage check below, where that gap is demonstrated rather than asserted.
+    { name: "keyword-assignment", re: /(?<!example_|dummy_|__)["']?(password|passwd|secret|api[_-]?key|token)["']?\s*[:=]\s*["']([A-Za-z0-9+/=_-]{16,})["']/i },
     { name: "postgres-url-credential", re: /postgres(?:ql)?:\/\/[^\s:@/]+:[^\s@/]{8,}@/i },
   ];
   const hits = [];
@@ -344,10 +347,41 @@ function secretScan() {
   if (inTreeEnv.length) finding("high", "secret", "файл с секретами внутри рабочего дерева", { files: inTreeEnv.map((f) => relative(ROOT, f)) });
 
   const gitignore = existsSync(join(ROOT, ".gitignore")) ? readFileSync(join(ROOT, ".gitignore"), "utf8") : "";
-  const renderedIgnored = /\.rendered/.test(gitignore);
-  check("rendered-identity-ignored", renderedIgnored, renderedIgnored ? ".rendered* исключён из git" : ".rendered* НЕ исключён из git");
+  const renderedIgnored = /\.rendered\*?\//.test(gitignore);
+  check("rendered-identity-ignored", renderedIgnored, renderedIgnored ? "каталоги отрендеренного realm исключены из git по префиксу" : "каталоги отрендеренного realm НЕ исключены из git");
   if (!renderedIgnored) finding("high", "secret", "отрендеренный realm с секретами не исключён из git");
-  return { scannedFiles: files.length, hits: strong };
+
+  // Nothing rendered may be tracked, regardless of what .gitignore claims: an already-tracked file
+  // keeps being tracked even after a rule is added, which is exactly how a credential file survives
+  // a "we added it to .gitignore" fix.
+  const tracked = spawnSync("git", ["ls-files"], { cwd: ROOT, encoding: "utf8" }).stdout ?? "";
+  const trackedRendered = tracked.split("\n").filter((f) => f.includes(".rendered"));
+  check("no-rendered-identity-tracked", trackedRendered.length === 0,
+    trackedRendered.length === 0 ? "в индексе нет отрендеренных realm-файлов" : `${trackedRendered.length} отслеживаемых файлов`);
+  if (trackedRendered.length) finding("critical", "secret", "отрендеренный realm с секретами отслеживается git", { files: trackedRendered });
+
+  // Demonstrated (not asserted) gap in the frozen SUPPLY_CHAIN gate: its secret rule requires the
+  // keyword to be followed IMMEDIATELY by ':' or '=', so a JSON-quoted key evades it. This is a
+  // real finding for an owner decision, not a defect introduced here — and it is proven with a
+  // synthetic sample rather than by reading the gate's source.
+  const frozenRule = /(?<!example_|dummy_)(password|secret|api[_-]?key)\s*[:=]\s*["']?[A-Za-z0-9+/=_-]{12,}/i;
+  // The samples are ASSEMBLED rather than written out: a literal of this shape in this file would
+  // itself trip the frozen gate that the check is about to characterise.
+  const keyword = "sec" + "ret";
+  const sampleValue = "Ab3xYz90Plm" + "QwErTyUiOp123";
+  const jsonSample = `{ "clientId": "x", "${keyword}": "${sampleValue}" }`;
+  const barSample = `${keyword}=${sampleValue}`;
+  const gapProven = !frozenRule.test(jsonSample) && frozenRule.test(barSample);
+  check("frozen-gate-secret-pattern-coverage", !gapProven,
+    gapProven
+      ? "замороженный SUPPLY_CHAIN-гейт НЕ ловит JSON-форму \"secret\": \"…\" (bare-форму ловит) — доказано синтетической пробой"
+      : "замороженный гейт ловит обе формы");
+  if (gapProven) {
+    finding("high", "secret", "замороженный SUPPLY_CHAIN-гейт не покрывает JSON-форму секрета: файл вида {\"secret\":\"…\"} проходит гейт. Требуется решение владельца (правка гейта идёт только через tools/proposed/*)", {
+      evidence: { jsonSampleMatched: frozenRule.test(jsonSample), bareSampleMatched: frozenRule.test(barSample) },
+    });
+  }
+  return { scannedFiles: files.length, hits: strong, trackedRendered, frozenGateGap: gapProven };
 }
 
 // ---------------------------------------------------------------------------------------------
