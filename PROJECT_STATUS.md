@@ -2823,6 +2823,182 @@ presentation-upgrade, ops-v0039-upgrade) с этого момента актив
     Не связано с сутью P2-I4 (frontend не менялся); frontend deps не пиннятся к advisory-DB —
     периодический `npm audit fix` остаётся рутинной операторской гигиеной.
 
+## P2-I5 — Release NFR & Security certification (IN PROGRESS)
+
+```text
+Coordinate: P2-I5
+Goal: Release NFR & Security certification
+Exit gate: DataPulse v0.1 имеет воспроизводимо доказанный workload envelope, сохраняет
+correctness и tenant isolation под смешанной нагрузкой, переживает saturation/concurrency/
+dependency failures без partial state, не содержит непринятых Critical/High security findings
+и готов передать масштабный multi-domain корпус в UAT.
+```
+
+Запущена 2026-07-24 поверх `e925fc0` (P2-I4 ACCEPT / DONE). Terra — единственный write-agent.
+Итог итерации может быть только READY FOR OWNER ACCEPTANCE; исполнитель не принимает
+собственную работу. Первый коммит итерации — docs-only (этот раздел).
+
+### 1. Frozen product and architecture decisions (материализованы, не эскалируются повторно)
+
+1. v0.1 остаётся **single-host controlled pilot**, не HA/GA.
+2. Принятые P2-I4 topology, SLO, RPO/RTO, backup/restore, alerting и runbooks **не пересматриваются**.
+3. HA, PITR, TLS, multi-host failover, горизонтальное масштабирование и автоматический
+   production restore — **out of scope**.
+4. Delivery contract **не расширяется** выше доказанных P3-I3 100 000 records / измеренного
+   byte envelope. Утверждения про 1m/10m/100m запрещены без отдельной сертификации.
+5. Multi-domain presentation contract P2-I3 **frozen**.
+6. P2-I1 remote-CI gap остаётся **deferred**.
+7. Frozen migrations, RLS, tenant/identity binding, SoD, idempotency, audit и outbox
+   **не ослабляются**.
+8. Critical/High security finding **нельзя молча записать как residual**; license/security
+   exception требует owner decision.
+9. Единственные причины остановиться для Sol и владельца — публичный SLA или новая trust
+   boundary. Внутренние измерительные бюджеты обратимы и выбираются командой.
+10. Все destructive/load/penetration эксперименты — только в disposable Docker projects с
+    уникальными именами; чужие volumes/images/containers не удаляются.
+11. Активный staging владельца (`datapulse-staging`, поднят и используется для просмотра)
+    сохраняется доступным; допускается только безопасная финальная browser-регрессия на нём.
+12. Eager native selector меряется, но **удобство не объявляется доказанным** и окончательная
+    information architecture не выбирается — это задача UAT-1.
+
+### 2. Baseline regression evidence (что было зелёным ДО P2-I5)
+
+Названные суиты, с которыми сравнивается финальное состояние итерации:
+
+- `node tools/full-gate.mjs` (installed, на `e925fc0`) — **ALL QUALITY GATES PASSED (582 c)**,
+  27 policy-as-code гейтов, 7/7 обязательных стадий с HMAC-расписками; внутри: probes-v15
+  17/17, probes-v16 4/4, probe-concurrency 1–4, upgrade-probe, delivery-upgrade, barrier,
+  ack-recovery, e2e-phase1 + numeric-corpus receipt.
+- `node tools/release-dr-gate.mjs` — ALL PASS (1920 c): ops-observability-acceptance 12/12,
+  dr-restore-acceptance 10/10 (clean-host RTO 41 c, same-host 39 c, RPO age 105 c).
+- P2-I3-CLOSEOUT: три типа мастер-данных в двух доменах, `tools/demo-browser-acceptance.mjs`,
+  `tools/staging-ui-acceptance.mjs` 12/12; Codd/Norman/Hoare APPROVE.
+- P3-I3 Consumer Delivery: 100 000 projected records, ≈27.7 MB, deterministic bytes,
+  end-to-end ≈10–12 c, bounded GC lock envelope (MAX 21–31 мс против бюджета 1000 мс);
+  `delivery-s1-acceptance` 23/23, `delivery-s2-acceptance` 14/14, `delivery-s3a-acceptance`
+  11/11, `delivery-s3a-mutation-battery` 6/6.
+
+Финальный отчёт P2-I5 обязан явно сопоставить эти суиты с их состоянием после итерации.
+
+### 3. Ground truth (read-only, до единой правки кода)
+
+Зафиксировано независимым read-only обследованием репозитория; это факты «как есть», а не
+дефекты P2-I5. Каждый пункт либо проверяется живьём в рамках итерации, либо явно уходит в
+residual/UAT-1.
+
+**Workload paths.** Сквозной journey реализован реальными production-эндпоинтами
+`/api/v1/*` с обязательными `Idempotency-Key` и `X-Correlation-Id` на всех мутациях и
+scope-based `@PreAuthorize`. Асинхронная часть — единственный `PipelineWorker`
+(`@Scheduled` poll: expireOverrides → reclaimSnapshots → matching → golden → publication),
+клеймящий события через `mdm_api.claim_pipeline_events` под отдельной ролью `app_worker`.
+Backend **не парсит CSV**: ingestion — JSON (`/source-records`, `/source-records/bulk`,
+`/ingestion-batches/load`, лимит 500 записей на вызов), CSV живёт в onboarding-контуре.
+
+**Изоляция окружений.** Проекты `datapulse-staging`, `datapulse-e2e`, `datapulse-opsacc`,
+`datapulse-s3b-cap`, `datapulse-drclean` уже разведены по `-p` и портам — тот же приём
+используется для disposable-стендов P2-I5.
+
+**Security surface.** Single-issuer resource server (`OIDC_ISSUER_URI`), authorities =
+`SCOPE_*` из `scope` плюс `mdm:*` из `realm_roles`; tenant — обязательный UUID-claim без
+fallback; delivery consumer резолвится по верифицированной паре `(iss, sub)`. RLS
+`FORCE ROW LEVEL SECURITY` + `tenant_isolation` на всех tenant-scoped таблицах, GUC
+выставляется параметризованным `set_config` в `Db.executeTransaction`. `assert_caller_identity`
+предшествует `begin_idempotent` во всех мутациях (authority-before-idempotency). Роли БД:
+`app_owner`/`app_runtime`/`app_worker`/`app_admin` с явными REVOKE. Открытые факты, которые
+итерация обязана проверить или зафиксировать честно: **явного `aud`-валидатора нет**;
+**rate limiting отсутствует**; `StreamReadConstraints` Jackson не переопределены (действуют
+дефолты); общего лимита размера тела запроса в конфиге нет; `tenantId` и `actorId`
+систематически попадают в MDC структурных логов; **SBOM/лицензионного инструментария нет**,
+`npm audit` есть только для frontend, Gradle-зависимости аудитом не покрыты.
+
+**Frontend catalogue.** `useModels()` вызывает `GET /models` **без `pageSize`/`pageToken`**,
+сервер отдаёт дефолтные 50; «загрузить ещё модели» в UI отсутствует — при каталоге >50
+моделей остальные молча не видны ни в одном селекторе. Каждый потребитель каталога делает
+собственный запрос (на экране их 3+). Списки мастер-данных накапливают строки в state и
+рендерятся целиком, виртуализации нет ни в одном виде. Выбранный тип не сохраняется между
+перезагрузками (URL-контекст есть только у очереди дублей). Это ровно тот путь, который
+P2-I5 обязана измерить на масштабном корпусе, не объявляя удобство доказанным.
+
+**Хост сертификации.** Windows 11 Pro 10.0.26100; Intel Core i7-13700KF (16 cores /
+24 threads); 96 GB RAM; NVMe SSD; Docker Engine 29.5.3, overlayfs, движку доступно
+24 vCPU / 47 GB. На хосте параллельно работают посторонние контейнеры и живой
+`datapulse-staging` — это часть честных условий измерения, а не стерильный стенд.
+
+### 4. Certification profile P2-I5-CP-1 (a priori, до измерений)
+
+Профиль отделяет **инженерные измерительные бюджеты** (обратимы, выбраны командой) от
+**публичных обязательств** (их в v0.1 нет — SLO зафиксированы в P2-I4 и не пересматриваются).
+
+- **Стенд.** Один disposable Docker Compose project с уникальным именем и собственными
+  host-портами; образы — те же, что в релизе (`postgres:18.4-alpine3.23`, Keycloak 26.7.0,
+  backend/nginx из репозитория). Никаких test-only обходов production runtime.
+- **Ограничение ресурсов.** Контейнерам application и database выставляются явные CPU/memory
+  limits, чтобы измеренный предел был свойством продукта, а не 24-ядерной рабочей станции.
+  Конкретные значения — внутреннее обратимое решение, фиксируется в профиле и в отчёте.
+- **Данные.** Детерминированный seeded корпус: несколько доменов × несколько типов сущностей,
+  объём подбирается так, чтобы выявлять eager-fetch/eager-render, oversized responses, N+1 и
+  медленные поиски; каталог заведомо превышает серверную страницу моделей (50).
+- **Идентичности.** Несколько тенантов; в каждом — ingest-сервис, steward, editor, model
+  designer, delivery-admin и минимум один consumer-клиент; плюс заведомо чужие tenant/consumer
+  /issuer для negative-матрицы.
+- **Классы операций для бюджетов.** read (stewardship GET), write-command (единичная мутация),
+  bulk-ingestion (атомарная загрузка партии), delivery (build/download/ACK), catalogue
+  (`GET /models` + первичный рендер).
+- **Что измеряется.** p50/p95/p99 и error rate по классам; throughput и сходимость backlog;
+  DB pool, locks/deadlocks, JVM heap/GC, CPU, disk, container limits; полнота audit/outbox;
+  идемпотентный replay; отсутствие монотонной деградации и неограниченного роста ресурсов.
+- **Границы утверждений.** Сертифицируется ровно измеренный envelope на описанном железе при
+  описанном профиле. Любая экстраполяция (другое железо, другой mix, больший корпус, HA)
+  **не сертифицирована**. Delivery-заявления не выходят за P3-I3.
+- **Правило честности.** Не достигнутый бюджет — это finding, а не повод тихо перевыставить
+  бюджет. Timeout, skip и пустая attack matrix не считаются PASS.
+
+### 5. Definition of Done (материализован; закрывается только доказательствами)
+
+1. P2-I4 bundle установлен exact-HEAD процедурой; installed full-gate зелёный; P2-I4 записан
+   ACCEPT / DONE. — **закрыто** (`e925fc0` / 582 c / `a031966`).
+2. Certification profile воспроизводим и отделяет инженерные бюджеты от публичных SLA.
+3. Mixed production-path workload проходит в заявленном envelope; данные, audit и outbox
+   сходятся с независимым inventory.
+4. Sustained soak без resource leak, деградации, несходящегося backlog и потери throughput.
+5. Конкурентные write-сценарии без lost update, partial state, необъяснённого 40P01,
+   duplicate business result и нарушения идемпотентности.
+6. Saturation/dependency faults различимы, fail-safe, наблюдаемы и сходятся после
+   восстановления без ручной порчи данных.
+7. Tenant/identity/role/direct-DB attack matrix с реальными отрицательными результатами и
+   нулевыми side effects.
+8. Dependency/license/secret/container checks и SBOM inventory завершены; непринятых
+   Critical/High нет.
+9. Метрики и alerts истинны под нагрузкой, без cardinality explosion и без раскрытия
+   tenant/secret data.
+10. Scaled multi-domain fixture сохранён для UAT-1; API/browser технический envelope измерен;
+    удобство selector НЕ заявлено принятым.
+11. Для каждого критичного поведенческого green есть distinguishing fault/mutation; для
+    структурных фактов — assertion-grade доказательство.
+12. P2-I3 browser journeys, P3-I3 delivery evidence и P2-I4 operations/DR baseline не
+    регрессировали.
+13. Clean install/populated upgrade, backend/frontend tests, installed standard full-gate и
+    отдельный release-NFR/security gate зелёные.
+14. Тяжёлые soak/security стадии оформлены как release-only; один proposed bundle подготовлен
+    и сертифицирован в disposable clone, но в main **НЕ установлен**.
+15. Финальный отчёт отдельно перечисляет certified envelope, реальные ограничения, findings,
+    принятые residuals и то, что осталось UAT-1; статус — только READY FOR OWNER ACCEPTANCE.
+
+### 6. Route and handoff constraints
+
+Scout — read-only ground truth; Sol — профиль и только реальные public-SLA/trust-boundary
+решения; Terra — единственный write-agent; Luna — механические правки принятого дизайна;
+Codd — независимая проверка concurrency/data/RLS/identity/permissions/recovery; Hoare —
+независимая проверка load-bearing evidence, chaos, security/supply-chain и anti-false-green
+release gate; Norman — browser technical regression на scaled fixture (полная UX-приёмка
+selector/navigation — следующий UAT-1). Reviewer не исправляет собственные findings. Между
+обратимыми macro outcomes к владельцу не возвращаемся; после реализации — независимые
+reviewers, затем максимум один consolidated correction-pass. Новый архитектурный класс
+blocker'а после delta-review — STOP, без бесконечных C2/C3. Изменения active gates/hooks —
+только через `tools/proposed/*`; P2-I5 bundle не устанавливается без следующего owner
+decision. `.codex/config.toml` и `design/` восстановлены после closeout и больше не трогаются.
+NAS push запрещён.
+
 ## Правило завершения итерации
 
 Итерация получает `DONE` только когда выполнен её exit gate и сохранены
