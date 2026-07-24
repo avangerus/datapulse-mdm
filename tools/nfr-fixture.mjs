@@ -153,7 +153,7 @@ function inventory() {
     goldenVersions: one("SELECT count(*) FROM mdm_data.golden_record_version"),
     goldenMasters: one("SELECT count(DISTINCT master_entity_id) FROM mdm_data.golden_record_version"),
     matchCases: one("SELECT count(*) FROM mdm_data.match_case"),
-    matchCasesOpen: one("SELECT count(*) FROM mdm_data.match_case WHERE status='pending'"),
+    matchCasesOpen: one("SELECT count(*) FROM mdm_data.match_case WHERE status='open'"),
     auditEvents: one("SELECT count(*) FROM mdm_audit.audit_event"),
     outboxEvents: one("SELECT count(*) FROM mdm_delivery.outbox_event"),
     outboxBacklog: one("SELECT coalesce(sum(backlog_count),0) FROM mdm_api.ops_pipeline_backlog()"),

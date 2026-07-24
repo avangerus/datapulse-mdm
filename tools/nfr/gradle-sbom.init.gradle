@@ -1,68 +1,90 @@
 // P2-I5 — Gradle init script that dumps the resolved RUNTIME component inventory (and each
-// component's declared POM licenses) for every backend module.
+// component's declared POM licenses) for the backend modules.
 //
 // It is an INIT script on purpose: the product build files stay untouched, so the certification
 // does not silently add a build-time plugin dependency to the shipped build. Nothing here changes
 // how the application is compiled or packaged; it only resolves metadata that is already pinned.
 //
-// Output contract (stdout, one line per unique component):
-//   NFRDEP<TAB>group:name:version<TAB>license|license<TAB>module,module
-// A component whose license could not be determined is emitted with an empty license field, which
-// the caller reports as UNKNOWN — never as "no license problem".
+// Two structural constraints shape this file:
+//   * Gradle forbids one project's task from resolving ANOTHER project's configuration ("attempted
+//     without an exclusive lock"), so the task is registered in EVERY project and each instance
+//     resolves only its own runtimeClasspath. Deduplication happens in the caller.
+//   * POM/license resolution is done only in the project that actually ships (:backend:application,
+//     the bootJar), because its runtime classpath is the superset that reaches production and
+//     repeating the POM walk per module would multiply the work for no extra coverage.
+//
+// Output contract (stdout):
+//   NFRDEP<TAB>group:name:version<TAB>license|license<TAB>projectPath
+//   NFRDEP-PROJECT<TAB>projectPath<TAB>resolvedComponentCount
+//   NFRDEP-ERROR<TAB>projectPath<TAB>configuration<TAB>message
+// A component whose license cannot be determined is emitted with an empty license field, which the
+// caller reports as UNKNOWN — never as "no license problem".
 gradle.projectsEvaluated {
-  def seen = new LinkedHashMap()
-
-  rootProject.allprojects.each { p ->
-    p.configurations.matching { it.name == 'runtimeClasspath' && it.canBeResolved }.each { c ->
-      try {
-        c.incoming.resolutionResult.allDependencies.each { d ->
-          if (d instanceof org.gradle.api.artifacts.result.ResolvedDependencyResult) {
-            def mv = d.selected.moduleVersion
-            if (mv != null && mv.group && mv.name && mv.version) {
-              def key = "${mv.group}:${mv.name}:${mv.version}".toString()
-              def entry = seen.get(key)
-              if (entry == null) { entry = [owner: p, modules: new LinkedHashSet()]; seen.put(key, entry) }
-              entry.modules.add(p.path)
-            }
-          }
+  rootProject.allprojects.each { project ->
+    project.tasks.register('nfrSbom') {
+      notCompatibleWithConfigurationCache('resolves dependency metadata at execution time')
+      doLast {
+        def licensesWanted = project.path == ':backend:application'
+        if (!project.configurations.names.contains('runtimeClasspath')) {
+          println "NFRDEP-PROJECT\t${project.path}\t0"
+          return
         }
-      } catch (Exception ignored) { /* an unresolvable configuration is reported by its absence */ }
-    }
-  }
+        def configuration = project.configurations.getByName('runtimeClasspath')
+        if (!configuration.canBeResolved) {
+          println "NFRDEP-PROJECT\t${project.path}\t0"
+          return
+        }
 
-  rootProject.tasks.register('nfrSbom') {
-    doLast {
-      seen.each { key, entry ->
-        def licenses = new LinkedHashSet()
+        def coordinates = new LinkedHashSet()
         try {
-          def owner = entry.owner
-          def cfg = owner.configurations.detachedConfiguration(owner.dependencies.create(key + '@pom'))
-          cfg.setTransitive(false)
-          cfg.files.each { f ->
-            def pom = new groovy.xml.XmlSlurper(false, false).parse(f)
-            pom.licenses.license.each { l ->
-              def name = l.name.text()?.trim()
-              def url = l.url.text()?.trim()
-              if (name) { licenses.add(name) } else if (url) { licenses.add(url) }
-            }
-            if (licenses.isEmpty() && pom.parent.size() > 0) {
-              def pk = "${pom.parent.groupId.text()}:${pom.parent.artifactId.text()}:${pom.parent.version.text()}".toString()
-              def pcfg = owner.configurations.detachedConfiguration(owner.dependencies.create(pk + '@pom'))
-              pcfg.setTransitive(false)
-              pcfg.files.each { pf ->
-                def ppom = new groovy.xml.XmlSlurper(false, false).parse(pf)
-                ppom.licenses.license.each { l ->
-                  def name = l.name.text()?.trim()
-                  def url = l.url.text()?.trim()
-                  if (name) { licenses.add(name) } else if (url) { licenses.add(url) }
-                }
+          configuration.incoming.resolutionResult.allDependencies.each { dependency ->
+            if (dependency instanceof org.gradle.api.artifacts.result.ResolvedDependencyResult) {
+              def moduleVersion = dependency.selected.moduleVersion
+              if (moduleVersion != null && moduleVersion.group && moduleVersion.name && moduleVersion.version) {
+                coordinates.add("${moduleVersion.group}:${moduleVersion.name}:${moduleVersion.version}".toString())
               }
             }
           }
-        } catch (Exception ignored) { /* leave licenses empty -> caller records UNKNOWN */ }
-        println "NFRDEP\t${key}\t${licenses.join('|')}\t${entry.modules.join(',')}"
+        } catch (Exception e) {
+          println "NFRDEP-ERROR\t${project.path}\truntimeClasspath\t${e.message}"
+        }
+
+        coordinates.each { coordinate ->
+          def licenses = new LinkedHashSet()
+          if (licensesWanted) {
+            // Maven license metadata is frequently declared once in a PARENT (or grandparent) POM,
+            // so a single-level lookup reports UNKNOWN for whole families of artifacts. The walk
+            // follows the parent chain until a licence block is found or the chain ends.
+            def next = coordinate
+            def depth = 0
+            while (next != null && licenses.isEmpty() && depth < 6) {
+              def current = next
+              next = null
+              depth += 1
+              try {
+                def pomConfiguration = project.configurations.detachedConfiguration(project.dependencies.create(current + '@pom'))
+                pomConfiguration.setTransitive(false)
+                pomConfiguration.files.each { file ->
+                  def pom = new groovy.xml.XmlSlurper(false, false).parse(file)
+                  pom.licenses.license.each { license ->
+                    def name = license.name.text()?.trim()
+                    def url = license.url.text()?.trim()
+                    if (name) { licenses.add(name) } else if (url) { licenses.add(url) }
+                  }
+                  if (licenses.isEmpty() && pom.parent.size() > 0) {
+                    def group = pom.parent.groupId.text()?.trim()
+                    def artifact = pom.parent.artifactId.text()?.trim()
+                    def version = pom.parent.version.text()?.trim()
+                    if (group && artifact && version) next = "${group}:${artifact}:${version}".toString()
+                  }
+                }
+              } catch (Exception ignored) { next = null }
+            }
+          }
+          println "NFRDEP\t${coordinate}\t${licenses.join('|')}\t${project.path}"
+        }
+        println "NFRDEP-PROJECT\t${project.path}\t${coordinates.size()}"
       }
-      println "NFRDEP-COUNT\t${seen.size()}"
     }
   }
 }

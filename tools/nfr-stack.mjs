@@ -12,6 +12,7 @@
 import { compose, loadEnv, log, parseEnvFile, stackDown, stackUp, applyCadence } from "./nfr/stack.mjs";
 import { ENV_FILE, PROJECT, WEB_PORT, KEYCLOAK_PORT, profileSummary, pinnedVersions } from "./nfr/profile.mjs";
 import { existsSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 
 const [cmd, ...rest] = process.argv.slice(2);
 
@@ -33,6 +34,18 @@ try {
       applyCadence(loadEnv(), { seedCadence: mode === "seed" });
       break;
     }
+    case "reset-identity": {
+      // Keycloak imports a realm only into an EMPTY store, so adding a certification identity means
+      // dropping the IdP's own database and letting it re-import. The application database — and
+      // therefore the corpus — is untouched, and the realm's identities keep their pinned ids.
+      const e = envOrEmpty();
+      compose(e, ["stop", "keycloak", "keycloak-db"], { capture: true });
+      compose(e, ["rm", "-f", "keycloak", "keycloak-db"], { capture: true });
+      spawnSync("docker", ["volume", "rm", `${PROJECT}_keycloak-db-data`], { encoding: "utf8" });
+      stackUp({ build: false });
+      log("identity provider re-imported from the freshly rendered realm; corpus untouched");
+      break;
+    }
     case "status":
       compose(envOrEmpty(), ["ps", "--format", "table {{.Service}}\t{{.Status}}\t{{.Ports}}"]);
       break;
@@ -46,7 +59,7 @@ try {
       process.stdout.write(JSON.stringify({ profile: profileSummary(), pinned: pinnedVersions() }, null, 2) + "\n");
       break;
     default:
-      process.stdout.write(`usage: node tools/nfr-stack.mjs <up|cadence <seed|measured>|status|logs [svc]|down|profile>   (project ${PROJECT})\n`);
+      process.stdout.write(`usage: node tools/nfr-stack.mjs <up|cadence <seed|measured>|reset-identity|status|logs [svc]|down|profile>   (project ${PROJECT})\n`);
       process.exit(cmd ? 1 : 0);
   }
 } catch (error) {
