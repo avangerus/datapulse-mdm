@@ -121,6 +121,9 @@ import { verifyAckRecoveryReceipt } from "./delivery-ack-recovery-barrier.mjs";
 import { verifyBoundedGcReceipt } from "./delivery-bounded-gc-barrier.mjs";
 import { verifyDeliveryV34UpgradeReceipt } from "./delivery-v0034-upgrade.mjs";
 import { verifyCapacityReceipt } from "./delivery-s3b-capacity.mjs";
+import { verifyPresentationS1AcceptanceReceipt } from "./presentation-s1-acceptance.mjs";
+import { verifyPresentationS1UpgradeReceipt } from "./presentation-s1-upgrade.mjs";
+import { verifyOpsV39UpgradeReceipt } from "./ops-v0039-upgrade.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 // P3-I3-S3b/S3c: release mode adds the heavy 100k capacity stage to the mandatory set. A standard run must
@@ -463,6 +466,11 @@ function gateHookIntegrity() {
     "database/verify-invariants.sql", ".github/workflows/quality-gates.yml",
     ".claude/settings.json", ".claude/hooks/pre-tool.mjs", ".claude/hooks/stop-gate.mjs",
     "database/migrations/checksums.json",
+    // P2-I4: promoted presentation/observability probes + protected operational scripts.
+    "tools/presentation-s1-acceptance.mjs", "tools/presentation-s1-upgrade.mjs",
+    "tools/ops-v0039-upgrade.mjs", "tools/backup.mjs", "tools/restore.mjs",
+    "tools/ops-observability-acceptance.mjs", "tools/dr-restore-acceptance.mjs",
+    "tools/release-dr-gate.mjs",
   ];
   for (const target of bashProtected) {
     assertDeny(`a Bash write of ${target}`, { tool_name: "Bash", cwd: root, tool_input: { command: `echo pwn > ${target}` } });
@@ -526,7 +534,7 @@ function spawnsAsSubprocess(source, filename) {
 // probe (tools/delivery-v0030-upgrade.mjs; clean V0001..V0030 install + populated V0029 -> V0030 upgrade with
 // backfill byte-identity, end-to-end reclaim tombstone and child-delete guard), recorded by full-gate's
 // stageDeliveryUpgrade() with the same HMAC receipt discipline as "upgrade".
-const MANDATORY_STAGE_NAMES = ["probes", "probe-concurrency", "upgrade", "delivery-upgrade", "delivery-v0034-upgrade", "barrier", "ack-recovery", "bounded-gc-barrier", "e2e", "numeric-corpus", ...(RELEASE ? ["capacity"] : [])];
+const MANDATORY_STAGE_NAMES = ["probes", "probe-concurrency", "upgrade", "delivery-upgrade", "delivery-v0034-upgrade", "barrier", "ack-recovery", "bounded-gc-barrier", "presentation-acceptance", "presentation-upgrade", "ops-v0039-upgrade", "e2e", "numeric-corpus", ...(RELEASE ? ["capacity"] : [])];
 const receiptsPathForRun = (runId) => join(tmpdir(), `datapulse-full-gate-receipts-${runId}.json`);
 
 // P3-I3-S3a-C2: child-proof stages. Their stage receipt is not self-attestable — it must be CAUSALLY
@@ -544,6 +552,10 @@ const CHILD_PROOF_STAGES = {
   // capacity is only in MANDATORY_STAGE_NAMES under RELEASE; listing it here unconditionally is safe (a
   // stage not in the mandatory set is never required), so its child proof is re-verified only when it ran.
   "capacity": { verify: verifyCapacityReceipt, env: "S3B_CAPACITY_RECEIPT" },
+  // P2-I4: promoted presentation probes (owner residual) + the V0039 observability oracle.
+  "presentation-acceptance": { verify: verifyPresentationS1AcceptanceReceipt, env: "PRESENTATION_S1_ACCEPTANCE_RECEIPT" },
+  "presentation-upgrade": { verify: verifyPresentationS1UpgradeReceipt, env: "PRESENTATION_S1_UPGRADE_RECEIPT" },
+  "ops-v0039-upgrade": { verify: verifyOpsV39UpgradeReceipt, env: "OPS_V39_UPGRADE_RECEIPT" },
 };
 
 function gateMandatoryStagesPresent() {
@@ -719,6 +731,10 @@ const BOUNDED_GC_BARRIER_PROBE_SHA256 = "077e73138cd31432c4f0dfdc1d115f3277736a1
 const DELIVERY_V34_UPGRADE_PROBE_SHA256 = "afcd5ad11e96fbacababb5f7813db5250c2599e1a8f6532d1ca1c3a3ab7e54f1";
 const CAPACITY_PROBE_SHA256 = "32fc16a90d129f85a86a5dbe778e7d80d70c3f6ebacab34b86389c0142e8a0f7";
 const GATE_PROOF_BATTERY_SHA256 = "6f90c2ac5802cdcb20aa6e0a58cd165af1444717f8cb2a503c8d9cd5ab511227";
+// P2-I4: pins for the promoted presentation probes (owner residual) and the V0039 observability oracle.
+const PRESENTATION_ACCEPTANCE_PROBE_SHA256 = "13ff4c6f787650dccc7e42a3ebcaf06566ac3f576137035ee37a3228c9f3c66f";
+const PRESENTATION_UPGRADE_PROBE_SHA256 = "d503d52340dbd693faead8b6d7b0f090e76af0ff20508ff7fd0ed31ef789c322";
+const OPS_V39_UPGRADE_PROBE_SHA256 = "d57bf203c7c5396514fb5a2173d74e0ea063d06e8b5682405e70b1a086d23181";
 
 // P3-I3-S3a-C3: the honest root of trust for a child-proof stage is the OUTER RUNNER's PRIMARY
 // OBSERVATION of a real spawn — NOT a symmetric-MAC receipt the parent could compute from static
@@ -798,6 +814,18 @@ function gateDeliveryV34UpgradeWired() {
 // is called only under RELEASE; the runner wiring (runChildProofStage + observed receipt) is verified then.
 function gateCapacityWired() {
   checkChildProofStage("CAPACITY", { probe: "tools/delivery-s3b-capacity.mjs", pin: CAPACITY_PROBE_SHA256, verifier: "verifyCapacityReceipt", stageName: "capacity", receiptVar: "capacityReceipt", envPrefix: "S3B_CAPACITY" });
+}
+// P2-I4 (owner residual): the presentation live-acceptance probe is a STANDARD mandatory child-proof stage.
+function gatePresentationAcceptanceWired() {
+  checkChildProofStage("PRESENTATION_ACCEPTANCE", { probe: "tools/presentation-s1-acceptance.mjs", pin: PRESENTATION_ACCEPTANCE_PROBE_SHA256, verifier: "verifyPresentationS1AcceptanceReceipt", stageName: "presentation-acceptance", receiptVar: "presentationAcceptanceReceipt", envPrefix: "PRESENTATION_S1_ACCEPTANCE" });
+}
+// P2-I4 (owner residual): the populated V0037 -> V0038 presentation upgrade oracle — same promotion.
+function gatePresentationUpgradeWired() {
+  checkChildProofStage("PRESENTATION_UPGRADE", { probe: "tools/presentation-s1-upgrade.mjs", pin: PRESENTATION_UPGRADE_PROBE_SHA256, verifier: "verifyPresentationS1UpgradeReceipt", stageName: "presentation-upgrade", receiptVar: "presentationUpgradeReceipt", envPrefix: "PRESENTATION_S1_UPGRADE" });
+}
+// P2-I4 outcome A: the V0039 observability-functions oracle is a STANDARD mandatory child-proof stage.
+function gateOpsV39UpgradeWired() {
+  checkChildProofStage("OPS_V39_UPGRADE", { probe: "tools/ops-v0039-upgrade.mjs", pin: OPS_V39_UPGRADE_PROBE_SHA256, verifier: "verifyOpsV39UpgradeReceipt", stageName: "ops-v0039-upgrade", receiptVar: "opsV39UpgradeReceipt", envPrefix: "OPS_V39_UPGRADE" });
 }
 
 // P3-I3-S3a-C3: the committed parent-forgery mutation battery must exist, be sha-pinned, and actually
@@ -936,6 +964,9 @@ gateDeliveryUpgradeWired();
 gateBarrierWired();
 gateAckRecoveryWired();
 gateBoundedGcBarrierWired();
+gatePresentationAcceptanceWired();
+gatePresentationUpgradeWired();
+gateOpsV39UpgradeWired();
 gateDeliveryV34UpgradeWired();
 if (RELEASE) gateCapacityWired();
 gateChildProofForgeryEvidence();
