@@ -24,8 +24,9 @@
   `1516ed2`): metadata-driven multi-domain workplace + coherent release demo; Codd/Norman/Hoare —
   все APPROVE, 0 blocker'ов; installed full-gate — ALL QUALITY GATES PASSED (483s). Решения по
   трём residuals зафиксированы в разделе P2-I3-CLOSEOUT.
-- **Текущая координата: `P2-I4` — READY FOR OWNER ACCEPTANCE / WAITING FOR HUMAN INSTALL**
-  (2026-07-23). Все три macro outcomes доказаны живьём: A — observability acceptance 12/12 c
+- `P2-I4` — **ACCEPT / DONE** (owner decision 2026-07-24 по reviewed HEAD `fe04124`; bundle
+  зафиксирован коммитом `e925fc0`; installed full-gate — **ALL QUALITY GATES PASSED (582 c)**).
+  Все три macro outcomes доказаны живьём: A — observability acceptance 12/12 c
   реальными fire→RESOLVED; B — DR acceptance 10/10 (clean-host restore 41–164 c при лимите
   4 ч, same-host 39–48 c при лимите 1 ч, RPO 105–239 c при лимите 1 ч, 40 таблиц
   byte-identical); C — 18 runbooks + независимый operator drill PASS + единый proposed
@@ -34,9 +35,10 @@
   Hoare — APPROVE (0 blocker), correction-pass не потребовался. Installed full-gate на
   нетронутом active bundle — ALL QUALITY GATES PASSED (507 c). Финальный release/DR-гейт —
   ALL PASS (1920 c). Staging реально апгрейжен по runbook (V0039 + новый образ +
-  ops-оверлей), delivery-регрессия 23/23. Ждёт: owner acceptance, затем human install
-  bundle (см. команды в разделе P2-I4). Порядок далее: `P2-I5` NFR/Security → UAT →
+  ops-оверлей), delivery-регрессия 23/23. Порядок далее: `P2-I5` NFR/Security → UAT →
   `P3-I4` Release Candidate → `P3-I5` Production rollout (без перенумерации).
+- **Текущая координата: `P2-I5` — Release NFR & Security certification (IN PROGRESS,
+  начата 2026-07-24 поверх `e925fc0`).**
 - `P2-I1` — PARTIAL/DEFERRED: Synology Git Server даёт только bare git (нет PR/required CI).
 - Завершённая итерация: `P3-I3` — Consumer Delivery V1; **S1 = ACCEPT / DONE (baseline
   `2ce7450`)**, **S2 = ACCEPT / DONE (baseline `1173f9a`)**, **S3a = ACCEPT / DONE (baseline
@@ -86,8 +88,8 @@ Exit gate: ...
 | `P2-I2` | Production-like staging | Реальные IdP/DB roles/secrets; deploy, migrate, smoke и E2E воспроизводимы | DONE |
 | `P2-I3` | Product UX и onboarding | Русское рабочее место MDM: Обзор, навигация, выбор вместо UUID, объяснения, browser acceptance | PARTIAL |
 | `P2-I3-CLOSEOUT` | Metadata-driven multi-domain workplace + coherent demo | Три типа мастер-данных в двух доменах проходят реальные пользовательские пути без supplier-specific UI, сырых кодов и backend-угадывания presentation semantics; Codd/Norman/Hoare без blocker'ов | ACCEPT / DONE (`c9f66d1`) |
-| `P2-I4` | Operations readiness | Метрики, логи, алерты, backup/restore и проверенные runbooks | READY FOR OWNER ACCEPTANCE / WAITING FOR HUMAN INSTALL |
-| `P2-I5` | NFR и security | Load/soak, concurrency, tenant penetration, dependency/license checks | PLANNED |
+| `P2-I4` | Operations readiness | Метрики, логи, алерты, backup/restore и проверенные runbooks | ACCEPT / DONE (`fe04124`; bundle installed `e925fc0`; installed full-gate PASS 582 c) |
+| `P2-I5` | NFR и security | Load/soak, concurrency, tenant penetration, dependency/license checks | IN PROGRESS |
 | `P3-I1` | Supplier Stewardship vertical slice | Рабочий контур ответственного за данные (Обзор, Мастер-данные, Проверка дублей, Заявки, Качество) на реальных API; два раунда независимого UX-аудита пройдены (R1, R2); Публикации и онбординг источников вынесены в P3-I2 | ACCEPT |
 | `P3-I2` | Source onboarding & mapping vertical slice | Контур интеграционного специалиста: источник → CSV → объект → сопоставление → dry run → активация → реальная загрузка через конвейер → мастер-записи; V0018 Control Plane, роль mdm:configure | DONE (CSV) |
 | `P3-I3` | Consumer delivery V1 | Внешний потребитель безопасно обновляет свою локальную реплику периодическим immutable snapshot только явно опубликованного current state | ACCEPT / DONE (`a3c3344`; mandatory bundle installed `ec6f143`; installed full-gate PASS 483s) |
@@ -2569,7 +2571,7 @@ ops-стадии advisory. Разрыв CI↔full-gate (5/10 стадий) — �
 ACCEPT. Terra не запускалась; staging не менялся; bundle не создавался/не устанавливался;
 runtime/migrations/OpenAPI/frontend/tools — без diff; NAS push не выполнялся.
 
-## P2-I4 — Operations readiness (IN PROGRESS)
+## P2-I4 — Operations readiness (ACCEPT / DONE @ `fe04124`, bundle installed `e925fc0`)
 
 ```text
 Coordinate: P2-I4
@@ -2756,6 +2758,38 @@ git add tools .claude && git commit  (зафиксировать установ�
 До установки три новые mandatory-стадии (presentation-acceptance, presentation-upgrade,
 ops-v0039-upgrade) — advisory; операционные скрипты не заморожены. Статус итерации может
 стать ACCEPT/DONE только решением владельца после install.
+
+### Owner acceptance и human install (2026-07-24) — ACCEPT / DONE
+
+Владелец принял P2-I4 по reviewed HEAD `fe041248c004e4c83363db5d90c42e4680c76045`,
+включая явно задокументированные residuals ниже, и разрешил однократную установку
+proposed bundle в main workspace.
+
+Чистое дерево получено разрешённым способом: пользовательские `.codex/config.toml`
+(modified) и `design/` (untracked) временно вынесены в scratchpad с фиксацией sha256
+и восстановлены байт-в-байт после установки. `reset`, tree-wide `checkout`, `clean`
+и NAS push не применялись.
+
+Exact-HEAD цепочка (фактические результаты):
+
+1. `node tools/proposed/verify-bundle.mjs fe041248c004e4c83363db5d90c42e4680c76045` —
+   PASS reviewed-commit (HEAD == reviewed), PASS git-clean, манифест 9/9 OK.
+2. `node tools/proposed/install-bundle.mjs fe041248c004e4c83363db5d90c42e4680c76045` —
+   журналируемая транзакция: recover-first (leftover-журнала не было) → verify →
+   journal+backup под `.git` → атомарная установка 6 целей (gate первым) →
+   nonce-post-verify свежеустановленного гейта **27/27 PASS** → commit, журнал и
+   резервные копии удалены. `RECOVERY_REQUIRED` не возникал.
+3. `node tools/full-gate.mjs` (installed) — **ALL QUALITY GATES PASSED (582 c)**:
+   7/7 обязательных стадий с HMAC-расписками; probes-v15 17/17, probes-v16 4/4,
+   probe-concurrency, upgrade, delivery-upgrade, barrier, ack-recovery,
+   e2e + numeric-corpus receipt; 27 policy-as-code гейтов.
+
+Установленные файлы зафиксированы отдельным коммитом `e925fc0`. Фактически изменились
+четыре активных артефакта; ещё две цели bundle уже были байт-идентичны установленной
+версии, что и объясняет diff меньшего размера, чем таблица bundle.
+
+**Статус: ACCEPT / DONE.** Три новые mandatory-стадии (presentation-acceptance,
+presentation-upgrade, ops-v0039-upgrade) с этого момента активны в установленном гейте.
 
 ### Residual-риски и backlog (не blocker'ы, зафиксированы)
 
