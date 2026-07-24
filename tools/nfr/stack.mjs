@@ -54,7 +54,7 @@ const REQUIRED_VARS = [
   "DELIVERY_ADMIN_CLIENT_SECRET",
   // Certification-only identities (see augmentRealm): these two exist solely to make the
   // "no tenant claim" and "no product scope" denials provable against a real IdP.
-  "NFR_NOTENANT_CLIENT_TOKEN", "NFR_NOSCOPE_CLIENT_TOKEN",
+  "NFR_NOTENANT_CLIENT_TOKEN", "NFR_NOSCOPE_CLIENT_TOKEN", "NFR_READONLY_CLIENT_TOKEN",
 ];
 const MUST_DIFFER = ["POSTGRES_PASSWORD", "APP_DB_PASSWORD", "APP_WORKER_DB_PASSWORD", "APP_ADMIN_DB_PASSWORD", "KEYCLOAK_DB_PASSWORD"];
 const REALM_PLACEHOLDERS = {
@@ -182,6 +182,10 @@ export function compose(env, args, opts = {}) {
 const CERT_CLIENTS = {
   noTenantClientId: "datapulse-nfr-notenant",
   noScopeClientId: "datapulse-nfr-noscope",
+  // The shared public client grants EVERY product scope to every human user, so a scope-separation
+  // probe driven by a human token would prove nothing. This identity holds read authority and
+  // nothing else, which is what makes "a reader cannot issue a stewardship command" a real result.
+  readOnlyClientId: "datapulse-nfr-readonly",
 };
 
 function augmentRealm(realm, env) {
@@ -204,14 +208,32 @@ function augmentRealm(realm, env) {
       serviceAccountsEnabled: true, fullScopeAllowed: false,
       defaultClientScopes: ["datapulse-tenant"], optionalClientScopes: [],
     },
+    {
+      clientId: CERT_CLIENTS.readOnlyClientId,
+      name: "P2-I5 certification: read authority only",
+      enabled: true, protocol: "openid-connect", publicClient: false,
+      secret: env.NFR_READONLY_CLIENT_TOKEN,
+      standardFlowEnabled: false, directAccessGrantsEnabled: false,
+      serviceAccountsEnabled: true, fullScopeAllowed: false,
+      defaultClientScopes: ["mdm:read", "datapulse-tenant"], optionalClientScopes: [],
+    },
   );
-  realm.users.push({
-    id: "30000000-0000-0000-0000-0000000000f2",
-    username: `service-account-${CERT_CLIENTS.noScopeClientId}`,
-    enabled: true,
-    serviceAccountClientId: CERT_CLIENTS.noScopeClientId,
-    attributes: { tenant_id: [IDENTITIES.tenant1] },
-  });
+  realm.users.push(
+    {
+      id: "30000000-0000-0000-0000-0000000000f2",
+      username: `service-account-${CERT_CLIENTS.noScopeClientId}`,
+      enabled: true,
+      serviceAccountClientId: CERT_CLIENTS.noScopeClientId,
+      attributes: { tenant_id: [IDENTITIES.tenant1] },
+    },
+    {
+      id: "30000000-0000-0000-0000-0000000000f3",
+      username: `service-account-${CERT_CLIENTS.readOnlyClientId}`,
+      enabled: true,
+      serviceAccountClientId: CERT_CLIENTS.readOnlyClientId,
+      attributes: { tenant_id: [IDENTITIES.tenant1] },
+    },
+  );
   return realm;
 }
 

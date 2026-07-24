@@ -901,10 +901,29 @@ function gateSecretsAndPins() {
     /\bAKIA[0-9A-Z]{16}\b/,
     /(?<!example_|dummy_)(password|secret|api[_-]?key)\s*[:=]\s*["']?[A-Za-z0-9+/=_-]{12,}/i
   ];
+  // P2-I5: the rule above requires the keyword to be followed IMMEDIATELY by ':' or '=', so a
+  // JSON-quoted key ("secret": "…") slips past it — which is how a rendered Keycloak realm full of
+  // generated credentials once reached the index. The keyword scan below accepts both the bare and
+  // the quoted form, and then discards matches whose VALUE is a reference rather than a literal:
+  // a render placeholder (__NAME__) or an interpolation (${…}, $(…), $NAME). Those are exactly the
+  // shapes a committed template is supposed to contain, and flagging them would make the gate cry
+  // wolf on files that hold no secret at all.
+  // The new scan is deliberately restricted to files git could actually commit. A rendered realm or
+  // a local env file legitimately sits in the working tree full of generated credentials while
+  // being git-ignored; failing on those would train an operator to ignore this gate. The existing
+  // rules above keep their previous (whole-tree) behaviour unchanged.
+  const ignoredList = spawnSync("git", ["ls-files", "--others", "--ignored", "--exclude-standard"], { cwd: root, encoding: "utf8" });
+  const ignored = new Set((ignoredList.stdout ?? "").split("\n").map((line) => line.trim()).filter(Boolean));
+  const quotedKeywordRule = /(?<!example_|dummy_)["'](password|passwd|secret|api[_-]?key)["']\s*:\s*["']([A-Za-z0-9+/=_-]{12,})["']/gi;
+  const isReferenceValue = (value) => /^__[A-Za-z0-9_]+__$/.test(value) || /\$\{|\$\(|\$[A-Za-z_]/.test(value);
   for (const file of files) {
-    if (file === "tools/quality-gate.mjs") continue;
+    if (file === "tools/quality-gate.mjs" || file === "tools/proposed/quality-gate.mjs") continue;
     let text; try { text = read(file); } catch { continue; }
     secretRules.filter((rule) => rule.test(text)).forEach(() => fail("SUPPLY_CHAIN", `${file} resembles a committed secret`));
+    if (ignored.has(file)) continue;
+    for (const match of text.matchAll(quotedKeywordRule)) {
+      if (!isReferenceValue(match[2])) fail("SUPPLY_CHAIN", `${file} resembles a committed secret (quoted ${match[1]} key)`);
+    }
   }
   const pkg = json("frontend/package.json");
   for (const [name, version] of Object.entries({ ...(pkg.dependencies ?? {}), ...(pkg.devDependencies ?? {}) })) {

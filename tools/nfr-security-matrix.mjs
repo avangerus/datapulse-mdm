@@ -89,6 +89,46 @@ function dbAs(role, sql) {
   return { status: r.status, out: (r.stdout ?? "").trim(), err: (r.stderr ?? "").trim() };
 }
 
+// The projected fields a delivery subscription is entitled to, derived from the model that is
+// actually published for the entity type rather than hard-coded.
+export function deliveryAllowlist(entityType, { limit = 3, env: e = env } = {}) {
+  const raw = psqlValue(
+    `SELECT string_agg(a.value->>'name', ',') FROM mdm_control.model_version mv,
+       LATERAL jsonb_array_elements(mv.definition->'attributes') a
+      WHERE mv.status='published' AND mv.definition->>'entityType'='${entityType}'`,
+    { env: e },
+  );
+  const names = raw.split(",").filter(Boolean).slice(0, limit);
+  return names.map((n) => `/${n}`);
+}
+
+// Register-or-reuse the consumer and subscription the consumer-isolation probes attack. Uses only
+// public admin/consume endpoints; runs before the battery's inventory snapshot.
+async function ensureSubscription(tokens, entityType) {
+  const claims = JSON.parse(Buffer.from(tokens.consumerA.split(".")[1], "base64url").toString("utf8"));
+  const list = await api("GET", "/delivery/consumers", tokens.admin);
+  let consumerId = (list.body ?? []).find((c) => c.iss === claims.iss && c.sub === claims.sub)?.consumerId;
+  if (!consumerId) {
+    const created = await api("POST", "/delivery/consumers", tokens.admin, {
+      body: { iss: claims.iss, sub: claims.sub, azp: claims.azp, displayName: "P2-I5 certification consumer A" },
+      idempotencyKey: randomUUID(), correlationId: randomUUID(),
+    });
+    if (created.status !== 202) return null;
+    consumerId = created.body.commandId;
+  }
+  const mine = await api("GET", "/delivery/subscriptions", tokens.consumerA);
+  const existing = (mine.body ?? []).find((s) => s.entityType === entityType && s.active !== false);
+  if (existing) return existing.subscriptionId;
+  // fieldAllowlist is mandatory by contract: a subscription must state exactly which projected
+  // fields the consumer is entitled to, so there is no "everything" subscription to attack.
+  const allowlist = deliveryAllowlist(entityType);
+  const created = await api("POST", `/delivery/consumers/${consumerId}/subscriptions`, tokens.admin, {
+    body: { entityType, targetFreshnessSeconds: 3600, fieldAllowlist: allowlist },
+    idempotencyKey: randomUUID(), correlationId: randomUUID(),
+  });
+  return created.status === 202 ? created.body.commandId : null;
+}
+
 async function main() {
   process.stdout.write("[security] P2-I5 live attack matrix\n");
 
@@ -103,12 +143,18 @@ async function main() {
     consumerT2: await clientToken(IDENTITIES.consumerT2ClientId, "CONSUMER_T2_CLIENT_SECRET", env),
     noTenant: await clientToken(CERT_CLIENTS.noTenantClientId, "NFR_NOTENANT_CLIENT_TOKEN", env),
     noScope: await clientToken(CERT_CLIENTS.noScopeClientId, "NFR_NOSCOPE_CLIENT_TOKEN", env),
+    readOnly: await clientToken(CERT_CLIENTS.readOnlyClientId, "NFR_READONLY_CLIENT_TOKEN", env),
   };
 
   const targetType = psqlValue("SELECT entity_type FROM mdm_data.master_entity GROUP BY 1 ORDER BY count(*) DESC LIMIT 1", { env });
   if (!targetType) throw new Error("в базе нет мастер-записей — сначала соберите корпус");
   const realEntityId = psqlValue(`SELECT id FROM mdm_data.master_entity WHERE entity_type='${targetType}' LIMIT 1`, { env });
   const randomEntityId = randomUUID();
+
+  // Consumer-isolation probes need a real subscription to attack. Registering it BEFORE the
+  // inventory snapshot keeps the zero-side-effect assertion honest: setup is not a side effect of
+  // an attack, and a probe that cannot run must never be reported as a pass.
+  const subscriptionId = await ensureSubscription(tokens, targetType);
 
   const before = inventory();
 
@@ -140,11 +186,15 @@ async function main() {
   r = await api("GET", "/delivery/subscriptions", tokens.admin);
   record("authz.admin-to-consume", "authz", "mdm:delivery-admin не пускает в consume-контур", r.status === 403, `status=${r.status}`);
 
-  r = await api("POST", `/entities/${targetType}/${realEntityId}/overrides`, tokens.ingest, {
+  // Read authority is genuinely granted, stewardship authority genuinely is not — the pair is what
+  // makes this a scope-separation result rather than a blanket denial.
+  const readerCanRead = await api("GET", `/entities/${targetType}?pageSize=1`, tokens.readOnly);
+  r = await api("POST", `/entities/${targetType}/${realEntityId}/overrides`, tokens.readOnly, {
     body: { attributePath: "/legalName", value: "x", reason: "неавторизованная попытка", validForSeconds: 60 },
     idempotencyKey: randomUUID(), correlationId: randomUUID(),
   });
-  record("authz.ingest-to-steward", "authz", "ingest-идентичность не выполняет stewardship-команду", r.status === 403, `status=${r.status}`);
+  record("authz.reader-cannot-steward", "authz", "идентичность только с mdm:read читает, но не выполняет stewardship-команду",
+    readerCanRead.status === 200 && r.status === 403, `чтение=${readerCanRead.status} команда=${r.status}`);
 
   // --- C. Tenant isolation ---------------------------------------------------------------------
   const foreignRead = await api("GET", `/entities/${targetType}/${realEntityId}`, tokens.tenant2);
@@ -167,8 +217,6 @@ async function main() {
     rlsNoContext.status !== 0, `status=${rlsNoContext.status} err=${rlsNoContext.err.slice(0, 90)}`);
 
   // --- D. Consumer isolation -------------------------------------------------------------------
-  const subs = await api("GET", "/delivery/subscriptions", tokens.consumerA);
-  const subscriptionId = (subs.body ?? [])[0]?.subscriptionId ?? null;
   if (subscriptionId) {
     r = await api("POST", `/delivery/subscriptions/${subscriptionId}/snapshots`, tokens.consumerB, {
       body: {}, idempotencyKey: randomUUID(), correlationId: randomUUID(),
@@ -179,8 +227,8 @@ async function main() {
     record("consumer.cross-tenant-consumer", "consumer", "consumer тенанта 2 с ТЕМ ЖЕ scope не читает подписку тенанта 1",
       r.status === 403 || r.status === 404, `status=${r.status}`);
   } else {
-    record("consumer.cross-consumer", "consumer", "нужна зарегистрированная подписка", false, "подписок нет — проба не выполнена");
-    record("consumer.cross-tenant-consumer", "consumer", "нужна зарегистрированная подписка", false, "подписок нет — проба не выполнена");
+    record("consumer.cross-consumer", "consumer", "нужна зарегистрированная подписка", false, "подписку зарегистрировать не удалось — проба не выполнена");
+    record("consumer.cross-tenant-consumer", "consumer", "нужна зарегистрированная подписка", false, "подписку зарегистрировать не удалось — проба не выполнена");
   }
 
   // --- E. Authority before idempotency ---------------------------------------------------------
@@ -199,9 +247,11 @@ async function main() {
   record("dbrole.runtime-cannot-claim", "dbrole", "app_runtime не исполняет worker-функцию",
     runtimeWorkerFn.status !== 0 && /permission denied/i.test(runtimeWorkerFn.err), `err=${runtimeWorkerFn.err.split("\n")[0]?.slice(0, 90)}`);
 
-  const runtimeRoleWrite = dbAs("app_runtime", `SET datapulse.tenant_id='${IDENTITIES.tenant1}'; SET datapulse.actor_id='probe'; INSERT INTO mdm_security.actor_role_binding(tenant_id, subject, role) VALUES ('${IDENTITIES.tenant1}','attacker','data_steward');`);
+  // Real column names on purpose: a denial produced by a typo would prove nothing about privileges.
+  const runtimeRoleWrite = dbAs("app_runtime", `SET datapulse.tenant_id='${IDENTITIES.tenant1}'; SET datapulse.actor_id='probe'; INSERT INTO mdm_security.actor_role_binding(tenant_id, actor_id, role, granted_by) VALUES ('${IDENTITIES.tenant1}','attacker','data_steward','probe');`);
   record("dbrole.runtime-cannot-bind-role", "dbrole", "app_runtime не пишет привязки ролей",
-    runtimeRoleWrite.status !== 0, `err=${runtimeRoleWrite.err.split("\n")[0]?.slice(0, 90)}`);
+    runtimeRoleWrite.status !== 0 && /permission denied/i.test(runtimeRoleWrite.err),
+    `err=${runtimeRoleWrite.err.split("\n").find((l) => l.includes("ERROR"))?.slice(0, 90) ?? runtimeRoleWrite.err.slice(0, 90)}`);
 
   const workerRuntimeFn = dbAs("app_worker", `SET datapulse.tenant_id='${IDENTITIES.tenant1}'; SET datapulse.actor_id='probe'; SELECT mdm_api.grant_actor_role('${IDENTITIES.tenant1}'::uuid,'probe',gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),'x','data_steward','probe');`);
   record("dbrole.worker-cannot-grant", "dbrole", "app_worker не выдаёт роли",
@@ -229,13 +279,22 @@ async function main() {
   });
   record("limits.forged-checksum", "limits", "подделанная checksum отклоняется", r.status >= 400 && r.status < 500, `status=${r.status}`);
 
-  let nested = { v: 1 };
-  for (let i = 0; i < 3000; i += 1) nested = { v: nested };
-  r = await api("POST", "/source-records", tokens.ingest, {
-    body: { sourceSystem: "crm", sourceEntityType: targetType, externalId: `deep-${randomUUID()}`, schemaVersion: 1, payload: nested, checksum: checksumOf(nested) },
-    idempotencyKey: randomUUID(), correlationId: randomUUID(),
-  });
-  record("limits.deep-nesting", "limits", "глубоко вложенный JSON отклоняется, а не роняет сервис", r.status >= 400 && r.status < 500, `status=${r.status}`);
+  // Built as TEXT, not as a nested object: computing a canonical checksum over 1500 levels would
+  // blow this process's own stack before the server ever saw the request. The parser is expected to
+  // reject the document during parsing, long before any checksum is compared, so a dummy checksum
+  // is the correct payload here.
+  const depth = 1500;
+  const deepBody = `{"sourceSystem":"crm","sourceEntityType":"${targetType}","externalId":"deep-${randomUUID()}","schemaVersion":1,"checksum":"${"0".repeat(64)}","payload":${"{\"v\":".repeat(depth)}1${"}".repeat(depth)}}`;
+  const deepResponse = await fetch(`${API_BASE}/source-records`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json", Accept: "application/json",
+      Authorization: `Bearer ${tokens.ingest}`, "Idempotency-Key": randomUUID(), "X-Correlation-Id": randomUUID(),
+    },
+    body: deepBody,
+  }).catch(() => ({ status: 0 }));
+  record("limits.deep-nesting", "limits", "глубоко вложенный JSON отклоняется, а не роняет сервис",
+    deepResponse.status >= 400 && deepResponse.status < 500, `глубина ${depth}, status=${deepResponse.status}`);
 
   const hugePayload = { legalName: "A".repeat(8 * 1024 * 1024), registryCode: "HUGE-0001", region: "Москва" };
   r = await api("POST", "/source-records", tokens.ingest, {

@@ -117,8 +117,17 @@ async function ensureDelivery(tokens, entityType) {
   const mine = await api("GET", "/delivery/subscriptions", tokens.consumerA);
   let subscriptionId = (mine.body ?? []).find((s) => s.entityType === entityType && s.active !== false)?.subscriptionId;
   if (!subscriptionId) {
+    // fieldAllowlist is mandatory by contract — a subscription always states exactly which
+    // projected fields the consumer receives.
+    const raw = psqlValue(
+      `SELECT string_agg(a.value->>'name', ',') FROM mdm_control.model_version mv,
+         LATERAL jsonb_array_elements(mv.definition->'attributes') a
+        WHERE mv.status='published' AND mv.definition->>'entityType'='${entityType}'`,
+      { env },
+    );
+    const fieldAllowlist = raw.split(",").filter(Boolean).slice(0, 3).map((n) => `/${n}`);
     const created = await api("POST", `/delivery/consumers/${consumerId}/subscriptions`, tokens.admin, {
-      body: { entityType, targetFreshnessSeconds: 3600 },
+      body: { entityType, targetFreshnessSeconds: 3600, fieldAllowlist },
       idempotencyKey: randomUUID(), correlationId: randomUUID(),
     });
     if (created.status !== 202) throw new Error(`register subscription -> ${created.status}: ${created.text.slice(0, 200)}`);
@@ -318,9 +327,11 @@ function inventory() {
     deliverySnapshots: one("SELECT count(*) FROM mdm_delivery.delivery_snapshot"),
     deliveryAcks: one("SELECT count(*) FROM mdm_delivery.delivery_ack"),
     manualOverrides: one("SELECT count(*) FROM mdm_data.manual_override"),
-    duplicateReceipts: one(
-      "SELECT count(*) FROM (SELECT tenant_id, command_type, request_hash, count(*) c " +
-      "FROM mdm_delivery.command_receipt GROUP BY 1,2,3 HAVING count(*) > 1) d",
+    // Idempotency is keyed on the KEY, so the meaningful duplication check is "more receipts than
+    // distinct keys", not "more than one command with equal arguments" (the worker legitimately
+    // recalculates a golden record under different keys with identical arguments).
+    receiptKeyDuplicates: one(
+      "SELECT count(*) - count(DISTINCT (tenant_id, idempotency_key)) FROM mdm_delivery.command_receipt",
     ),
   };
 }
@@ -402,7 +413,7 @@ async function main() {
     findings.push({ kind: "backlog-not-converged", detail: `backlog не сошёлся за ${convergence.seconds}s`, budgetSeconds: RESOURCE_BUDGETS.maxBacklogDrainSeconds });
   }
   if (delta.deadLetters > 0) findings.push({ kind: "dead-letters", detail: `${delta.deadLetters} событий ушло в dead-letter` });
-  if (after.duplicateReceipts > 0) findings.push({ kind: "duplicate-receipts", detail: `${after.duplicateReceipts} дублирующихся идемпотентных расписок` });
+  if (after.receiptKeyDuplicates > 0) findings.push({ kind: "duplicate-receipts", detail: `${after.receiptKeyDuplicates} расписок сверх числа различных ключей идемпотентности` });
 
   // Reconciliation: the workload's own accounting must be consistent with the database. A run that
   // reports thousands of accepted commands while the database moved by a handful is not a load test.
