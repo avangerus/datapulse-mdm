@@ -102,6 +102,9 @@ export const RESOURCE_BUDGETS = {
   maxSeedDrainSeconds: Number(process.env.NFR_MAX_SEED_DRAIN_SECONDS ?? 9000),
   // Container memory headroom: an OOMKill or a sustained >95% of the memory limit is a finding.
   maxMemoryUtilisation: 0.95,
+  // Metric cardinality after warmup: the exported series set must be essentially stable. Growth
+  // here means an unbounded label value, which breaks monitoring before it breaks the product.
+  maxSeriesGrowthFraction: 0.1,
 };
 
 // ---------------------------------------------------------------------------------------------

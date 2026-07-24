@@ -16,8 +16,8 @@
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { BROWSER_BUDGETS, WEB_PORT } from "./nfr/profile.mjs";
-import { loadEnv, psqlValue } from "./nfr/stack.mjs";
+import { BROWSER_BUDGETS, KEYCLOAK_PORT, WEB_PORT } from "./nfr/profile.mjs";
+import { api, loadEnv, passwordToken, psqlValue } from "./nfr/stack.mjs";
 import { writeEvidence } from "./nfr/measure.mjs";
 
 const PLAYWRIGHT_HOME = process.env.PLAYWRIGHT_HOME || join(homedir(), ".datapulse", "ui-acceptance");
@@ -29,9 +29,14 @@ const checks = [];
 const measurements = {};
 const findings = [];
 
-function check(name, passed, detail) {
-  checks.push({ name, passed, detail });
-  process.stdout.write(`  ${passed ? "[OK]  " : "[FAIL]"} ${name} — ${detail}\n`);
+// `blocking: false` marks a measurement whose SUBJECT is already owned by UAT-1 (how a large
+// catalogue should be navigated, and what context a workplace should remember). It is measured,
+// printed and carried into the report — it just does not decide this iteration's verdict, because
+// deciding it here would be exactly the information-architecture call this iteration must not make.
+function check(name, passed, detail, { blocking = true } = {}) {
+  checks.push({ name, passed, detail, blocking });
+  const label = passed ? "[OK]  " : blocking ? "[FAIL]" : "[UAT-1]";
+  process.stdout.write(`  ${label} ${name} — ${detail}\n`);
 }
 function technicalFinding(severity, detail, extra = {}) { findings.push({ severity, area: "browser", detail, ...extra }); }
 
@@ -59,7 +64,20 @@ async function main() {
   process.stdout.write(`[browser] корпус: ${publishedModels} опубликованных моделей, ${masters} мастер-записей\n`);
   if (publishedModels < 50) throw new Error("корпус меньше серверной страницы моделей — измерять нечего");
 
-  const browser = await chromium.launch({ headless: true });
+  // The UI derives the identity-provider URL as "<current host>:8081" — a hardcoded port
+  // (frontend/src/platform/auth.ts). On this stack the IdP is on its own port, and on the host the
+  // owner's live staging Keycloak owns 8081, so an unmapped browser would authenticate against the
+  // WRONG identity provider. Chromium's host-resolver rule redirects that one origin to this
+  // stack's IdP: the product is not modified, no other traffic is affected, and the technical
+  // envelope being measured (catalogue cost, DOM size, switching, paging) does not depend on which
+  // IdP issued the token. The hardcoded port itself is reported as a finding.
+  const browser = await chromium.launch({
+    headless: true,
+    args: [`--host-resolver-rules=MAP localhost:8081 127.0.0.1:${KEYCLOAK_PORT}`],
+  });
+  technicalFinding("high",
+    `фронтенд жёстко зашивает порт провайдера идентичности (:8081) вместо конфигурации: UI, поданный на другом порту, уходит авторизовываться к чужому IdP. Измерение выполнено с браузерным перенаправлением этого origin на IdP стенда (:${KEYCLOAK_PORT}); продукт не менялся`,
+    { source: "frontend/src/platform/auth.ts", resolverRule: `MAP localhost:8081 127.0.0.1:${KEYCLOAK_PORT}` });
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const page = await context.newPage();
 
@@ -67,12 +85,19 @@ async function main() {
   const requests = [];
   page.on("console", (message) => { if (message.type() === "error") consoleErrors.push(message.text().slice(0, 200)); });
   page.on("pageerror", (error) => consoleErrors.push(`pageerror: ${String(error).slice(0, 200)}`));
-  page.on("response", async (response) => {
+  // Response SIZE is taken from the header rather than by reading the body: awaiting body() inside
+  // the response event holds each response open, and on this page that was enough to stall the
+  // "load more" round trip past its timeout — an instrument changing what it measures.
+  page.on("response", (response) => {
     const url = response.url();
     if (!url.includes("/api/v1/")) return;
-    let size = null;
-    try { size = (await response.body()).length; } catch { size = null; }
-    requests.push({ url: url.replace(APP, ""), status: response.status(), size, at: Date.now() });
+    const declared = Number(response.headers()["content-length"] ?? NaN);
+    requests.push({
+      url: url.replace(APP, ""),
+      status: response.status(),
+      size: Number.isFinite(declared) ? declared : null,
+      at: Date.now(),
+    });
   });
 
   try {
@@ -82,15 +107,28 @@ async function main() {
     if (loginMs > BROWSER_BUDGETS.initialLoadMs) technicalFinding("medium", `первичная загрузка ${loginMs}ms превышает технический бюджет`);
 
     // ---- catalogue cost ----------------------------------------------------------------------
-    const beforeMasterData = requests.length;
-    const navStart = Date.now();
+    // Measured on a FRESH navigation to the screen: counting from the moment of the click would
+    // miss the fetches the shell already issued while the page was loading, and would report a
+    // flattering zero.
     await page.getByRole("link", { name: "Мастер-данные", exact: true }).click();
     await page.waitForLoadState("networkidle");
+    await page.locator(".dp-filters select").first().waitFor({ state: "visible", timeout: 30000 });
+    // A FULL RELOAD of the master-data screen is the honest way to count what one screen costs:
+    // client-side navigation can reuse an already-mounted component, and counting from a click
+    // would report a flattering zero for a screen that does fetch the whole catalogue on load.
+    const beforeMasterData = requests.length;
+    const navStart = Date.now();
+    await page.reload({ waitUntil: "networkidle" });
     await page.locator(".dp-filters select").first().waitFor({ state: "visible", timeout: 30000 });
     const masterDataMs = Date.now() - navStart;
     const screenRequests = requests.slice(beforeMasterData);
     const catalogueRequests = screenRequests.filter((r) => /\/models(\?|$)/.test(r.url));
-    const catalogueBytes = Math.max(0, ...catalogueRequests.map((r) => r.size ?? 0));
+    // Responses are chunked, so content-length is usually absent. The catalogue payload size is
+    // measured OUT OF BAND with an API token — issuing an extra request from inside the page would
+    // show up in the very request/console counters this run is asserting on.
+    const catalogueToken = await passwordToken("ingest-user", "INGEST_USER_PASSWORD", env);
+    const catalogueProbe = await api("GET", "/models", catalogueToken);
+    const catalogueBytes = catalogueProbe.text.length;
 
     measurements.masterDataScreenMs = masterDataMs;
     measurements.catalogueRequestsPerScreen = catalogueRequests.length;
@@ -158,6 +196,45 @@ async function main() {
     check("large-list-load", listMs <= BROWSER_BUDGETS.listPageMs, `${largestType} (${largeCount} записей) отрисован за ${listMs}ms`);
     check("list-is-server-paged", serverPaged && rowsRendered < largeCount, `отрисовано ${rowsRendered} строк из ${largeCount}, серверная страница=${serverPaged}`);
 
+    // ---- accumulation: does paging grow the DOM without bound? --------------------------------
+    // Measured on the UNFILTERED list and BEFORE any search, so "the DOM did not grow" can only
+    // mean the page really does not accumulate — not that there was nothing left to load. The page
+    // is reloaded first: the preceding switching loop leaves the list component holding a page
+    // token from an earlier type, and measuring paging from that state measures the harness's own
+    // sequence rather than the product's.
+    await page.reload({ waitUntil: "networkidle" });
+    await page.locator(".dp-filters select").first().waitFor({ state: "visible", timeout: 30000 });
+    await page.locator(".dp-filters select").first().selectOption(largestType).catch(() => {});
+    await page.waitForLoadState("networkidle");
+    await page.locator("table tbody tr").nth(10).waitFor({ timeout: 30000 });
+    const domBeforePaging = await domNodes(page);
+    const rowsBeforePaging = await page.locator("table tbody tr").count();
+    let pagesLoaded = 0;
+    for (let i = 0; i < 5; i += 1) {
+      const more = page.getByRole("button", { name: /Показать ещё/ });
+      if (!(await more.count())) break;
+      const rowsNow = await page.locator("table tbody tr").count();
+      await more.first().click();
+      // Poll for growth instead of waiting on a predicate: the table briefly renders a loading
+      // state with no rows, and a strict waiter that fires during it records an empty table.
+      for (let tick = 0; tick < 20; tick += 1) {
+        await sleep(1000);
+        if ((await page.locator("table tbody tr").count()) > rowsNow) break;
+      }
+      pagesLoaded += 1;
+    }
+    const domAfterPaging = await domNodes(page);
+    const rowsAfterPaging = await page.locator("table tbody tr").count();
+    measurements.paging = { pagesLoaded, domBeforePaging, domAfterPaging, rowsBeforePaging, rowsAfterPaging };
+    check("paging-actually-exercised", pagesLoaded > 0 && rowsAfterPaging > rowsBeforePaging,
+      `догрузок ${pagesLoaded}, строк ${rowsBeforePaging} -> ${rowsAfterPaging}`);
+    check("dom-after-paging", domAfterPaging <= BROWSER_BUDGETS.maxDomNodes,
+      `${domAfterPaging} узлов после ${pagesLoaded} догрузок при бюджете ${BROWSER_BUDGETS.maxDomNodes}`);
+    if (pagesLoaded > 0 && domAfterPaging > domBeforePaging * 1.5) {
+      technicalFinding("medium", `догрузка страниц накапливает DOM: ${domBeforePaging} -> ${domAfterPaging} узлов за ${pagesLoaded} нажатий (виртуализации нет)`);
+    }
+
+    // ---- server-side search on the largest type ----------------------------------------------
     const searchStart = Date.now();
     await page.locator(".dp-panel input").first().fill("000123");
     await page.getByRole("button", { name: "Найти", exact: true }).click();
@@ -166,24 +243,6 @@ async function main() {
     measurements.searchMs = searchMs;
     check("server-side-search", searchMs <= BROWSER_BUDGETS.listPageMs, `поиск по крупнейшему типу за ${searchMs}ms`);
 
-    // ---- accumulation: does paging grow the DOM without bound? --------------------------------
-    const domBeforePaging = await domNodes(page);
-    let pagesLoaded = 0;
-    for (let i = 0; i < 5; i += 1) {
-      const more = page.getByRole("button", { name: /Показать ещё/ });
-      if (!(await more.count())) break;
-      await more.first().click();
-      await page.waitForLoadState("networkidle");
-      pagesLoaded += 1;
-    }
-    const domAfterPaging = await domNodes(page);
-    measurements.paging = { pagesLoaded, domBeforePaging, domAfterPaging };
-    check("dom-after-paging", domAfterPaging <= BROWSER_BUDGETS.maxDomNodes,
-      `${domAfterPaging} узлов после ${pagesLoaded} догрузок при бюджете ${BROWSER_BUDGETS.maxDomNodes}`);
-    if (pagesLoaded > 0 && domAfterPaging > domBeforePaging * 1.5) {
-      technicalFinding("medium", `догрузка страниц накапливает DOM: ${domBeforePaging} -> ${domAfterPaging} узлов за ${pagesLoaded} нажатий (виртуализации нет)`);
-    }
-
     // ---- does the chosen context survive a reload? --------------------------------------------
     const urlBeforeReload = page.url();
     await page.reload({ waitUntil: "networkidle" });
@@ -191,7 +250,9 @@ async function main() {
     const selectedAfterReload = await page.evaluate(() => document.querySelector(".dp-filters select")?.value ?? null);
     const contextPreserved = selectedAfterReload === largestType;
     measurements.contextAfterReload = { urlBeforeReload, expected: largestType, actual: selectedAfterReload, preserved: contextPreserved };
-    check("context-survives-reload", contextPreserved, `после перезагрузки выбран «${selectedAfterReload}», ожидался «${largestType}»`);
+    check("context-survives-reload", contextPreserved,
+      `после перезагрузки выбран «${selectedAfterReload}», ожидался «${largestType}» — где хранить рабочий контекст, решает UAT-1`,
+      { blocking: false });
     if (!contextPreserved) {
       technicalFinding("medium", `выбранный тип не переживает перезагрузку (в URL/хранилище он не сохраняется): было «${largestType}», стало «${selectedAfterReload}»`);
     }
@@ -208,7 +269,7 @@ async function main() {
     await browser.close();
   }
 
-  const passed = checks.every((c) => c.passed);
+  const passed = checks.filter((c) => c.blocking).every((c) => c.passed);
   const evidence = {
     // The technical envelope is reported separately from the verdict on purpose: a missed technical
     // budget is a measurement handed to UAT-1, not a claim that the interface is or is not usable.
@@ -216,6 +277,7 @@ async function main() {
     scope: "technical envelope only; usability of the domain/type selector is UAT-1 with Norman",
     corpus: { publishedModels, masters },
     measurements, checks, findings,
+    carriedToUat1: checks.filter((c) => !c.passed && !c.blocking).map((c) => ({ name: c.name, detail: c.detail })),
   };
   const path = writeEvidence("browser-envelope", evidence);
   process.stdout.write(`\nevidence: ${path}\n`);
