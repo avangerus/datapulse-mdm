@@ -169,6 +169,9 @@ import { verifyAckRecoveryReceipt } from "./delivery-ack-recovery-barrier.mjs";
 import { verifyBoundedGcReceipt } from "./delivery-bounded-gc-barrier.mjs";
 import { verifyDeliveryV34UpgradeReceipt } from "./delivery-v0034-upgrade.mjs";
 import { verifyCapacityReceipt } from "./delivery-s3b-capacity.mjs";
+import { verifyPresentationS1AcceptanceReceipt } from "./presentation-s1-acceptance.mjs";
+import { verifyPresentationS1UpgradeReceipt } from "./presentation-s1-upgrade.mjs";
+import { verifyOpsV39UpgradeReceipt } from "./ops-v0039-upgrade.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 // P3-I3-S3b/S3c: release mode adds the heavy 100k capacity certification as a MANDATORY stage. A normal
@@ -279,6 +282,39 @@ const capacityReceipt = {
   secret: randomBytes(32).toString("hex"),
   observeNonce: randomBytes(24).toString("hex"),
   observeMark: "[s3b-capacity-observed]",
+};
+
+// P2-I4 (owner residual): the P2-I3-CLOSEOUT presentation live-acceptance probe
+// (tools/presentation-s1-acceptance.mjs; V0037 domainLabel invariant + V0038 restored
+// validations, live on a full-chain throwaway database) is promoted to a MANDATORY STANDARD
+// child-proof stage with the same primary-observation anchor as the delivery probes.
+const presentationAcceptanceReceipt = {
+  path: join(tmpdir(), `datapulse-presentation-s1-acceptance-receipt-${runId}.json`),
+  challenge: randomBytes(24).toString("hex"),
+  secret: randomBytes(32).toString("hex"),
+  observeNonce: randomBytes(24).toString("hex"),
+  observeMark: "[presentation-s1-acceptance-observed]",
+};
+
+// P2-I4 (owner residual): the populated V0037 -> V0038 upgrade oracle
+// (tools/presentation-s1-upgrade.mjs) — same promotion, same discipline.
+const presentationUpgradeReceipt = {
+  path: join(tmpdir(), `datapulse-presentation-s1-upgrade-receipt-${runId}.json`),
+  challenge: randomBytes(24).toString("hex"),
+  secret: randomBytes(32).toString("hex"),
+  observeNonce: randomBytes(24).toString("hex"),
+  observeMark: "[presentation-s1-upgrade-observed]",
+};
+
+// P2-I4 outcome A: the V0039 observability-functions oracle (tools/ops-v0039-upgrade.mjs;
+// clean V0001..V0039 least-privilege surface + populated V0038 -> V0039 upgrade with exact
+// seeded-truth backlog/delivery aggregates) is a MANDATORY STANDARD child-proof stage.
+const opsV39UpgradeReceipt = {
+  path: join(tmpdir(), `datapulse-ops-v0039-upgrade-receipt-${runId}.json`),
+  challenge: randomBytes(24).toString("hex"),
+  secret: randomBytes(32).toString("hex"),
+  observeNonce: randomBytes(24).toString("hex"),
+  observeMark: "[ops-v0039-upgrade-observed]",
 };
 
 // A stage receipt may be CAUSALLY BOUND to a specific successfully-verified child proof: when a `proof`
@@ -852,6 +888,52 @@ async function stageBoundedGcBarrier() {
   }
 }
 
+// P2-I4 (owner residual): the presentation live-acceptance probe — a MANDATORY STANDARD
+// child-proof stage in the exact stageDeliveryV34Upgrade() mould. It proves, on a full-chain
+// throwaway database: the V0037 domainLabel publication invariant (conflict 23514 with zero
+// side effect, TOCTOU-free under real concurrency, cross-tenant isolation), the declared-
+// attribute search allowlist, the V0038 restored fail-closed validations, and the
+// verify-invariants oracle on V0001..V0038.
+async function stagePresentationAcceptance() {
+  log("5g/7 presentation-acceptance", "presentation contract live acceptance (tools/presentation-s1-acceptance.mjs)");
+  const presAcceptNamespace = `presentation-acceptance-${runId}-`;
+  activeResources.dbContainerNamePrefixes = [...activeResources.dbContainerNamePrefixes, presAcceptNamespace];
+  try {
+    await runChildProofStage("presentation-acceptance", "tools/presentation-s1-acceptance.mjs", presentationAcceptanceReceipt, verifyPresentationS1AcceptanceReceipt, childProofEnv(presentationAcceptanceReceipt, "PRESENTATION_S1_ACCEPTANCE", { PROBE_CONTAINER_NAMESPACE: presAcceptNamespace }));
+  } finally {
+    activeResources.dbContainerNamePrefixes = activeResources.dbContainerNamePrefixes.filter((prefix) => prefix !== presAcceptNamespace);
+  }
+}
+
+// P2-I4 (owner residual): the populated V0037 -> V0038 presentation upgrade oracle — a
+// MANDATORY STANDARD child-proof stage (delivery-v0030-upgrade precedent applied to the
+// P2-I3-CLOSEOUT migrations).
+async function stagePresentationUpgrade() {
+  log("5h/7 presentation-upgrade", "populated V0037 -> V0038 upgrade oracle (tools/presentation-s1-upgrade.mjs)");
+  const presUpgNamespace = `presentation-upgrade-${runId}-`;
+  activeResources.dbContainerNamePrefixes = [...activeResources.dbContainerNamePrefixes, presUpgNamespace];
+  try {
+    await runChildProofStage("presentation-upgrade", "tools/presentation-s1-upgrade.mjs", presentationUpgradeReceipt, verifyPresentationS1UpgradeReceipt, childProofEnv(presentationUpgradeReceipt, "PRESENTATION_S1_UPGRADE", { PROBE_CONTAINER_NAMESPACE: presUpgNamespace }));
+  } finally {
+    activeResources.dbContainerNamePrefixes = activeResources.dbContainerNamePrefixes.filter((prefix) => prefix !== presUpgNamespace);
+  }
+}
+
+// P2-I4 outcome A: the V0039 observability-functions oracle — a MANDATORY STANDARD child-proof
+// stage: clean-install least-privilege surface (EXECUTE app_worker only, STABLE) + populated
+// V0038 -> V0039 upgrade whose backlog/delivery aggregates must equal an exactly seeded truth,
+// including the deliverability rule and a live 42501 for app_runtime.
+async function stageOpsV39Upgrade() {
+  log("5i/7 ops-v0039-upgrade", "populated V0038 -> V0039 observability oracle (tools/ops-v0039-upgrade.mjs)");
+  const opsV39Namespace = `ops-v0039-upgrade-${runId}-`;
+  activeResources.dbContainerNamePrefixes = [...activeResources.dbContainerNamePrefixes, opsV39Namespace];
+  try {
+    await runChildProofStage("ops-v0039-upgrade", "tools/ops-v0039-upgrade.mjs", opsV39UpgradeReceipt, verifyOpsV39UpgradeReceipt, childProofEnv(opsV39UpgradeReceipt, "OPS_V39_UPGRADE", { PROBE_CONTAINER_NAMESPACE: opsV39Namespace }));
+  } finally {
+    activeResources.dbContainerNamePrefixes = activeResources.dbContainerNamePrefixes.filter((prefix) => prefix !== opsV39Namespace);
+  }
+}
+
 // P3-I3-S3b/S3c: the 100k capacity certification — a MANDATORY child-proof stage ONLY in release mode.
 // The probe drives its OWN disposable compose stack (project datapulse-s3b-cap) and consumer containers and
 // tears them down itself (down -v), so this gate registers no container namespace for it. Invoked with no
@@ -993,7 +1075,7 @@ function stageE2E() {
 // quality-gate.mjs can verify each receipt's HMAC, not just its presence.
 // This is the ONLY place that secret is ever handed to another process.
 function verifyMandatoryStageReceipts() {
-  log("mandatory-stages", `verifying runtime receipts for run ${runId} (probes, probe-concurrency, upgrade, delivery-upgrade, delivery-v0034-upgrade, barrier, ack-recovery, bounded-gc-barrier, e2e, numeric-corpus${RELEASE ? ", capacity" : ""})`);
+  log("mandatory-stages", `verifying runtime receipts for run ${runId} (probes, probe-concurrency, upgrade, delivery-upgrade, delivery-v0034-upgrade, barrier, ack-recovery, bounded-gc-barrier, presentation-acceptance, presentation-upgrade, ops-v0039-upgrade, e2e, numeric-corpus${RELEASE ? ", capacity" : ""})`);
   // The child-proof stages (delivery-upgrade, barrier, ack-recovery) require quality-gate to
   // INDEPENDENTLY re-verify the CHILD-produced receipt and re-derive the proof the stage receipt must be
   // bound to; hand it the child receipt path/challenge/secret so a parent that self-issued a stage
@@ -1008,6 +1090,9 @@ function verifyMandatoryStageReceipts() {
   const { path: bgPath, challenge: bgChallenge, secret: bgSecret } = boundedGcBarrierReceipt;
   const { path: v34Path, challenge: v34Challenge, secret: v34Secret } = deliveryV34UpgradeReceipt;
   const { path: capPath, challenge: capChallenge, secret: capSecret } = capacityReceipt;
+  const { path: paPath, challenge: paChallenge, secret: paSecret } = presentationAcceptanceReceipt;
+  const { path: puPath, challenge: puChallenge, secret: puSecret } = presentationUpgradeReceipt;
+  const { path: ovPath, challenge: ovChallenge, secret: ovSecret } = opsV39UpgradeReceipt;
   run(process.execPath, [join(root, "tools", "quality-gate.mjs")], {
     env: {
       ...process.env,
@@ -1034,6 +1119,15 @@ function verifyMandatoryStageReceipts() {
       S3B_CAPACITY_RECEIPT_PATH: capPath,
       S3B_CAPACITY_RECEIPT_CHALLENGE: capChallenge,
       S3B_CAPACITY_RECEIPT_SECRET: capSecret,
+      PRESENTATION_S1_ACCEPTANCE_RECEIPT_PATH: paPath,
+      PRESENTATION_S1_ACCEPTANCE_RECEIPT_CHALLENGE: paChallenge,
+      PRESENTATION_S1_ACCEPTANCE_RECEIPT_SECRET: paSecret,
+      PRESENTATION_S1_UPGRADE_RECEIPT_PATH: puPath,
+      PRESENTATION_S1_UPGRADE_RECEIPT_CHALLENGE: puChallenge,
+      PRESENTATION_S1_UPGRADE_RECEIPT_SECRET: puSecret,
+      OPS_V39_UPGRADE_RECEIPT_PATH: ovPath,
+      OPS_V39_UPGRADE_RECEIPT_CHALLENGE: ovChallenge,
+      OPS_V39_UPGRADE_RECEIPT_SECRET: ovSecret,
     },
   });
 }
@@ -1063,6 +1157,12 @@ try {
   await stageAckRecovery();
   // P3-I3-S3c: the deterministic bounded-GC serialization barrier (standard mandatory stage).
   await stageBoundedGcBarrier();
+  // P2-I4 (owner residual): the promoted presentation live-acceptance + populated V0037 -> V0038
+  // upgrade oracle, same child-proof pattern.
+  await stagePresentationAcceptance();
+  await stagePresentationUpgrade();
+  // P2-I4 outcome A: the V0039 observability-functions oracle, same pattern.
+  await stageOpsV39Upgrade();
   stageComposeSmoke();
   stageE2E();
   // P3-I3-S3b/S3c: the heavy 100k capacity certification runs ONLY in release mode, as the last stage.
@@ -1087,4 +1187,7 @@ try {
   try { rmSync(boundedGcBarrierReceipt.path, { force: true }); } catch { /* best effort */ }
   try { rmSync(deliveryV34UpgradeReceipt.path, { force: true }); } catch { /* best effort */ }
   try { rmSync(capacityReceipt.path, { force: true }); } catch { /* best effort */ }
+  try { rmSync(presentationAcceptanceReceipt.path, { force: true }); } catch { /* best effort */ }
+  try { rmSync(presentationUpgradeReceipt.path, { force: true }); } catch { /* best effort */ }
+  try { rmSync(opsV39UpgradeReceipt.path, { force: true }); } catch { /* best effort */ }
 }
