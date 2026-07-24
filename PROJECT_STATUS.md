@@ -2781,6 +2781,13 @@ ops-v0039-upgrade) — advisory; операционные скрипты не з
    post-restore verify-invariants'ом P2-I4 (fail-closed сработал по назначению); два
    residual-ряда классифицированы карантином по семантике V0017; гигиена суиты (сид author
    rows, как делает presentation-s1) — backlog.
+10. Внешний npm-advisory GHSA-r28c-9q8g-f849 (postcss ≤8.5.17, high, source-map path
+    traversal) опубликован ПОСЛЕ зелёного installed full-gate (507 c) и завалил уже
+    существующую mandatory-стадию `npm audit --audit-level=high` на следующий день. Фикс
+    `chore(deps)` — только `frontend/package-lock.json` (postcss 8.5.16→8.5.23, nanoid
+    3.3.15→3.3.16, в пределах semver-диапазонов); билд byte-identical, 0 vulnerabilities.
+    Не связано с сутью P2-I4 (frontend не менялся); frontend deps не пиннятся к advisory-DB —
+    периодический `npm audit fix` остаётся рутинной операторской гигиеной.
 
 ## Правило завершения итерации
 
