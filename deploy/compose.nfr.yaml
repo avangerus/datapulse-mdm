@@ -1,0 +1,69 @@
+# P2-I5 — disposable certification overlay for the release NFR & security stack.
+#
+# Compose it on top of deploy/compose.yaml + deploy/compose.staging.yaml and ALWAYS with an
+# explicit, unique project name so nothing here can touch the owner's live `datapulse-staging`
+# stack (or any other disposable project):
+#
+#   docker compose -p datapulse-nfr \
+#     -f deploy/compose.yaml -f deploy/compose.staging.yaml -f deploy/compose.nfr.yaml ...
+#
+# Driven by tools/nfr/stack.mjs. Three things this overlay changes, and why each one matters
+# for a certification run:
+#
+# 1. HOST PORTS. `!override` (not a second `ports:` list — compose MERGES lists) moves the edge
+#    and the IdP off 8080/8081 so the certification stack can run while staging keeps serving
+#    the owner. The numbers avoid every port already claimed in this repo: staging 8080/8081,
+#    opsacc 18080/18081/19090/19093/13000, rehearsal 28080/28081.
+#
+# 2. OWN RENDERED REALM. The base staging overlay mounts deploy/staging/.rendered/keycloak-import,
+#    which the LIVE staging stack also uses; rendering into it would rewrite a running system's
+#    identity source. NFR_REALM_DIR points at this project's own rendered realm instead.
+#
+# 3. EXPLICIT CPU/MEMORY LIMITS. Without them the "measured envelope" would be a property of a
+#    24-thread workstation, not of the product, and would not reproduce anywhere else. The
+#    limits are an internal, reversible measurement budget (certification profile P2-I5-CP-1),
+#    not a public capacity claim; they are recorded with every result.
+#
+# Images are tagged `:nfr` so a certification build never retags the images the running staging
+# containers were started from.
+services:
+  database:
+    deploy:
+      resources:
+        limits:
+          cpus: "${NFR_DB_CPUS:-4.0}"
+          memory: "${NFR_DB_MEMORY:-4g}"
+
+  keycloak:
+    environment:
+      # Keycloak mints the issuer from KC_HOSTNAME; leaving the staging value here would make
+      # every token carry :8081 and fail issuer validation against this stack's application.
+      KC_HOSTNAME: http://localhost:${NFR_KEYCLOAK_PORT:-28091}
+    ports: !override
+      - "127.0.0.1:${NFR_KEYCLOAK_PORT:-28091}:8080"
+    volumes: !override
+      - ${NFR_REALM_DIR:?NFR_REALM_DIR is required}:/opt/keycloak/data/import:ro
+
+  application:
+    image: datapulse/mdm:nfr
+    environment:
+      OIDC_ISSUER_URI: http://localhost:${NFR_KEYCLOAK_PORT:-28091}/realms/datapulse
+      SPRING_SECURITY_OAUTH2_RESOURCESERVER_JWT_JWK_SET_URI: http://keycloak:8080/realms/datapulse/protocol/openid-connect/certs
+      # Worker cadence and pool sizes are measurement knobs of the profile, not product defaults:
+      # every run records the values it used, and the certified envelope is stated for them.
+      PIPELINE_ENABLED: "${NFR_PIPELINE_ENABLED:-true}"
+      PIPELINE_POLL_INTERVAL_MS: "${NFR_PIPELINE_POLL_INTERVAL_MS:-1000}"
+      PIPELINE_BATCH_SIZE: "${NFR_PIPELINE_BATCH_SIZE:-25}"
+      DB_POOL_SIZE: "${NFR_DB_POOL_SIZE:-8}"
+      DB_WORKER_POOL_SIZE: "${NFR_DB_WORKER_POOL_SIZE:-4}"
+      SOURCE_PRIORITY: "crm,erp"
+    deploy:
+      resources:
+        limits:
+          cpus: "${NFR_APP_CPUS:-4.0}"
+          memory: "${NFR_APP_MEMORY:-4g}"
+
+  web:
+    image: datapulse/stewardship-ui:nfr
+    ports: !override
+      - "127.0.0.1:${NFR_WEB_PORT:-28090}:8080"
