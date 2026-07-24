@@ -18,7 +18,7 @@ import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   ACTUATOR_BASE, API_BASE, ENV_FILE, KEYCLOAK_PORT, LIMITS, PROJECT, REALM_DIR, ROOT,
   RUNTIME, SEED_RUNTIME, TOKEN_URL, WEB_PORT,
@@ -189,6 +189,23 @@ const CERT_CLIENTS = {
 };
 
 function augmentRealm(realm, env) {
+  // The shared realm template pins the browser client to the staging edge port. This stack serves
+  // the same UI on its own port, and Keycloak refuses an unregistered redirect_uri outright — so a
+  // browser measurement would never even reach the login form. The certification port is ADDED,
+  // never substituted, so the template's own origins keep working.
+  const browserClient = realm.clients.find((c) => c.clientId === IDENTITIES.publicClientId);
+  if (browserClient) {
+    const origin = `http://localhost:${WEB_PORT}`;
+    browserClient.redirectUris = [...new Set([...(browserClient.redirectUris ?? []), `${origin}/*`])];
+    browserClient.webOrigins = [...new Set([...(browserClient.webOrigins ?? []), origin])];
+    browserClient.attributes = {
+      ...(browserClient.attributes ?? {}),
+      "post.logout.redirect.uris": [...new Set([
+        ...String(browserClient.attributes?.["post.logout.redirect.uris"] ?? "").split("##").filter(Boolean),
+        `${origin}/*`,
+      ])].join("##"),
+    };
+  }
   realm.clients.push(
     {
       clientId: CERT_CLIENTS.noTenantClientId,
@@ -329,6 +346,59 @@ export function psqlScript(path, { user = "postgres", db = "datapulse", env = nu
 
 export function serviceCommand(env, action, service, extra = []) {
   return compose(env, [action, ...extra, service], { capture: true });
+}
+
+// NON-BLOCKING process execution. This exists for one specific reason: a latency measurement must
+// never be produced by a process that blocks its own event loop. Sampling the stack with spawnSync
+// (docker compose exec / docker stats each take ~1-2s) stalls every in-flight fetch in the same
+// Node process, and those stalls land in the measured percentiles as if the SERVER had been slow.
+export function execAsync(command, args, { timeoutMs = 30_000 } = {}) {
+  return new Promise((resolve) => {
+    const child = spawn(command, args, { encoding: "utf8" });
+    let out = "";
+    let err = "";
+    const timer = setTimeout(() => { try { child.kill(); } catch { /* already gone */ } }, timeoutMs);
+    child.stdout?.on("data", (chunk) => { out += chunk; });
+    child.stderr?.on("data", (chunk) => { err += chunk; });
+    child.on("error", (error) => { clearTimeout(timer); resolve({ status: -1, out, err: String(error.message) }); });
+    child.on("close", (code) => { clearTimeout(timer); resolve({ status: code ?? -1, out, err }); });
+  });
+}
+
+function composeArgs(env, args, extraEnv = {}) {
+  return { argv: ["compose", "-p", PROJECT, ...COMPOSE_FILES, ...args], env: composeEnv(env, extraEnv) };
+}
+
+export async function scrapeMetricsAsync(env) {
+  const { argv, env: childEnv } = composeArgs(env, ["exec", "-T", "application", "wget", "-q", "-O", "-", "http://127.0.0.1:8080/actuator/prometheus"]);
+  const result = await new Promise((resolve) => {
+    const child = spawn("docker", argv, { cwd: ROOT, env: childEnv });
+    let out = "";
+    child.stdout?.on("data", (chunk) => { out += chunk; });
+    child.on("error", () => resolve({ status: -1, out: "" }));
+    child.on("close", (code) => resolve({ status: code ?? -1, out }));
+  });
+  if (result.status !== 0) return null;
+  const metrics = new Map();
+  for (const line of result.out.split("\n")) {
+    if (!line || line.startsWith("#")) continue;
+    const sp = line.lastIndexOf(" ");
+    if (sp === -1) continue;
+    const value = Number(line.slice(sp + 1));
+    if (Number.isFinite(value)) metrics.set(line.slice(0, sp), value);
+  }
+  return metrics;
+}
+
+export async function containerStatsAsync() {
+  const names = await execAsync("docker", ["ps", "--filter", `label=com.docker.compose.project=${PROJECT}`, "--format", "{{.Names}}"]);
+  const list = names.out.trim().split("\n").filter(Boolean);
+  if (!list.length) return [];
+  const stats = await execAsync("docker", ["stats", "--no-stream", "--format", "{{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}\t{{.MemPerc}}", ...list]);
+  return stats.out.trim().split("\n").filter(Boolean).map((line) => {
+    const [name, cpu, mem, memPerc] = line.split("\t");
+    return { name, cpuPercent: Number((cpu ?? "").replace("%", "")), memUsage: mem, memPercent: Number((memPerc ?? "").replace("%", "")) };
+  });
 }
 
 // DB-authoritative SoD binding the stewardship paths need. app_runtime cannot write

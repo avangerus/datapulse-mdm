@@ -13,7 +13,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { EVIDENCE_DIR } from "./profile.mjs";
-import { containerOomKilled, containerStats, metricSum, scrapeMetrics } from "./stack.mjs";
+import { containerOomKilled, containerStatsAsync, metricSum, scrapeMetricsAsync } from "./stack.mjs";
 
 export class LatencyRecorder {
   constructor() {
@@ -114,10 +114,16 @@ export class ResourceSampler {
     this.errors = 0;
   }
 
-  sampleOnce() {
+  // Asynchronous by construction: sampling the stack means running `docker compose exec` and
+  // `docker stats`, and doing that synchronously would freeze this process's event loop for a
+  // second or two at a time. Every request in flight during such a freeze would be recorded as
+  // slow, and the run would report the INSTRUMENT's stalls as the product's latency tail.
+  async sampleOnce() {
+    if (this.sampling) return;           // never let two samples overlap
+    this.sampling = true;
     try {
-      const metrics = scrapeMetrics({ env: this.env });
-      const stats = containerStats();
+      const [metrics, stats] = await Promise.all([scrapeMetricsAsync(this.env), containerStatsAsync()]);
+      if (!metrics) throw new Error("metrics scrape returned nothing");
       const app = stats.find((s) => s.name.endsWith("-application-1"));
       const db = stats.find((s) => s.name.endsWith("-database-1"));
       this.samples.push({
@@ -148,27 +154,29 @@ export class ResourceSampler {
     } catch (error) {
       this.errors += 1;
       this.samples.push({ t: Date.now(), sampleError: error.message.slice(0, 200) });
+    } finally {
+      this.sampling = false;
     }
   }
 
   start() {
-    this.sampleOnce();
-    this.timer = setInterval(() => this.sampleOnce(), this.intervalMs);
+    void this.sampleOnce();
+    this.timer = setInterval(() => { void this.sampleOnce(); }, this.intervalMs);
     this.timer.unref?.();
     return this;
   }
 
-  stop() {
+  async stop() {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
-    this.sampleOnce();
+    await this.sampleOnce();
     return this;
   }
 
   // Leak/degradation analysis. "Settled" heap is the MINIMUM observed in a window — that is the
   // post-GC floor, the only heap number that says anything about retention; peak heap just says
   // when GC last ran.
-  analyse({ maxHeapGrowthFraction, maxMemoryUtilisation }) {
+  analyse({ maxHeapGrowthFraction, maxMemoryUtilisation, maxSeriesGrowthFraction = 0.1 }) {
     const valid = this.samples.filter((s) => !s.sampleError && Number.isFinite(s.heapUsedBytes));
     const findings = [];
     if (valid.length < 4) {
@@ -188,8 +196,15 @@ export class ResourceSampler {
     }
     if (containerOomKilled("application")) findings.push({ kind: "oom-killed", service: "application" });
     if (containerOomKilled("database")) findings.push({ kind: "oom-killed", service: "database" });
+    // Cardinality: after warmup, the exported series set must be essentially STABLE. Unbounded
+    // growth here means a label is carrying an unbounded value (an id, a path, a tenant), which
+    // degrades the whole monitoring stack long before it degrades the product.
     const seriesFirst = valid[0].seriesCount;
     const seriesLast = valid[valid.length - 1].seriesCount;
+    const seriesGrowth = seriesFirst > 0 ? (seriesLast - seriesFirst) / seriesFirst : 0;
+    if (seriesGrowth > maxSeriesGrowthFraction) {
+      findings.push({ kind: "metric-cardinality-growth", seriesFirst, seriesLast, growthFraction: Number(seriesGrowth.toFixed(4)), budget: maxSeriesGrowthFraction });
+    }
     return {
       findings,
       heapFloorFirstBytes: firstFloor,
@@ -200,6 +215,7 @@ export class ResourceSampler {
       peakDbCpuPercent: Math.max(...valid.map((s) => s.dbCpuPercent ?? 0)),
       metricSeriesFirst: seriesFirst,
       metricSeriesLast: seriesLast,
+      metricSeriesGrowthFraction: Number(seriesGrowth.toFixed(4)),
       samples: this.samples.length,
       sampleErrors: this.errors,
     };

@@ -398,7 +398,7 @@ async function main() {
   stamp(`нагрузка остановлена: ${summary.totalRequests} запросов, ${summary.throughputRps} rps`);
 
   const convergence = await waitForConvergence(RESOURCE_BUDGETS.maxBacklogDrainSeconds);
-  sampler.stop();
+  await sampler.stop();
   const after = inventory();
   const resources = sampler.analyse(RESOURCE_BUDGETS);
 
