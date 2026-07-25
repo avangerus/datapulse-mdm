@@ -33,6 +33,12 @@ const MODE = process.argv[2] ?? "load";
 const env = loadEnv();
 const PUBLISHED_TARGET = Number(process.env.NFR_PUBLISH_COUNT ?? 12);
 
+// Per-run nonce woven into the BUSINESS codes the generator emits. Without it every run replays the
+// same blocking keys, the matching engine correctly clusters them together, and the corpus grows a
+// handful of ever-larger clusters until the model's maxClusterSize guard refuses them — which
+// measures the generator's data shape, not the product's capacity.
+const RUN_NONCE = randomUUID().slice(0, 8);
+
 function stamp(message) { process.stdout.write(`[workload] ${message}\n`); }
 
 // ---------------------------------------------------------------------------------------------
@@ -172,8 +178,8 @@ function makeClients({ tokens, models, largeTypes, delivery, recorder, deadline,
       while (running()) {
         const tick = Date.now();
         const model = pick(largeTypes, i + n);
-        const externalId = `nfr-live-${i}-${n}-${Date.now()}`;
-        const payload = { legalName: `Нагрузочный контрагент ${i}-${n}`, registryCode: `LOAD-${i}-${n}`, region: "Москва" };
+        const externalId = `nfr-live-${RUN_NONCE}-${i}-${n}`;
+        const payload = { legalName: `Нагрузочный контрагент ${i}-${n}`, registryCode: `LOAD-${RUN_NONCE}-${i}-${n}`, region: "Москва" };
         const res = await measured("writeCommand", () => api("POST", "/source-records", tokens.ingest, {
           body: {
             sourceSystem: "crm", sourceEntityType: model.entityType, externalId,
@@ -195,10 +201,10 @@ function makeClients({ tokens, models, largeTypes, delivery, recorder, deadline,
         const tick = Date.now();
         const model = pick(largeTypes, i + n);
         const records = Array.from({ length: WORKLOAD.bulkBatchRows }, (_, k) => {
-          const payload = { legalName: `Партия ${i}-${n}-${k}`, registryCode: `BULK-${i}-${n}-${k}`, region: "Казань" };
+          const payload = { legalName: `Партия ${i}-${n}-${k}`, registryCode: `BULK-${RUN_NONCE}-${i}-${n}-${k}`, region: "Казань" };
           return {
             sourceEntityType: model.entityType,
-            externalId: `nfr-bulk-${i}-${n}-${k}-${Date.now()}`,
+            externalId: `nfr-bulk-${RUN_NONCE}-${i}-${n}-${k}`,
             schemaVersion: 1, payload, checksum: checksumOf(payload),
           };
         });

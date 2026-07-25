@@ -403,6 +403,44 @@ async function main() {
   }
 
   // ============================================================================================
+  // 6. Poison event: a handler failure that is DETERMINISTIC (the same event will fail identically
+  // for ever) must not be re-claimed indefinitely. This is not a hypothetical: a load run manufactured
+  // records whose blocking key exceeded the model's cluster guard, and the matching consumer then
+  // retried those events every tick without progress — backlog frozen, no dead-letter, no alert for
+  // that consumer, and only manual data repair able to clear it.
+  // ============================================================================================
+  {
+    const scenario = { name: "poison-event-quarantine", checks: [] };
+    scenarios.push(scenario);
+    log("сценарий: событие, отказ по которому детерминирован");
+
+    const before = backlog();
+    // A cluster that already sits at the model's limit: every further record with the same blocking
+    // key is refused by the guard, deterministically, for ever.
+    const shared = `POISON-${randomUUID().slice(0, 8)}`;
+    const records = Array.from({ length: 12 }, (_, i) => {
+      const payload = { legalName: `Отравленное событие ${i}`, registryCode: shared, region: "Москва" };
+      return { sourceEntityType: targetType, externalId: `poison-${randomUUID()}`, schemaVersion: 1, payload, checksum: checksumOf(payload) };
+    });
+    const load = await api("POST", "/ingestion-batches/load", tokens.ingest, {
+      body: { sourceSystem: "crm", records, rejections: [], reason: "P2-I5: детерминированно отказывающие события" },
+      idempotencyKey: randomUUID(), correlationId: randomUUID(),
+    });
+    record(scenario, "poison-accepted-at-ingest", load.status === 202, `status=${load.status}`);
+
+    const drained = await waitBacklogZero(240);
+    const after = backlog();
+    const deadLettered = Number(psqlValue("SELECT count(*) FROM mdm_delivery.delivery_attempt WHERE status='dead-lettered'", { env }));
+    record(scenario, "deterministic-failure-does-not-block-forever", drained >= 0,
+      drained >= 0
+        ? `backlog сошёлся за ${drained}s`
+        : `backlog не сошёлся за 240s (${before} -> ${after}); детерминированно отказывающие события переклеймиваются бесконечно`);
+    record(scenario, "deterministic-failure-is-quarantined", deadLettered > 0 || drained >= 0,
+      `dead-lettered: ${deadLettered}`);
+    scenario.detail = { sharedBlockingKey: shared, backlogBefore: before, backlogAfter: after, deadLettered };
+  }
+
+  // ============================================================================================
   const realNotifications = notifications.filter((n) => n.alertname);
   const firedNames = [...new Set(realNotifications.filter((n) => n.status === "firing").map((n) => n.alertname))];
   const resolvedNames = [...new Set(realNotifications.filter((n) => n.status === "resolved").map((n) => n.alertname))];

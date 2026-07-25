@@ -49,8 +49,11 @@ const suites = [
   { name: "concurrency", path: "tools/nfr-concurrency.mjs", args: [] },
   { name: "workload-load", path: "tools/nfr-workload.mjs", args: ["load"] },
   { name: "browser-envelope", path: "tools/nfr-browser-envelope.mjs", args: [] },
-  { name: "chaos", path: "tools/nfr-chaos.mjs", args: [] },
+  // Soak before chaos: the soak is non-destructive and must be measured on an undisturbed stack,
+  // and running the destructive suite last means a chaos failure still leaves a complete set of
+  // measurements behind instead of cutting the longest one off.
   ...(SKIP_SOAK ? [] : [{ name: "workload-soak", path: "tools/nfr-workload.mjs", args: ["soak"] }]),
+  { name: "chaos", path: "tools/nfr-chaos.mjs", args: [] },
 ];
 
 const startedAt = Date.now();
