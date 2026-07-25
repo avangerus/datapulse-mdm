@@ -1,4 +1,4 @@
-import { useLayoutEffect, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import type { Route } from "../../platform/router";
 import { navigate } from "../../platform/router";
 import { invoke } from "../../platform/http";
@@ -57,11 +57,23 @@ export function SearchScreen(_props: SearchScreenProps) {
     });
   }, [applied, pageToken]);
 
+  // Append exactly once per delivered page. `pageToken` was a dependency here, so pressing "load
+  // more" re-ran the effect with the PREVIOUS state and appended the previous page a second time;
+  // by the fourth press 44% of the visible rows were duplicates of rows already on screen — on the
+  // very screen a steward uses to look for duplicates. The effect now keys on the delivered state
+  // alone, and the token it was fetched for is remembered so a repeat cannot append twice.
+  // The key must identify the QUERY, not just the page: keying on the token alone would make a new
+  // type or a new filter (which both reset the token) look like a page already applied, and the
+  // list would render nothing at all.
+  const appendedRef = useRef<string | null>(null);
   useLayoutEffect(() => {
     if (state.kind !== "ready") return;
+    const key = `${applied.entityType}|${applied.q}|${applied.lifecycleState}|${pageToken ?? ""}`;
+    if (appendedRef.current === key) return;
+    appendedRef.current = key;
     setItems((prev) => (pageToken === undefined ? state.data.items : [...prev, ...state.data.items]));
     setNextPageToken(state.data.nextPageToken);
-  }, [state, pageToken]);
+  }, [state]);
 
   function setEntityType(value: string) {
     setFilters((prev) => ({ ...prev, entityType: value }));

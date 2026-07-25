@@ -28,7 +28,7 @@ const PAGE_LIMIT = 25;
 const CACHE_TTL_MS = 30_000;
 let cached: { at: number; promise: Promise<ModelPage> } | null = null;
 
-function loadCatalogue(): Promise<ModelPage> {
+export function loadCatalogue(): Promise<ModelPage> {
   const now = Date.now();
   if (cached !== null && now - cached.at < CACHE_TTL_MS) return cached.promise;
   const promise = loadAllPages().catch((error: unknown) => {

@@ -1,4 +1,4 @@
-import { useLayoutEffect, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import type { Route } from "../../platform/router";
 import { navigate } from "../../platform/router";
 import { invoke } from "../../platform/http";
@@ -69,13 +69,19 @@ function DuplicatesList(
     return invoke<MatchCasePage>("listMatchCases", readContext(), { query: requestQuery });
   }, [applied, pageToken]);
 
+  // Append exactly once per delivered page (same defect and same fix as the master-data list). The
+  // key identifies the QUERY, not just the page, so a changed filter still re-renders the list.
+  const appendedRef = useRef<string | null>(null);
   useLayoutEffect(() => {
     const state = query.state;
     if (state.kind !== "ready") return;
+    const key = `${JSON.stringify(applied)}|${scoped ? props.entityId : ""}|${pageToken ?? ""}`;
+    if (appendedRef.current === key) return;
+    appendedRef.current = key;
     setItems((prev) => (pageToken === undefined ? state.data.items : [...prev, ...state.data.items]));
     setNextPageToken(state.data.nextPageToken);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [query.state, pageToken]);
+  }, [query.state]);
 
   function handleSearch() {
     setApplied(filters);
