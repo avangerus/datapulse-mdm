@@ -12,7 +12,8 @@
 //     late-run degradation cannot be averaged away by early fast samples.
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { EVIDENCE_DIR } from "./profile.mjs";
+import { spawnSync } from "node:child_process";
+import { EVIDENCE_DIR, ROOT, profileSummary } from "./profile.mjs";
 import { containerOomKilled, containerStatsAsync, metricSum, scrapeMetricsAsync } from "./stack.mjs";
 
 export class LatencyRecorder {
@@ -82,11 +83,13 @@ export class LatencyRecorder {
 // suite may not "adjust" a budget to make its own run pass.
 export function compareToBudgets(summary, budgets, errorBudget) {
   const findings = [];
-  for (const [name, stats] of Object.entries(summary.classes)) {
-    const budget = budgets[name];
-    if (!budget) continue;
-    if (stats.count === 0) {
-      findings.push({ kind: "no-samples", operationClass: name, detail: `класс ${name} не получил ни одного запроса — бюджет не доказан` });
+  // Iterate the DECLARED budgets, not the measured classes. Iterating what was measured means a
+  // class that never ran simply is not evaluated, so a run that exercised no mutations at all
+  // would report every budget as met — which is exactly what happened once.
+  for (const [name, budget] of Object.entries(budgets)) {
+    const stats = summary.classes[name];
+    if (!stats || stats.count === 0) {
+      findings.push({ kind: "class-not-exercised", operationClass: name, detail: `класс «${budget.label}» не получил ни одного запроса — бюджет не доказан` });
       continue;
     }
     if (stats.p95 > budget.p95) findings.push({ kind: "budget-p95", operationClass: name, budgetMs: budget.p95, measuredMs: stats.p95, detail: budget.label });
@@ -240,10 +243,31 @@ function maxSeries(metrics, prefix) {
   return best;
 }
 
+// Every artifact records WHICH BUILD produced it and under WHICH profile. Without that, a report
+// claiming "PASS at HEAD" cannot be derived from the files at all: an artifact taken before a
+// backend change looks exactly like one taken after it.
 export function writeEvidence(name, payload) {
   mkdirSync(EVIDENCE_DIR, { recursive: true });
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   const path = join(EVIDENCE_DIR, `${name}-${stamp}.json`);
-  writeFileSync(path, JSON.stringify(payload, null, 2) + "\n", "utf8");
+  const provenance = {
+    commit: gitOutput(["rev-parse", "HEAD"]),
+    worktreeDirty: gitOutput(["status", "--porcelain"]) !== "",
+    applicationImageCreated: dockerOutput(["inspect", "-f", "{{.Created}}", "datapulse/mdm:nfr"]),
+    applicationStartedAt: dockerOutput(["inspect", "-f", "{{.State.StartedAt}}", "datapulse-nfr-application-1"]),
+    recordedAt: new Date().toISOString(),
+    profile: profileSummary(),
+  };
+  writeFileSync(path, JSON.stringify({ provenance, ...payload }, null, 2) + "\n", "utf8");
   return path;
+}
+
+function gitOutput(args) {
+  const result = spawnSync("git", args, { cwd: ROOT, encoding: "utf8" });
+  return result.status === 0 ? (result.stdout ?? "").trim() : "";
+}
+
+function dockerOutput(args) {
+  const result = spawnSync("docker", args, { encoding: "utf8" });
+  return result.status === 0 ? (result.stdout ?? "").trim() : "";
 }

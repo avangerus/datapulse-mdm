@@ -187,6 +187,23 @@ function npmAudit() {
 // ---------------------------------------------------------------------------------------------
 // 3. OSV vulnerability lookup for the Maven components (the repo's first Java coverage)
 // ---------------------------------------------------------------------------------------------
+// Severity comes from the advisory's own label when it has one, otherwise from the CVSS base score
+// computed from the vector. An advisory with neither is UNCLASSIFIED — never silently "low".
+function classifySeverity(advisory) {
+  const labelled = advisory.database_specific?.severity;
+  if (typeof labelled === "string" && labelled.trim() !== "") return labelled.trim().toUpperCase();
+  const scored = (advisory.severity ?? []).map((s) => String(s.score ?? "")).filter(Boolean);
+  for (const vector of scored) {
+    const numeric = Number(vector);
+    if (Number.isFinite(numeric)) return numeric >= 9 ? "CRITICAL" : numeric >= 7 ? "HIGH" : numeric >= 4 ? "MEDIUM" : "LOW";
+  }
+  // No numeric base score is published in the vector string itself; a network-reachable vector with
+  // high impact is treated as HIGH rather than guessed downwards.
+  if (scored.some((v) => /\/AV:N\//.test(v) && /\/(C|I|A):H/.test(v))) return "HIGH";
+  if (scored.length) return "MEDIUM";
+  return "UNCLASSIFIED";
+}
+
 async function osvQuery(components) {
   if (OFFLINE) {
     check("java-vulnerabilities", false, "offline-режим: база уязвимостей не опрашивалась — не считается чистым результатом");
@@ -224,27 +241,42 @@ async function osvQuery(components) {
     if (!vulns.length) continue;
     hits.push({ component: components[i], ids: vulns.map((v) => v.id) });
   }
+  // An advisory whose details could not be read is NOT absent — it is UNCLASSIFIED, and an
+  // unclassified advisory must block, exactly like an unqueried database does. Dropping it (the
+  // previous behaviour) meant a run where every detail request failed printed "no active records".
+  const totalHits = hits.reduce((sum, h) => sum + h.ids.length, 0);
   const detailed = [];
+  const unreadable = [];
   for (const hit of hits) {
     for (const id of hit.ids) {
+      const component = `${hit.component.group}:${hit.component.name}:${hit.component.version}`;
       try {
         const res = await fetch(`https://api.osv.dev/v1/vulns/${id}`);
-        if (!res.ok) continue;
+        if (!res.ok) { unreadable.push({ id, component, reason: `HTTP ${res.status}` }); continue; }
         const v = await res.json();
-        const cvss = (v.severity ?? []).map((s) => s.score).join(",");
-        const dbSeverity = v.database_specific?.severity ?? null;
         detailed.push({
           id,
-          component: `${hit.component.group}:${hit.component.name}:${hit.component.version}`,
+          component,
           summary: (v.summary ?? "").slice(0, 200),
-          severity: dbSeverity ?? cvss ?? "UNSPECIFIED",
+          severity: classifySeverity(v),
           withdrawn: Boolean(v.withdrawn),
         });
-      } catch { /* a single unreadable advisory is reported by its absence from `detailed` */ }
+      } catch (error) {
+        unreadable.push({ id, component, reason: String(error.message).slice(0, 120) });
+      }
     }
   }
+  check("java-vulnerability-details-readable", unreadable.length === 0,
+    unreadable.length === 0
+      ? `детали получены по всем ${totalHits} записям`
+      : `${unreadable.length} из ${totalHits} записей не удалось классифицировать — это не чистый результат`);
+  if (unreadable.length) {
+    finding("high", "vulnerability", `${unreadable.length} записей OSV остались неклассифицированными`, { advisories: unreadable.slice(0, 20) });
+  }
   const live = detailed.filter((d) => !d.withdrawn);
-  const blocking = live.filter((d) => /CRITICAL|HIGH/i.test(String(d.severity)) || /CVSS:3.*\/AV:N.*\/C:H/i.test(String(d.severity)));
+  // An advisory that could not be classified counts as blocking: "we do not know how bad it is" is
+  // not the same as "it is not bad".
+  const blocking = live.filter((d) => d.severity === "CRITICAL" || d.severity === "HIGH" || d.severity === "UNCLASSIFIED");
   // Only Critical/High blocks the iteration (frozen decision: those may never become a silent
   // residual). A Moderate/Low advisory is still surfaced as a finding and carried explicitly, so it
   // reaches the owner instead of disappearing into a green tick.
@@ -332,6 +364,32 @@ function walkTree(dir, out = []) {
   return out;
 }
 
+// Lifts the proposed gate's quoted-keyword rule and its reference-value predicate out of the
+// proposed source and RUNS them, so "the gap is closed" is a behavioural result rather than the
+// presence of two identifier names. Returns false if either piece cannot be extracted or if the
+// rule fails to behave: it must flag a literal credential in JSON form and must NOT flag a render
+// placeholder or an interpolation (otherwise the gate would cry wolf on the committed template).
+function evaluateProposedSecretRule(source, { jsonSample, barSample, keyword, sampleValue }) {
+  const ruleMatch = source.match(/const\s+quotedKeywordRule\s*=\s*(\/.+\/[gimsuy]*)\s*;/);
+  const predicateMatch = source.match(/const\s+isReferenceValue\s*=\s*(\(.*?\)\s*=>\s*[^;]+);/s);
+  if (!ruleMatch || !predicateMatch) return false;
+  let rule;
+  let isReference;
+  try {
+    // Both fragments come from a file in this repository that the gate itself runs; evaluating
+    // them is what makes this a test of the real rule instead of a test of its name.
+    rule = new Function(`return ${ruleMatch[1]}`)();
+    isReference = new Function(`return ${predicateMatch[1]}`)();
+  } catch { return false; }
+  const flags = (text) => [...String(text).matchAll(new RegExp(rule.source, rule.flags.includes("g") ? rule.flags : `${rule.flags}g`))]
+    .some((m) => !isReference(m[2]));
+  const placeholderSample = `{ "${keyword}": "__SOME_PLACEHOLDER__" }`;
+  const interpolationSample = `{ "${keyword}": "\${env.SOME_VALUE_HERE}" }`;
+  // The bare form stays the old rule's job; what the proposed addition must do is catch the quoted
+  // literal and leave references alone.
+  return flags(jsonSample) && !flags(placeholderSample) && !flags(interpolationSample) && String(sampleValue).length >= 12;
+}
+
 function shannonEntropy(value) {
   const freq = new Map();
   for (const ch of value) freq.set(ch, (freq.get(ch) ?? 0) + 1);
@@ -414,9 +472,13 @@ function secretScan() {
   // tools/proposed/ and installed by a human after an owner decision. So the check distinguishes
   // "gap exists and nothing addresses it" (blocking) from "gap exists and the proposed replacement
   // closes it, awaiting install" (carried, with the remediation named).
+  // The proposed replacement is EXECUTED against the same synthetic samples, not grepped for
+  // identifier names: a grep would keep reporting "the gap is closed" after the rule was renamed,
+  // gutted or inverted. The rule and its reference-value predicate are lifted verbatim out of the
+  // proposed source and run here.
   const proposedGatePath = join(ROOT, "tools", "proposed", "quality-gate.mjs");
   const proposedText = existsSync(proposedGatePath) ? readFileSync(proposedGatePath, "utf8") : "";
-  const proposedClosesGap = /quotedKeywordRule/.test(proposedText) && /isReferenceValue/.test(proposedText);
+  const proposedClosesGap = evaluateProposedSecretRule(proposedText, { jsonSample, barSample, keyword, sampleValue });
   check("frozen-gate-secret-pattern-coverage", !gapProven,
     gapProven
       ? `замороженный активный гейт НЕ ловит JSON-форму секрета (bare-форму ловит) — доказано синтетической пробой; предложенная замена ${proposedClosesGap ? "закрывает пробел и ждёт установки" : "пробел НЕ закрывает"}`

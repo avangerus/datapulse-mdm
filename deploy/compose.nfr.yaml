@@ -65,5 +65,10 @@ services:
 
   web:
     image: datapulse/stewardship-ui:nfr
+    build:
+      args:
+        # Without this the UI would send the browser to port 8081 of this host — where the owner's
+        # live staging identity provider listens — instead of this stack's own.
+        VITE_OIDC_REALM_URL: "http://localhost:${NFR_KEYCLOAK_PORT:-28091}/realms/datapulse"
     ports: !override
       - "127.0.0.1:${NFR_WEB_PORT:-28090}:8080"

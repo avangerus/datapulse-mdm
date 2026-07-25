@@ -108,24 +108,33 @@ async function main() {
     const attribute = Object.keys(detail.body?.payload ?? {})[0];
     const overridesBefore = count("SELECT count(*) FROM mdm_data.manual_override");
 
+    // The contract field is `validUntil` (ISO-8601). An unknown field is dropped silently by the
+    // deserialiser, which is how a previous version of this scenario wrote NULL lifetimes and then
+    // "verified" an activity predicate that no row could ever satisfy.
+    const validUntil = new Date(Date.now() + 300_000).toISOString();
     const results = await Promise.all(Array.from({ length: 6 }, (_, i) =>
       api("POST", `/entities/${targetType}/${entityId}/overrides`, tokens.reviewer, {
-        body: { attributePath: `/${attribute}`, value: `Конкурентное значение ${i}`, reason: "P2-I5 конкурентная stewardship-запись", validForSeconds: 300 },
+        body: { attributePath: `/${attribute}`, value: `Конкурентное значение ${i}`, reason: "P2-I5 конкурентная stewardship-запись", validUntil },
         idempotencyKey: randomUUID(), correlationId: randomUUID(),
       }).catch(() => ({ status: 0 }))));
     const accepted = results.filter((r) => r.status === 202);
     const rejected = results.filter((r) => r.status >= 400);
     const overridesAfter = count("SELECT count(*) FROM mdm_data.manual_override");
-    // "Active" for a manual override means not superseded and not expired — the model has no
-    // release timestamp; supersession is how a newer lock replaces an older one.
+    // "Active" is taken from the product's own read path (JdbcOverrideReadPort): not superseded and
+    // either open-ended or not yet expired. Writing a different predicate here is how a check ends
+    // up matching no row at all and passing for the wrong reason.
     const activeOnAttribute = count(
-      `SELECT count(*) FROM mdm_data.manual_override WHERE master_entity_id='${entityId}' AND attribute_path='/${attribute}' AND superseded_at IS NULL AND valid_until > now()`);
+      `SELECT count(*) FROM mdm_data.manual_override WHERE master_entity_id='${entityId}' AND attribute_path='/${attribute}'`
+      + " AND superseded_at IS NULL AND (valid_until IS NULL OR valid_until > clock_timestamp())");
 
     record(scenario, "every-answer-is-explicit", results.every((r) => r.status === 202 || (r.status >= 400 && r.status < 500)),
       `статусы ${JSON.stringify(results.map((r) => r.status))}`);
     record(scenario, "no-partial-state", overridesAfter - overridesBefore === accepted.length,
       `принято ${accepted.length}, строк прибавилось ${overridesAfter - overridesBefore}, отклонено ${rejected.length}`);
-    record(scenario, "at-most-one-active-lock", activeOnAttribute <= 1, `активных ручных значений на атрибуте: ${activeOnAttribute}`);
+    // Both bounds matter. Upper: two live locks on one attribute would mean a lost update. Lower:
+    // zero live locks after six accepted commands would mean the scenario proved nothing.
+    record(scenario, "exactly-one-active-lock", accepted.length === 0 ? activeOnAttribute === 0 : activeOnAttribute === 1,
+      `принято ${accepted.length} команд, активных ручных значений на атрибуте: ${activeOnAttribute}`);
 
     for (const r of accepted) {
       await api("POST", `/overrides/${r.body.commandId}/release`, tokens.reviewer, {
@@ -210,11 +219,23 @@ async function main() {
   scenarios.push(globalScenario);
   record(globalScenario, "no-new-deadlocks", deadlocksAfter === deadlocksBefore, `pg_stat_database.deadlocks ${deadlocksBefore} -> ${deadlocksAfter}`);
 
-  // The idempotency contract keys on the KEY, not on the argument hash: one key yields one result,
-  // and a replay under the same key never produces a second effect. That is what is asserted here.
-  const receipts = count("SELECT count(*) FROM mdm_delivery.command_receipt");
-  const distinctKeys = count("SELECT count(DISTINCT (tenant_id, idempotency_key)) FROM mdm_delivery.command_receipt");
-  record(globalScenario, "one-result-per-idempotency-key", receipts === distinctKeys, `расписок ${receipts}, различных ключей ${distinctKeys}`);
+  // NOT "one receipt per key": (tenant_id, idempotency_key) is the table's PRIMARY KEY, so that
+  // equality is guaranteed by the schema and could never fail — a tautology dressed as a proof.
+  // The load-bearing invariant is a BUSINESS one: a source record's identity (tenant + system +
+  // type + external id) must exist exactly once no matter how many commands, replays, concurrent
+  // duplicates and recoveries produced it, and one master must never hold two rows of the same
+  // golden version. Both can go red, and together they are what "no duplicate business result"
+  // actually means.
+  const duplicateSourceIdentities = count(
+    "SELECT count(*) FROM (SELECT tenant_id, source_system, source_entity_type, external_id FROM mdm_data.source_record "
+    + "GROUP BY 1,2,3,4 HAVING count(*) > 1) d");
+  record(globalScenario, "no-duplicate-source-identity", duplicateSourceIdentities === 0,
+    `бизнес-идентичностей исходных записей с дублем: ${duplicateSourceIdentities}`);
+  const duplicateGoldenVersions = count(
+    "SELECT count(*) FROM (SELECT tenant_id, master_entity_id, version FROM mdm_data.golden_record_version "
+    + "GROUP BY 1,2,3 HAVING count(*) > 1) d");
+  record(globalScenario, "no-duplicate-golden-version", duplicateGoldenVersions === 0,
+    `дублирующихся версий golden-записи: ${duplicateGoldenVersions}`);
 
   // Equal-argument commands issued under DIFFERENT keys are a legitimate product behaviour: the
   // worker recalculates a golden record both when a source record arrives and when membership

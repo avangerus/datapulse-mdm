@@ -16,7 +16,7 @@
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { BROWSER_BUDGETS, KEYCLOAK_PORT, WEB_PORT } from "./nfr/profile.mjs";
+import { BROWSER_BUDGETS, WEB_PORT } from "./nfr/profile.mjs";
 import { api, loadEnv, passwordToken, psqlValue } from "./nfr/stack.mjs";
 import { writeEvidence } from "./nfr/measure.mjs";
 
@@ -64,20 +64,11 @@ async function main() {
   process.stdout.write(`[browser] корпус: ${publishedModels} опубликованных моделей, ${masters} мастер-записей\n`);
   if (publishedModels < 50) throw new Error("корпус меньше серверной страницы моделей — измерять нечего");
 
-  // The UI derives the identity-provider URL as "<current host>:8081" — a hardcoded port
-  // (frontend/src/platform/auth.ts). On this stack the IdP is on its own port, and on the host the
-  // owner's live staging Keycloak owns 8081, so an unmapped browser would authenticate against the
-  // WRONG identity provider. Chromium's host-resolver rule redirects that one origin to this
-  // stack's IdP: the product is not modified, no other traffic is affected, and the technical
-  // envelope being measured (catalogue cost, DOM size, switching, paging) does not depend on which
-  // IdP issued the token. The hardcoded port itself is reported as a finding.
-  const browser = await chromium.launch({
-    headless: true,
-    args: [`--host-resolver-rules=MAP localhost:8081 127.0.0.1:${KEYCLOAK_PORT}`],
-  });
-  technicalFinding("high",
-    `фронтенд жёстко зашивает порт провайдера идентичности (:8081) вместо конфигурации: UI, поданный на другом порту, уходит авторизовываться к чужому IdP. Измерение выполнено с браузерным перенаправлением этого origin на IdP стенда (:${KEYCLOAK_PORT}); продукт не менялся`,
-    { source: "frontend/src/platform/auth.ts", resolverRule: `MAP localhost:8081 127.0.0.1:${KEYCLOAK_PORT}` });
+  // No browser-level redirection any more: the UI now takes its identity-provider URL from a
+  // build-time setting, and this stack builds with its own. An unmodified browser reaching the
+  // stack's own IdP is what makes the measurement a measurement of the product rather than of a
+  // patched environment.
+  const browser = await chromium.launch({ headless: true });
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const page = await context.newPage();
 
@@ -157,6 +148,8 @@ async function main() {
     const shown = selector?.options ?? 0;
     check("catalogue-complete-in-ui", shown >= publishedModels,
       `в селекторе ${shown} вариантов при ${publishedModels} опубликованных моделях, доменных групп ${selector?.groups ?? 0}`);
+    // PAGE_LIMIT in the loader bounds the walk; a catalogue that hits it is truncated again, just
+    // later. The measurement therefore compares what the UI shows against what the tenant HAS.
     if (shown < publishedModels) {
       technicalFinding("high",
         `селектор показывает ${shown} из ${publishedModels} опубликованных моделей: каталог запрашивается одной страницей без пагинации, хвост каталога недоступен ни в одном селекторе`,
@@ -269,7 +262,12 @@ async function main() {
     await browser.close();
   }
 
-  const passed = checks.filter((c) => c.blocking).every((c) => c.passed);
+  // A high-severity finding blocks here too. Letting one ride along with a green verdict is exactly
+  // the "silently carried Critical/High" the iteration's frozen decisions forbid; the only findings
+  // that may be carried are the ones whose SUBJECT belongs to UAT-1, and those are marked as
+  // non-blocking CHECKS, not as high findings.
+  const blockingFindings = findings.filter((f) => f.severity === "critical" || f.severity === "high");
+  const passed = checks.filter((c) => c.blocking).every((c) => c.passed) && blockingFindings.length === 0;
   const evidence = {
     // The technical envelope is reported separately from the verdict on purpose: a missed technical
     // budget is a measurement handed to UAT-1, not a claim that the interface is or is not usable.

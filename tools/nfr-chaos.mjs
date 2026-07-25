@@ -56,13 +56,14 @@ function opsEnv(extra = {}) {
   });
 }
 
+// Throws rather than returning [] when Prometheus cannot be reached: an unreachable alerting stack
+// must never be indistinguishable from "no alert is firing", which would make every clear-check
+// pass during an outage of the very system under test.
 async function promAlerts() {
-  try {
-    const res = await fetch(`http://localhost:${PROM_PORT}/api/v1/alerts`);
-    if (!res.ok) return [];
-    const json = await res.json();
-    return json.data?.alerts ?? [];
-  } catch { return []; }
+  const res = await fetch(`http://localhost:${PROM_PORT}/api/v1/alerts`);
+  if (!res.ok) throw new Error(`prometheus /api/v1/alerts -> ${res.status}`);
+  const json = await res.json();
+  return json.data?.alerts ?? [];
 }
 
 async function waitAlert(alertName, state, timeoutMs) {
@@ -179,6 +180,10 @@ async function main() {
     const unexpected5xx = Object.entries(statuses).filter(([code]) => Number(code) >= 500 && Number(code) !== 503)
       .reduce((sum, [, n]) => sum + n, 0);
     record(scenario, "saturation-answers-are-503-or-ok", unexpected5xx === 0, `распределение статусов ${JSON.stringify(statuses)}`);
+    // Lower bound: the burst must ACTUALLY saturate. Without it the scenario would pass on a stack
+    // that was never pushed hard enough to exhaust anything, proving nothing about saturation.
+    record(scenario, "saturation-actually-happened", (statuses["503"] ?? 0) > 0 && after > before,
+      `503 в ответах: ${statuses["503"] ?? 0}, счётчик исчерпаний ${before} -> ${after}`);
     record(scenario, "exhaustion-counter-is-truthful",
       (statuses["503"] ?? 0) === 0 ? after === before : after > before,
       `счётчик исчерпаний ${before} -> ${after}, 503 в ответах: ${statuses["503"] ?? 0}`);
@@ -209,8 +214,9 @@ async function main() {
     // The residual: a torn/unavailable database must NOT surface as a business rejection.
     record(scenario, "write-is-service-unavailable-not-422", write.status === 503,
       `status=${write.status}${write.status === 422 ? " — воспроизведён residual P2-I4 №3 (маскировка под 422)" : ""}`);
-    record(scenario, "read-is-service-unavailable-not-422", read.status === 503 || read.status === 0,
-      `status=${read.status}`);
+    // Strict, like the write probe: accepting a transport error (status 0) here would let a crashed
+    // application pass a check about how the application answers.
+    record(scenario, "read-is-service-unavailable-not-422", read.status === 503, `status=${read.status}`);
 
     // The in-container wget writes no body for a non-2xx response, so readiness DOWN is detected by
     // the probe FAILING while liveness still succeeds — which is exactly the operational contract:
@@ -381,12 +387,17 @@ async function main() {
     try { await waitAlert("DataPulseWorkerUnhealthy", "resolved", 300_000); cleared = true; } catch { cleared = false; }
     record(scenario, "alert-clears", cleared, cleared ? "DataPulseWorkerUnhealthy RESOLVED" : "алерт не погас за 300s");
 
-    // Idempotency is keyed on the idempotency KEY: one key, one result. Equal ARGUMENTS under
-    // different keys are the worker legitimately recalculating, and counting those as duplicates
-    // would forbid recalculation altogether.
-    const receipts = Number(psqlValue("SELECT count(*) FROM mdm_delivery.command_receipt", { env }));
-    const distinctKeys = Number(psqlValue("SELECT count(DISTINCT (tenant_id, idempotency_key)) FROM mdm_delivery.command_receipt", { env }));
-    record(scenario, "no-duplicate-business-result", receipts === distinctKeys, `расписок ${receipts}, различных ключей ${distinctKeys}`);
+    // Counting receipts against distinct keys would be a tautology: that pair is the table's
+    // PRIMARY KEY. What a recovered worker must not do is produce a duplicate BUSINESS result —
+    // a second source record for one business identity, or a second row of one golden version.
+    const duplicateIdentities = Number(psqlValue(
+      "SELECT count(*) FROM (SELECT tenant_id, source_system, source_entity_type, external_id FROM mdm_data.source_record "
+      + "GROUP BY 1,2,3,4 HAVING count(*) > 1) d", { env }));
+    const duplicateGolden = Number(psqlValue(
+      "SELECT count(*) FROM (SELECT tenant_id, master_entity_id, version FROM mdm_data.golden_record_version "
+      + "GROUP BY 1,2,3 HAVING count(*) > 1) d", { env }));
+    record(scenario, "no-duplicate-business-result", duplicateIdentities === 0 && duplicateGolden === 0,
+      `дублей бизнес-идентичности: ${duplicateIdentities}, дублей версий golden: ${duplicateGolden}`);
     const inv = invariantsClean();
     record(scenario, "invariants-intact", inv.ok, inv.ok ? "verify-invariants чист" : inv.detail);
   }
