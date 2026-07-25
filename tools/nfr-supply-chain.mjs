@@ -204,6 +204,25 @@ function classifySeverity(advisory) {
   return "UNCLASSIFIED";
 }
 
+// Bounded retry around the advisory service. A transient blip must not be reported as an
+// unclassified advisory (that would make the gate flaky against a third party), and a persistent
+// failure must still be reported as exactly that — so the retries are few, and exhausting them is
+// a failure rather than a shrug.
+async function fetchWithRetry(url, options = {}, attempts = 3) {
+  let last;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      const res = await fetch(url, options);
+      if (res.ok) return res;
+      last = new Error(`HTTP ${res.status}`);
+    } catch (error) {
+      last = error;
+    }
+    if (attempt < attempts) await new Promise((resolve) => setTimeout(resolve, 1000 * attempt));
+  }
+  throw last ?? new Error("request failed");
+}
+
 async function osvQuery(components) {
   if (OFFLINE) {
     check("java-vulnerabilities", false, "offline-режим: база уязвимостей не опрашивалась — не считается чистым результатом");
@@ -220,12 +239,11 @@ async function osvQuery(components) {
   try {
     batches = [];
     for (let i = 0; i < queries.length; i += 100) {
-      const res = await fetch("https://api.osv.dev/v1/querybatch", {
+      const res = await fetchWithRetry("https://api.osv.dev/v1/querybatch", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ queries: queries.slice(i, i + 100) }),
       });
-      if (!res.ok) throw new Error(`OSV returned ${res.status}`);
       const json = await res.json();
       batches.push(...(json.results ?? []));
     }
@@ -251,8 +269,7 @@ async function osvQuery(components) {
     for (const id of hit.ids) {
       const component = `${hit.component.group}:${hit.component.name}:${hit.component.version}`;
       try {
-        const res = await fetch(`https://api.osv.dev/v1/vulns/${id}`);
-        if (!res.ok) { unreadable.push({ id, component, reason: `HTTP ${res.status}` }); continue; }
+        const res = await fetchWithRetry(`https://api.osv.dev/v1/vulns/${id}`);
         const v = await res.json();
         detailed.push({
           id,
