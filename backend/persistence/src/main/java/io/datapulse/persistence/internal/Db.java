@@ -25,6 +25,7 @@ public final class Db implements AutoCloseable {
     private final ArrayBlockingQueue<Connection> pool;
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final AtomicLong exhaustedTimeouts = new AtomicLong();
+    private final java.util.concurrent.atomic.AtomicInteger vacancies = new java.util.concurrent.atomic.AtomicInteger();
 
     @FunctionalInterface
     public interface SqlWork<T> {
@@ -110,8 +111,23 @@ public final class Db implements AutoCloseable {
         return DriverManager.getConnection(url, properties);
     }
 
+    // P2-I5: the pool must SURVIVE a database interruption, not shrink through it.
+    //
+    // The queue holds live connections, so a connection that is discarded and cannot be replaced
+    // takes its slot with it. Every failure path used to do exactly that: a connection found dead
+    // after an outage was closed, the replacement open() threw while the database was still down,
+    // and the slot was gone for good. A four-connection worker pool therefore died permanently
+    // after four such failures — the certification observed the pipeline reporting
+    // "Timed out waiting for a database connection" forever, long after the database was healthy
+    // again, with only an application restart able to recover it.
+    //
+    // `vacancies` records slots whose connection was discarded but not yet replaced. A later borrow
+    // refills them first, so the pool heals by itself once the database comes back, and capacity is
+    // never silently lost. A vacancy is only consumed when a replacement is actually established.
     private Connection borrow() {
         if (closed.get()) throw new PersistenceException("Connection pool is closed", "", null);
+        var healed = fillVacancy();
+        if (healed != null) return healed;
         try {
             var connection = pool.poll(BORROW_TIMEOUT_SECONDS, TimeUnit.SECONDS);
             if (connection == null) {
@@ -120,16 +136,52 @@ public final class Db implements AutoCloseable {
                 exhaustedTimeouts.incrementAndGet();
                 throw new PoolExhaustedException(name);
             }
-            if (!connection.isValid(VALIDATION_TIMEOUT_SECONDS)) {
+            if (!isUsable(connection)) {
                 closeQuietly(connection);
-                return open();
+                return replace();
             }
             return connection;
         } catch (InterruptedException exception) {
             Thread.currentThread().interrupt();
             throw new PersistenceException("Interrupted while waiting for a connection", "", exception);
+        }
+    }
+
+    // Replaces the connection whose slot the caller currently owns. On failure the slot is recorded
+    // as a vacancy — so the capacity is remembered — and the failure is reported as a database
+    // problem, which the web layer answers with 503 rather than a business rejection.
+    private Connection replace() {
+        try {
+            return open();
         } catch (SQLException exception) {
+            vacancies.incrementAndGet();
             throw wrap("Cannot open a database connection", exception);
+        }
+    }
+
+    // Refills one previously lost slot, if any. Returns null when there is nothing to heal; when the
+    // database is still unreachable the vacancy is put back and the caller falls through to the
+    // normal (possibly saturated) path rather than failing outright — a healthy remaining
+    // connection must still be usable while the pool is partially degraded.
+    private Connection fillVacancy() {
+        while (true) {
+            var current = vacancies.get();
+            if (current <= 0) return null;
+            if (!vacancies.compareAndSet(current, current - 1)) continue;
+            try {
+                return open();
+            } catch (SQLException exception) {
+                vacancies.incrementAndGet();
+                return null;
+            }
+        }
+    }
+
+    private static boolean isUsable(Connection connection) {
+        try {
+            return connection.isValid(VALIDATION_TIMEOUT_SECONDS);
+        } catch (SQLException exception) {
+            return false;
         }
     }
 
@@ -140,10 +192,18 @@ public final class Db implements AutoCloseable {
                 connection.setAutoCommit(true);
             }
         } catch (SQLException exception) {
+            // The connection is unusable and is being discarded: remember its slot, otherwise the
+            // pool shrinks by one every time a transaction is interrupted by an outage.
+            closeQuietly(connection);
+            vacancies.incrementAndGet();
+            return;
+        }
+        if (closed.get()) {
             closeQuietly(connection);
             return;
         }
-        if (closed.get() || !pool.offer(connection)) {
+        if (!pool.offer(connection)) {
+            // The queue is full, so capacity is not lost — this connection is simply surplus.
             closeQuietly(connection);
         }
     }
@@ -168,8 +228,17 @@ public final class Db implements AutoCloseable {
         return new PersistenceException(message + ": " + exception.getMessage(), exception.getSQLState(), exception);
     }
 
+    // `available` counts connections ready to hand out. Slots awaiting a replacement are not
+    // available, and they are not capacity that has been lost either — the pool refills them on the
+    // next borrow once the database is reachable.
     public PoolStats stats() {
         return new PoolStats(name, capacity, pool.size(), exhaustedTimeouts.get());
+    }
+
+    // Visible for the certification/regression proof that a pool degraded by an outage really does
+    // heal instead of shrinking permanently.
+    public int vacantSlots() {
+        return vacancies.get();
     }
 
     // Dependency probe: opens a FRESH connection outside the pool and runs SELECT 1, so a
