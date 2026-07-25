@@ -34,6 +34,13 @@ public class ProblemDetailsHandler {
 
     @ExceptionHandler(PersistenceException.class)
     ProblemDetail persistence(PersistenceException exception) {
+        // P2-I5 (closes the P2-I4 residual): a torn or unavailable database connection must answer
+        // 503, exactly like a saturated pool does — never the business-shaped 422 that told an
+        // operator to look for a data problem while the database was down.
+        if (exception.isUnavailable()) {
+            return problem(HttpStatus.SERVICE_UNAVAILABLE, "Service temporarily unavailable",
+                    "The database is not reachable; please retry shortly");
+        }
         if (exception.isConflict()) {
             return problem(HttpStatus.CONFLICT, "Conflicting change", exception.getMessage());
         }
