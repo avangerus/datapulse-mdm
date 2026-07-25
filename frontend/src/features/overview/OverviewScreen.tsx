@@ -2,7 +2,8 @@ import type { Route } from "../../platform/router";
 import { navigate } from "../../platform/router";
 import { invoke } from "../../platform/http";
 import { canConfigureSources, readContext } from "../../platform/session";
-import type { ChangeRequestPage, MatchCasePage, ModelPage } from "../../shared/api-types";
+import type { ChangeRequestPage, MatchCasePage } from "../../shared/api-types";
+import { loadCatalogue } from "../../shared/use-models";
 import { useApiQuery } from "../../shared/use-api";
 import type { QueryState } from "../../shared/use-api";
 import { Panel } from "../../shared/ui/primitives";
@@ -11,13 +12,20 @@ import { formatDateTime, formatScore, humanActor } from "../../shared/format";
 
 export type OverviewScreenProps = Readonly<{ route: Route }>;
 
-function count(state: QueryState<{ items: readonly unknown[] }>): string {
-  return state.kind === "ready" ? String(state.data.items.length) : "…";
+// A page is not a total. These tiles used to print the length of ONE page, so on a large tenant the
+// first thing a steward saw was a number that was simply wrong (50 duplicates where 549 were open)
+// and that got wronger as the corpus grew. When the server says another page follows, the count is
+// shown as "50+" — honest about being a lower bound instead of quietly claiming to be the total.
+// What such a tile should ultimately show is a product decision for UAT-1; being wrong is not.
+function count(state: QueryState<{ items: readonly unknown[]; nextPageToken?: string }>): string {
+  if (state.kind !== "ready") return "…";
+  const shown = state.data.items.length;
+  return state.data.nextPageToken === undefined ? String(shown) : `${shown}+`;
 }
 
 export function OverviewScreen(_props: OverviewScreenProps) {
   const catalog = useModelCatalog();
-  const modelsQuery = useApiQuery(() => invoke<ModelPage>("listModels", readContext(), {}), []);
+  const modelsQuery = useApiQuery(() => loadCatalogue(), []);
   const duplicatesQuery = useApiQuery(
     () => invoke<MatchCasePage>("listMatchCases", readContext(), { query: { status: "open", pageSize: 50 } }),
     [],

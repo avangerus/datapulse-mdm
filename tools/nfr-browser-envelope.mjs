@@ -160,6 +160,35 @@ async function main() {
     measurements.domNodesAfterCatalogue = domAfterCatalogue;
     check("dom-after-catalogue", domAfterCatalogue <= BROWSER_BUDGETS.maxDomNodes, `${domAfterCatalogue} узлов при бюджете ${BROWSER_BUDGETS.maxDomNodes}`);
 
+    // ---- presentation must hold for a type OUTSIDE the first catalogue page -------------------
+    // The selector being complete says nothing about the screen: a second catalogue reader used to
+    // fetch only the first page, so a type beyond it rendered with raw codes and English attribute
+    // names while the selector beside it showed the type correctly.
+    // The type is chosen deterministically: it sits BEYOND the server's first catalogue page (the
+    // region that used to be invisible to the presentation reader) and has the most records there,
+    // so the assertion is about a screen a steward would really open.
+    const tailType = psqlValue(
+      `WITH published AS (SELECT DISTINCT model_id, definition->>'entityType' AS entity_type
+                            FROM mdm_control.model_version WHERE status='published')
+       SELECT p.entity_type FROM (SELECT model_id, entity_type, row_number() OVER (ORDER BY model_id) rn FROM published) p
+         JOIN mdm_data.master_entity m ON m.entity_type = p.entity_type
+        WHERE p.rn > 50 GROUP BY p.entity_type ORDER BY count(m.id) DESC LIMIT 1`,
+      { env },
+    );
+    if (tailType) {
+      await page.locator(".dp-filters select").first().selectOption(tailType).catch(() => {});
+      await page.waitForLoadState("networkidle");
+      await page.locator("table tbody tr").first().waitFor({ timeout: 30000 }).catch(() => {});
+      const heading = await page.locator("h1").first().innerText().catch(() => "");
+      const columns = await page.locator("table thead th").allInnerTexts().catch(() => []);
+      measurements.tailTypePresentation = { entityType: tailType, heading, columns };
+      check("presentation-holds-beyond-first-catalogue-page",
+        heading.trim() !== "" && heading.trim() !== tailType && columns.length > 4,
+        `тип «${tailType}»: заголовок «${heading.trim()}», колонок ${columns.length}`);
+    } else {
+      check("presentation-holds-beyond-first-catalogue-page", false, "не удалось выбрать тип за пределами первой страницы каталога");
+    }
+
     // ---- switching domain / entity type ------------------------------------------------------
     const options = await page.evaluate(() => Array.from(document.querySelectorAll(".dp-filters select option")).map((o) => o.value).filter(Boolean));
     const switchSamples = [];
@@ -218,6 +247,15 @@ async function main() {
     }
     const domAfterPaging = await domNodes(page);
     const rowsAfterPaging = await page.locator("table tbody tr").count();
+    // Growing row COUNT is not the same as growing CONTENT: an independent review found each press
+    // re-appending the previous page, so by the fourth press 44% of the visible rows were repeats
+    // of rows already on screen — invisible to a check that only counts rows.
+    const rowIdentity = await page.evaluate(() =>
+      Array.from(document.querySelectorAll("table tbody tr")).map((row) => row.textContent?.trim() ?? ""));
+    const uniqueRows = new Set(rowIdentity).size;
+    measurements.paging = { ...measurements.paging, rowsRendered: rowIdentity.length, uniqueRows };
+    check("paging-has-no-duplicate-rows", uniqueRows === rowIdentity.length,
+      `${rowIdentity.length} строк, из них уникальных ${uniqueRows}`);
     measurements.paging = { pagesLoaded, domBeforePaging, domAfterPaging, rowsBeforePaging, rowsAfterPaging };
     check("paging-actually-exercised", pagesLoaded > 0 && rowsAfterPaging > rowsBeforePaging,
       `догрузок ${pagesLoaded}, строк ${rowsBeforePaging} -> ${rowsAfterPaging}`);

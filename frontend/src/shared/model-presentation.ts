@@ -2,7 +2,7 @@ import { invoke } from "../platform/http";
 import { readContext } from "../platform/session";
 import type { ModelPage, ModelSummary, PublishedAttribute, PublishedModel } from "./api-types";
 import { useApiQuery } from "./use-api";
-import { useModels } from "./use-models";
+import { loadCatalogue, useModels } from "./use-models";
 
 // The published entity model is the single source of human-readable presentation semantics
 // (S1 contract): domain/singular/plural labels, the title attribute, the ordered list projection
@@ -122,9 +122,14 @@ const EMPTY_PRESENTATION_BASE = {
 };
 
 export function useEntityPresentation(entityType: string): EntityPresentation {
+  // Resolved through the shared catalogue loader, which walks every page. Asking the API directly
+  // here returned only the FIRST page: on a 72-model tenant, 22 types fell outside it and this hook
+  // silently produced the generic fallback — raw entity codes as headings, English attribute names
+  // and no business columns — for a third of all master records, while the type selector next to it
+  // showed them correctly. Two catalogue readers must not disagree about what the tenant has.
   const { state } = useApiQuery(async () => {
     if (entityType === "") return null;
-    const page = await invoke<ModelPage>("listModels", readContext(), {});
+    const page = await loadCatalogue();
     const summary = findByType(page.items, entityType);
     if (summary === undefined) return null;
     return invoke<PublishedModel>("getModel", readContext(), { params: { modelId: summary.modelId } });
