@@ -70,5 +70,8 @@ services:
         # Without this the UI would send the browser to port 8081 of this host — where the owner's
         # live staging identity provider listens — instead of this stack's own.
         VITE_OIDC_REALM_URL: "http://localhost:${NFR_KEYCLOAK_PORT:-28091}/realms/datapulse"
+        # …and without this the browser would be sent to that IdP by the app but forbidden to reach
+        # it by the page's own Content-Security-Policy, which fails AFTER a successful login.
+        OIDC_CONNECT_SRC: "http://localhost:${NFR_KEYCLOAK_PORT:-28091} http://127.0.0.1:${NFR_KEYCLOAK_PORT:-28091}"
     ports: !override
       - "127.0.0.1:${NFR_WEB_PORT:-28090}:8080"

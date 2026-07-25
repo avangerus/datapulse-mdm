@@ -1,0 +1,28 @@
+server {
+  listen 8080;
+  server_name _;
+  server_tokens off;
+
+  # The identity-provider origin the browser is allowed to reach is a DEPLOYMENT fact, exactly like
+  # the URL the UI is built with. It used to be hardcoded to port 8081 here, so a deployment whose
+  # IdP lives anywhere else had its token exchange blocked by its own Content-Security-Policy —
+  # after a successful login, with only a console message to show for it. ${OIDC_CONNECT_SRC} is
+  # substituted at container start and defaults to the historical value, so existing deployments are
+  # unchanged.
+  add_header Content-Security-Policy "default-src 'self'; connect-src 'self' ${OIDC_CONNECT_SRC}; frame-ancestors 'none'; object-src 'none'; base-uri 'none'" always;
+  add_header X-Content-Type-Options "nosniff" always;
+  add_header Referrer-Policy "no-referrer" always;
+  add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;
+
+  location /api/ {
+    proxy_pass http://application:8080;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Request-Id $request_id;
+  }
+
+  location / {
+    root /usr/share/nginx/html;
+    try_files $uri $uri/ /index.html;
+  }
+}
