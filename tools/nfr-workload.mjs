@@ -258,7 +258,9 @@ function makeClients({ tokens, models, largeTypes, delivery, recorder, deadline,
             const set = await measured("writeCommand", () => api("POST", `/entities/${type}/${target.entityId}/overrides`, tokens.reviewer, {
               body: {
                 attributePath: `/${attribute}`, value: `Ручное значение ${i}-${n}`,
-                reason: "P2-I5 нагрузочная stewardship-операция", validForSeconds: 600,
+                // `validUntil` is the contract field; an unknown one is silently dropped and the
+                // override would be written without any lifetime at all.
+                reason: "P2-I5 нагрузочная stewardship-операция", validUntil: new Date(Date.now() + 600_000).toISOString(),
               },
               idempotencyKey: randomUUID(), correlationId: randomUUID(),
             }));
@@ -417,7 +419,12 @@ async function main() {
 
   // Reconciliation: the workload's own accounting must be consistent with the database. A run that
   // reports thousands of accepted commands while the database moved by a handful is not a load test.
+  // A mixed-workload run that produced no writes has not exercised the journey it claims to
+  // certify, however good its read latencies look.
   const expectedRecords = counters.ingestAccepted + counters.bulkAccepted;
+  if (expectedRecords === 0) findings.push({ kind: "no-writes", detail: "измеряемая фаза не приняла ни одной записи — сквозной journey не выполнялся" });
+  if (counters.stewardCommands === 0) findings.push({ kind: "no-steward-commands", detail: "измеряемая фаза не выполнила ни одной stewardship-команды" });
+  if (counters.deliveryCycles === 0) findings.push({ kind: "no-delivery-cycles", detail: "измеряемая фаза не завершила ни одного цикла доставки" });
   const reconciliation = {
     claimedRecords: expectedRecords,
     observedSourceRecordVersionDelta: delta.sourceRecordVersions,

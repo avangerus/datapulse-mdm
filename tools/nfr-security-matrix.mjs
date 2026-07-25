@@ -190,7 +190,7 @@ async function main() {
   // makes this a scope-separation result rather than a blanket denial.
   const readerCanRead = await api("GET", `/entities/${targetType}?pageSize=1`, tokens.readOnly);
   r = await api("POST", `/entities/${targetType}/${realEntityId}/overrides`, tokens.readOnly, {
-    body: { attributePath: "/legalName", value: "x", reason: "неавторизованная попытка", validForSeconds: 60 },
+    body: { attributePath: "/legalName", value: "x", reason: "неавторизованная попытка", validUntil: new Date(Date.now() + 60_000).toISOString() },
     idempotencyKey: randomUUID(), correlationId: randomUUID(),
   });
   record("authz.reader-cannot-steward", "authz", "идентичность только с mdm:read читает, но не выполняет stewardship-команду",
@@ -257,9 +257,14 @@ async function main() {
   record("dbrole.worker-cannot-grant", "dbrole", "app_worker не выдаёт роли",
     workerRuntimeFn.status !== 0 && /permission denied/i.test(workerRuntimeFn.err), `err=${workerRuntimeFn.err.split("\n")[0]?.slice(0, 90)}`);
 
-  const crossAuth = dbAs("app_worker", "SELECT 1;");
-  record("dbrole.distinct-secrets", "dbrole", "у app_worker собственный секрет (вход возможен только своим)",
-    crossAuth.status === 0, `status=${crossAuth.status}`);
+  // Both directions, otherwise "the worker can log in with its own password" would stay green even
+  // if every role shared one password. The cross attempt uses app_runtime's credential explicitly.
+  const ownAuth = dbAs("app_worker", "SELECT 1;");
+  const crossAuth = compose(env, ["exec", "-T", "-e", `PGPASSWORD=${env.APP_DB_PASSWORD}`,
+    "database", "psql", "-tAX", "-h", "127.0.0.1", "-U", "app_worker", "-d", "datapulse", "-c", "SELECT 1;"], { capture: true });
+  record("dbrole.distinct-secrets", "dbrole", "app_worker входит своим секретом и НЕ входит секретом app_runtime",
+    ownAuth.status === 0 && crossAuth.status !== 0,
+    `свой=${ownAuth.status} чужой=${crossAuth.status} ${(crossAuth.stderr ?? "").split("\n")[0]?.slice(0, 70)}`);
 
   // --- G. Input, parser and resource limits ----------------------------------------------------
   const tooMany = Array.from({ length: 501 }, (_, i) => {
@@ -333,8 +338,17 @@ async function main() {
   const changed = diff(before, after);
   // The corpus pipeline may still be settling in the background; only tables a NEGATIVE could have
   // written are load-bearing here, and they must be untouched.
+  // The guarded set now also covers delivery snapshots — the table the cross-consumer build attempt
+  // targets. Leaving it out was blind exactly where a side effect was most likely; snapshots are
+  // only ever created by a consumer request, so guarding them is deterministic.
+  //
+  // Command receipts stay OUT of this aggregate on purpose: the background worker legitimately
+  // writes them on its own schedule (override expiry, retention sweeps), so a global delta would be
+  // flaky rather than meaningful. The authority-before-idempotency probe already asserts the exact
+  // thing that matters — that the DENIED command's own key left no receipt.
   const guarded = ["sourceRecords", "sourceRecordVersions", "ingestionBatches", "rejections", "changeRequests",
-    "manualOverrides", "lifecycleApprovals", "deliveryConsumers", "deliverySubscriptions", "deliveryAcks", "roleBindings"];
+    "manualOverrides", "lifecycleApprovals", "deliveryConsumers", "deliverySubscriptions", "deliverySnapshots",
+    "deliveryAcks", "roleBindings"];
   const guardedChanges = Object.fromEntries(Object.entries(changed).filter(([k]) => guarded.includes(k)));
   record("effects.zero-side-effects", "effects", "ни одна отрицательная проба ничего не записала",
     Object.keys(guardedChanges).length === 0, JSON.stringify(guardedChanges));

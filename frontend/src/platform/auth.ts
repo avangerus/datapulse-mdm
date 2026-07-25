@@ -2,7 +2,15 @@ import { accessToken, clearAccessToken, clearIdToken, idToken, setAccessToken, s
 import { exchangeAuthorizationCode } from "./http";
 
 const CLIENT_ID = "datapulse-staging";
-const REALM_URL = `${window.location.protocol}//${window.location.hostname}:8081/realms/datapulse`;
+// P2-I5: the identity-provider URL is a DEPLOYMENT fact, not a constant. It used to be hardcoded to
+// port 8081 of whatever host served the UI, so the same build served on any other port sent users
+// to authenticate against whatever happened to be listening on 8081 there — the wrong identity
+// provider, silently. It is now a build-time setting whose default is the historical value, so
+// existing deployments are unchanged and a differently-ported one can state its own.
+const CONFIGURED_REALM_URL = String(import.meta.env["VITE_OIDC_REALM_URL"] ?? "").trim();
+const REALM_URL = CONFIGURED_REALM_URL !== ""
+  ? CONFIGURED_REALM_URL.replace(/\/+$/u, "")
+  : `${window.location.protocol}//${window.location.hostname}:8081/realms/datapulse`;
 const CALLBACK_URL = `${window.location.origin}/`;
 const VERIFIER_KEY = "datapulse.oidc.verifier";
 const STATE_KEY = "datapulse.oidc.state";
