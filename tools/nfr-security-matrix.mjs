@@ -83,9 +83,16 @@ function mintForeignToken(claims) {
   return `${header}.${payload}.${signer.sign(privateKey).toString("base64url")}`;
 }
 
-function dbAs(role, sql) {
-  const r = compose(env, ["exec", "-T", "-e", `PGPASSWORD=${env[role === "app_worker" ? "APP_WORKER_DB_PASSWORD" : role === "app_admin" ? "APP_ADMIN_DB_PASSWORD" : "APP_DB_PASSWORD"]}`,
-    "database", "psql", "-tAX", "-h", "127.0.0.1", "-U", role, "-d", "datapulse", "-c", sql], { capture: true });
+// Connects over the SERVICE HOSTNAME, not loopback. The official image's pg_hba trusts
+// 127.0.0.1/32 unconditionally, so a loopback connection proves nothing about credentials; the
+// application reaches the database by service name, where scram-sha-256 actually applies.
+const DB_HOST = "database";
+
+function dbAs(role, sql, { credentialVar = null } = {}) {
+  const variable = credentialVar
+    ?? (role === "app_worker" ? "APP_WORKER_DB_PASSWORD" : role === "app_admin" ? "APP_ADMIN_DB_PASSWORD" : "APP_DB_PASSWORD");
+  const r = compose(env, ["exec", "-T", "-e", `PGPASSWORD=${env[variable]}`,
+    "database", "psql", "-tAX", "-h", DB_HOST, "-U", role, "-d", "datapulse", "-c", sql], { capture: true });
   return { status: r.status, out: (r.stdout ?? "").trim(), err: (r.stderr ?? "").trim() };
 }
 
@@ -260,11 +267,10 @@ async function main() {
   // Both directions, otherwise "the worker can log in with its own password" would stay green even
   // if every role shared one password. The cross attempt uses app_runtime's credential explicitly.
   const ownAuth = dbAs("app_worker", "SELECT 1;");
-  const crossAuth = compose(env, ["exec", "-T", "-e", `PGPASSWORD=${env.APP_DB_PASSWORD}`,
-    "database", "psql", "-tAX", "-h", "127.0.0.1", "-U", "app_worker", "-d", "datapulse", "-c", "SELECT 1;"], { capture: true });
+  const crossAuth = dbAs("app_worker", "SELECT 1;", { credentialVar: "APP_DB_PASSWORD" });
   record("dbrole.distinct-secrets", "dbrole", "app_worker входит своим секретом и НЕ входит секретом app_runtime",
     ownAuth.status === 0 && crossAuth.status !== 0,
-    `свой=${ownAuth.status} чужой=${crossAuth.status} ${(crossAuth.stderr ?? "").split("\n")[0]?.slice(0, 70)}`);
+    `свой=${ownAuth.status} чужой=${crossAuth.status} ${crossAuth.err.split("\n").find((l) => l.includes("FATAL"))?.slice(0, 70) ?? ""}`);
 
   // --- G. Input, parser and resource limits ----------------------------------------------------
   const tooMany = Array.from({ length: 501 }, (_, i) => {
