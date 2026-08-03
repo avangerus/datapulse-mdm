@@ -9,8 +9,9 @@
 **Актуальный checkpoint: 2026-08-03.** Поверх исторического P2-I5 baseline подготовлен
 кандидат hardening для pipeline quarantine/redrive: миграции V0040–V0042, generation-aware
 claim/ACK fence, bounded business reference, операторский экран карантина и proposed
-delivery gate. Proposed bundle установлен через owner-authorized transaction и зафиксирован
-в active trust root (`26d7487`). Статус этого checkpoint — **READY FOR OWNER ACCEPTANCE**, не
+delivery gate. Финальный fail-closed npm gate из proposed bundle установлен через
+owner-authorized transaction и зафиксирован в active trust root (`40ff452`). Статус этого
+checkpoint — **READY FOR OWNER ACCEPTANCE**, не
 ACCEPT/DONE и не релиз 1.0: canonical full-gate дошёл до backend `BUILD SUCCESSFUL`, но frontend
 остановился на недоступном official npm audit endpoint; живой staging/browser и свежий NFR gate
 не завершены.
@@ -3295,8 +3296,8 @@ matching/golden. Это новый архитектурный класс, обн
   остановить старый application/worker до V0040–V0042 и запрещает mixed-version redrive.
 - На текущих байтах disposable proposed V0040 oracle повторён: **39/39 PASS**. После owner-authorized
   install active `tools/quality-gate.mjs`: **28/28 PASS** (post-install structural gate).
-  Proposed verifier подтвердил **13/13 SHA** на clean reviewed HEAD `1c18ffa`; active install
-  зафиксирован commit `26d7487`. Canonical full-gate: backend `BUILD SUCCESSFUL`; frontend
+  Proposed verifier подтвердил **13/13 SHA** на clean reviewed HEAD `c0ba759`; active install
+  зафиксирован commit `40ff452`. Canonical full-gate: backend `BUILD SUCCESSFUL`; frontend
   `npm ci`/typecheck/build диагностически прошли через mirror, но официальный `npm audit` endpoint
   не ответил после пяти retry и поэтому canonical acceptance token не выдан.
   `node --check`, OpenAPI/checksum JSON, `render-contracts.mjs` и `git diff --check` — PASS.
