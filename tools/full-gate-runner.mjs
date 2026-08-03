@@ -655,7 +655,7 @@ function stageFrontend() {
     "-w", "/workspace",
     `node:${versions.node}-alpine${versions.alpine}`,
     "sh", "-lc",
-    "npm ci --ignore-scripts && npm audit --audit-level=high && npm run gate",
+    "npm ci --ignore-scripts --registry=https://registry.npmjs.org --fetch-retries=5 --fetch-retry-factor=2 --fetch-retry-mintimeout=1000 --fetch-retry-maxtimeout=60000 && npm audit --audit-level=high && npm run gate",
   ]);
 }
 
