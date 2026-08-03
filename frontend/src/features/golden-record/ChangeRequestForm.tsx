@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { invoke } from "../../platform/http";
 import { mutationContext } from "../../platform/session";
-import type { AcceptedCommand, ChangeOperation } from "../../shared/api-types";
+import type { AcceptedCommand, ChangeOperation, PublishedAttribute } from "../../shared/api-types";
 import { useApiMutation } from "../../shared/use-api";
 import { Field, MutationStatus, Panel, ReasonField } from "../../shared/ui/primitives";
 import { SchemaField, inferFieldType } from "../../shared/ui/SchemaField";
@@ -13,6 +13,7 @@ export type ChangeRequestFormProps = Readonly<{
   payload: Record<string, unknown>;
   /** Model-driven attribute label (S1 presentation contract), passed by the owning screen. */
   attributeLabel: (pathOrName: string) => string;
+  attributeType: (pathOrName: string) => PublishedAttribute["type"] | undefined;
   onCreated: () => void;
 }>;
 
@@ -22,6 +23,10 @@ let nextRowId = 1;
 
 function createRow(attribute: string): EditRow {
   return { id: nextRowId++, attribute, newValue: "" };
+}
+
+function isStructured(type: PublishedAttribute["type"] | undefined): boolean {
+  return type === "object" || type === "collection" || type === "reference";
 }
 
 // Human-readable change form: the steward picks an attribute, sees its current value and types the
@@ -37,6 +42,7 @@ export function ChangeRequestForm(props: ChangeRequestFormProps) {
   function buildChanges(): readonly ChangeOperation[] {
     return rows
       .filter((row) => row.attribute.trim() !== "" && row.newValue.trim() !== "")
+      .filter((row) => !isStructured(props.attributeType(row.attribute)))
       .map((row): ChangeOperation => {
         const op = Object.prototype.hasOwnProperty.call(props.payload, row.attribute) ? "replace" : "add";
         return { op, path: `/${row.attribute}`, value: row.newValue };
@@ -84,10 +90,12 @@ export function ChangeRequestForm(props: ChangeRequestFormProps) {
       ) : (
         rows.map((row) => {
           const current = props.payload[row.attribute];
+          const type = props.attributeType(row.attribute);
+          const structured = isStructured(type);
           return (
             <div key={row.id} className="dp-filters" style={{ alignItems: "flex-end" }}>
               <Field label="Что меняем">
-                <select value={row.attribute} onChange={(event) => updateRow(row.id, { attribute: event.target.value })}>
+                <select value={row.attribute} onChange={(event) => updateRow(row.id, { attribute: event.target.value, newValue: "" })}>
                   {attributes.map((attribute) => (
                     <option key={attribute} value={attribute}>
                       {props.attributeLabel(attribute)}
@@ -96,15 +104,19 @@ export function ChangeRequestForm(props: ChangeRequestFormProps) {
                 </select>
               </Field>
               <Field label="Текущее значение">
-                <input value={formatValue(current)} readOnly aria-readonly="true" />
+                <input value={formatValue(current, type)} readOnly aria-readonly="true" />
               </Field>
               <Field label="Новое значение *">
-                <SchemaField
-                  type={inferFieldType(current)}
-                  value={row.newValue}
-                  ariaLabel={`Новое значение для «${props.attributeLabel(row.attribute)}»`}
-                  onChange={(value) => updateRow(row.id, { newValue: value })}
-                />
+                {structured ? (
+                  <p className="dp-field-hint">Составное значение пока нельзя изменить в этой форме. Редактор будет добавлен после 1.0.</p>
+                ) : (
+                  <SchemaField
+                    type={inferFieldType(current)}
+                    value={row.newValue}
+                    ariaLabel={`Новое значение для «${props.attributeLabel(row.attribute)}»`}
+                    onChange={(value) => updateRow(row.id, { newValue: value })}
+                  />
+                )}
               </Field>
               <button
                 type="button"
@@ -132,10 +144,7 @@ export function ChangeRequestForm(props: ChangeRequestFormProps) {
 
       <details className="dp-tech">
         <summary>Технический режим (JSON Patch)</summary>
-        <p className="dp-field-hint">Так изменение уходит в API. Редактировать вручную не нужно.</p>
-        <pre style={{ overflowX: "auto", background: "var(--dp-bg)", padding: 8, borderRadius: 6 }}>
-          {JSON.stringify(changes, null, 2)}
-        </pre>
+        <p className="dp-field-hint">Так изменение уходит в API. Редактировать вручную не нужно; структурированные значения в заявку не включаются.</p>
       </details>
 
       <div className="dp-actions">

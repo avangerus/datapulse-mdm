@@ -1,6 +1,6 @@
 import { invoke } from "../platform/http";
 import { readContext } from "../platform/session";
-import type { ModelPage, ModelSummary, PublishedAttribute, PublishedModel } from "./api-types";
+import type { ModelSummary, PublishedAttribute, PublishedModel } from "./api-types";
 import { useApiQuery } from "./use-api";
 import { loadCatalogue, useModels } from "./use-models";
 
@@ -103,6 +103,8 @@ export type EntityPresentation = Readonly<{
   listColumns: readonly ListColumn[];
   /** Model label of an attribute name or JSON-pointer path, humanised fallback. */
   attributeLabel: (pathOrName: string) => string;
+  /** Published-model attribute type; undefined is an honest fallback for unknown attributes/models. */
+  attributeType: (pathOrName: string) => PublishedAttribute["type"] | undefined;
   /** Human names of the searchable attributes (search hint); empty for legacy models. */
   searchAttributeLabels: readonly string[];
 }>;
@@ -112,6 +114,11 @@ function attributeLabelFrom(attributes: readonly PublishedAttribute[], pathOrNam
   const declared = attributes.find((attribute) => attribute.name === name);
   const label = declared?.label;
   return label !== undefined && label.trim() !== "" ? label : humanizeAttribute(name);
+}
+
+function attributeTypeFrom(attributes: readonly PublishedAttribute[], pathOrName: string): PublishedAttribute["type"] | undefined {
+  const name = pathOrName.startsWith("/") ? pathOrName.slice(1) : pathOrName;
+  return attributes.find((attribute) => attribute.name === name)?.type;
 }
 
 const EMPTY_PRESENTATION_BASE = {
@@ -142,6 +149,7 @@ export function useEntityPresentation(entityType: string): EntityPresentation {
       plural: entityType,
       domainLabel: undefined,
       attributeLabel: humanizeAttribute,
+      attributeType: () => undefined,
       ...EMPTY_PRESENTATION_BASE,
     };
   }
@@ -150,6 +158,7 @@ export function useEntityPresentation(entityType: string): EntityPresentation {
   const attributes = definition.attributes ?? [];
   const presentation = definition.presentation;
   const attrLabel = (pathOrName: string) => attributeLabelFrom(attributes, pathOrName);
+  const attrType = (pathOrName: string) => attributeTypeFrom(attributes, pathOrName);
 
   if (presentation === undefined) {
     // Legacy published model without presentation: honest generic fallback — raw codes for the
@@ -160,6 +169,7 @@ export function useEntityPresentation(entityType: string): EntityPresentation {
       plural: entityType,
       domainLabel: definition.domain,
       attributeLabel: attrLabel,
+      attributeType: attrType,
       ...EMPTY_PRESENTATION_BASE,
     };
   }
@@ -173,6 +183,7 @@ export function useEntityPresentation(entityType: string): EntityPresentation {
     titleLabel: attrLabel(presentation.titleAttribute),
     listColumns: presentation.listAttributes.map((attribute) => ({ attribute, label: attrLabel(attribute) })),
     attributeLabel: attrLabel,
+    attributeType: attrType,
     searchAttributeLabels: attributes
       .filter((attribute) => attribute.searchable === true || attribute.name === presentation.titleAttribute)
       .map((attribute) => attrLabel(attribute.name)),

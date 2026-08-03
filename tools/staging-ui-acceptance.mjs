@@ -65,9 +65,16 @@ async function ensureModel(tok) {
   const existing = (list.body?.items ?? []).find((m) => m.modelId === "supplier");
   if (existing && existing.status === "published") {
     // S2: the UI is model-driven, so the published supplier model must carry presentation semantics
-    // (S1 contract). A legacy published version without presentation gets a new labeled version.
+    // and attribute labels (S1 contract). A legacy published version without either gets a new
+    // labeled version.
     const current = await api(tok, "GET", "/models/supplier");
-    if (current.status === 200 && current.body?.definition?.presentation !== undefined) return;
+    const attributes = current.body?.definition?.attributes;
+    const labelFor = (name) => attributes?.find((attribute) => attribute?.name === name)?.label;
+    if (current.status === 200
+      && current.body?.definition?.presentation !== undefined
+      && labelFor("legalName") === "Юридическое наименование"
+      && labelFor("taxId") === "ИНН"
+      && attributes?.find((attribute) => attribute?.name === "legalAddress")?.type === "object") return;
   }
   // Matching tuned so two records that share a taxId but differ in legalName land in the REVIEW band
   // (taxIdExact 70 + legalNameSimilarity 30, autoMatchAt 100) — a real duplicate to compare, not an
@@ -79,6 +86,7 @@ async function ensureModel(tok) {
     attributes: [
       { name: "legalName", type: "string", required: true, classification: "internal", searchable: true, label: "Юридическое наименование" },
       { name: "taxId", type: "string", required: true, classification: "confidential", searchable: true, label: "ИНН" },
+      { name: "legalAddress", type: "object", required: false, classification: "internal", label: "Юридический адрес" },
     ],
     presentation: {
       domainLabel: "Закупки",
@@ -122,7 +130,13 @@ async function ensureModel(tok) {
   if (pub.status !== 202) throw new Error(`prerequisite model publish -> ${pub.status}`);
   await poll("published supplier model with presentation", async () => {
     const r = await api(tok, "GET", "/models/supplier");
-    return r.status === 200 && r.body?.definition?.presentation !== undefined ? true : null;
+    const attributes = r.body?.definition?.attributes;
+    const labelFor = (name) => attributes?.find((attribute) => attribute?.name === name)?.label;
+    return r.status === 200
+      && r.body?.definition?.presentation !== undefined
+      && labelFor("legalName") === "Юридическое наименование"
+      && labelFor("taxId") === "ИНН"
+      && attributes?.find((attribute) => attribute?.name === "legalAddress")?.type === "object" ? true : null;
   });
 }
 
@@ -148,9 +162,9 @@ async function seed(tok) {
   const taxShared = "7704012345";
   const vektor = { extId: `ui-vektor-${run}`, name: "ООО Вектор", tax: taxShared };
   const vektorPlus = { extId: `ui-vektorplus-${run}`, name: "ООО Вектор Плюс", tax: taxShared };
-  const kaskad = { extId: `ui-kaskad-${run}`, name: "ООО Каскад", tax: "77-BROKEN" };
+  const kaskad = { extId: `ui-kaskad-${run}`, name: "ООО Каскад", tax: `77-BROKEN-${run}` };
 
-  await ingest(tok, "erp", vektor.extId, { legalName: vektor.name, taxId: vektor.tax });
+  await ingest(tok, "erp", vektor.extId, { legalName: vektor.name, taxId: vektor.tax, legalAddress: { city: "Москва", street: `Тестовая ${run}` } });
   await ingest(tok, "crm", vektorPlus.extId, { legalName: vektorPlus.name, taxId: vektorPlus.tax });
   await ingest(tok, "erp", kaskad.extId, { legalName: kaskad.name, taxId: kaskad.tax });
 
@@ -182,6 +196,10 @@ function check(name, passed, detail) {
 }
 function fail(msg) { throw new Error(msg); }
 const visibleText = (page) => page.evaluate(() => document.body.innerText);
+async function assertNoRootOverflow(page, checkpoint) {
+  const overflowing = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1);
+  if (overflowing) fail(`горизонтальный overflow корневого документа на этапе «${checkpoint}»`);
+}
 
 async function fillKeycloakFormIfPresent(page, username = "ingest-user", password = env["INGEST_USER_PASSWORD"]) {
   const hasForm = await page.locator("#username").count();
@@ -228,7 +246,7 @@ async function run() {
   const { vektor, kaskad } = await seed(tok);
 
   const browser = await chromium.launch({ headless: true });
-  const context = await browser.newContext();
+  const context = await browser.newContext({ viewport: { width: 1366, height: 768 } });
   const page = await context.newPage();
 
   const consoleErrors = [];
@@ -281,6 +299,9 @@ async function run() {
     if (/\{\s*"/.test(card)) fail("на карточке виден raw JSON вне технического режима");
     if (/\/legalName|\/taxId/.test(card)) fail("на карточке виден сырой attribute path вне технического режима");
     if (/taxIdRecent|legalNameRecent|survivorship/.test(card)) fail("на карточке видно техническое имя survivorship-правила");
+    if (!/Составное значение · 2 полей/.test(card)) fail("составной юридический адрес не показан безопасной сводкой");
+    if (/"city"|"street"/.test(card)) fail("на карточке виден raw JSON составного адреса");
+    await assertNoRootOverflow(page, "карточка эталонной записи");
     check("Эталонная запись: бизнес-имя, источник, правило и достоверность (без пути/rule id/UUID/JSON)", true, "источник + правило выбора + достоверность");
 
     // 7. Source records tab.
@@ -292,8 +313,21 @@ async function run() {
     await searchAndOpen(page, "Каскад");
     await page.getByText(new RegExp(kaskad.name), { exact: false }).first().waitFor({ timeout: 15000 });
     await page.getByRole("button", { name: "Качество", exact: true }).click();
-    await page.getByText(/ИНН: 10 цифр|taxIdFormat/, { exact: false }).first().waitFor({ timeout: 15000 });
-    check("открытие проблемы качества (quality issue)", true, "видна проблема качества записи");
+    await page.getByText(/^(?:Tax id: 10 digits|ИНН: 10 цифр)$/u, { exact: true }).locator(":scope:visible").first().waitFor({ timeout: 15000 });
+    const qualityRow = page.locator("tr").filter({ hasText: /(?:Tax id: 10 digits|ИНН: 10 цифр)/u }).first();
+    for (const action of ["Принять", "Исключение", "Исправлено"]) {
+      const actionButton = qualityRow.getByRole("button", { name: action, exact: true });
+      if (await actionButton.count() !== 1 || !(await actionButton.isVisible()) || await actionButton.isDisabled())
+        fail(`кнопка действия «${action}» недоступна для seeded quality issue`);
+    }
+    await qualityRow.getByRole("button", { name: "Принять", exact: true }).click();
+    const qualityReason = page.getByRole("textbox").last();
+    await qualityReason.waitFor({ state: "visible", timeout: 10000 });
+    await qualityReason.fill(`приёмка UI: подтверждена проблема ${kaskad.name}`);
+    await page.getByRole("button", { name: "Подтвердить", exact: true }).click();
+    await qualityRow.getByText("Принята", { exact: true }).waitFor({ state: "visible", timeout: 15000 });
+    await assertNoRootOverflow(page, "quality issue после безопасного принятия");
+    check("quality issue: доступны действия и безопасное «Принять» подтверждено статусом «Принята»", true, "reason заполнен через role-based textbox");
 
     // 9. Duplicate comparison.
     await page.getByRole("link", { name: "Проверка дублей", exact: true }).click();
@@ -316,6 +350,7 @@ async function run() {
     if (/taxIdExact|legalNameSimilarity/.test(dup)) fail("на экране дубля виден технический feature id вне «Технических сведений»");
     if (/\/legalName|\/taxId/.test(dup)) fail("на экране дубля виден сырой attribute path вне технического режима");
     if (UUID_RE.test(dup)) fail(`на экране дубля виден UUID вне технических сведений: ${dup.match(UUID_RE)?.[0]}`);
+    await assertNoRootOverflow(page, "сравнение дублей");
     check("сравнение дублей на естественном языке + результат объединения (без feature id/пути/UUID)", true, "«Почему дубли» + «Если объединить»");
 
     // 10. Create a change request via the ordinary human form (no JSON Patch in the primary UI).
@@ -332,22 +367,64 @@ async function run() {
     const newValueTag = await newValueControl.evaluate((el) => el.tagName.toLowerCase());
     if (!["input", "select", "textarea"].includes(newValueTag)) fail(`поле «Новое значение» не редактор значения (тег ${newValueTag})`);
     check("field-control формы заявки: атрибут=select, текущее=read-only, новое=редактор значения", true, `новое значение = <${newValueTag}>`);
+    await changeField.selectOption("legalAddress");
+    await cr.getByText("Составное значение пока нельзя изменить в этой форме.", { exact: false }).waitFor({ state: "visible", timeout: 10000 });
+    if (await cr.getByLabel(/^Новое значение для/).count()) fail("для составного атрибута показан редактор нового значения");
+    await changeField.selectOption("legalName");
+    const legalNameValueControl = cr.getByLabel(/^Новое значение для/).first();
+    await legalNameValueControl.waitFor({ state: "visible", timeout: 10000 });
     // Unique reason so the created request is unambiguously identifiable in the persistent «Активные
     // заявки» list (the success toast is transient — it is dropped when onCreated reloads the card — so
     // we assert the durable list row instead of racing the toast).
     const crReason = `приёмка UI ${vektor.extId}`;
-    await newValueControl.fill(`${vektor.name} (проверено)`);
+    await legalNameValueControl.fill(`${vektor.name} (проверено)`);
     await cr.locator("textarea").fill(crReason);
-    // The primary form must NOT expose JSON Patch fields (op/path); the JSON is only in a collapsed block.
-    const crText = await cr.evaluate((el) => el.innerText);
-    if (/"op"|"path"|JSON Patch(?!\))/.test(crText) && !/Технический режим/.test(crText)) fail("форма заявки показывает JSON Patch вне технического режима");
+    // The primary form must NOT expose JSON Patch fields (op/path); the JSON is only in a closed block.
+    const crSurface = await cr.evaluate((el) => {
+      const technicalDetails = el.querySelector("details.dp-tech");
+      const primary = el.cloneNode(true);
+      primary.querySelectorAll("details").forEach((details) => details.remove());
+      return {
+        technicalDetailsCount: el.querySelectorAll("details.dp-tech").length,
+        technicalDetailsOpen: technicalDetails?.open ?? false,
+        primaryText: primary.textContent ?? "",
+      };
+    });
+    if (crSurface.technicalDetailsCount !== 1) fail("в форме заявки отсутствует единственный закрытый блок технического режима");
+    if (crSurface.technicalDetailsOpen) fail("технический режим JSON Patch открыт в основной форме заявки");
+    if (/\b(?:op|path)\b|JSON Patch/i.test(crSurface.primaryText)) fail("форма заявки показывает JSON Patch вне закрытого технического режима");
     const submitCr = cr.getByRole("button", { name: "Создать заявку", exact: true });
     await submitCr.waitFor({ state: "visible", timeout: 10000 });
     for (let i = 0; i < 50 && (await submitCr.isDisabled()); i++) await sleep(100);
     if (await submitCr.isDisabled()) fail("кнопка «Создать заявку» осталась недоступной (новое значение/причина не приняты)");
     await submitCr.click();
-    await page.getByText(crReason, { exact: false }).first().waitFor({ timeout: 25000 });
-    check("создание заявки через обычную человекочитаемую форму", true, "новая заявка видна в списке активных");
+    const createdCrLink = page.getByText(crReason, { exact: false }).first();
+    await createdCrLink.waitFor({ timeout: 25000 });
+    await createdCrLink.click();
+    await page.waitForURL(/#\/change-requests\/[0-9a-f-]+$/u, { timeout: 10000 });
+    await page.getByRole("heading", { name: "Изменения", exact: true }).waitFor({ timeout: 15000 });
+    await page.getByRole("columnheader", { name: "Атрибут", exact: true }).waitFor({ timeout: 10000 });
+    await page.getByText("Юридическое наименование", { exact: true }).waitFor({ state: "visible", timeout: 10000 });
+    const crDetailSurface = await page.locator("body").evaluate((el) => {
+      const technicalDetails = [...el.querySelectorAll("details.dp-tech")];
+      const primary = el.cloneNode(true);
+      primary.querySelectorAll("details").forEach((details) => details.remove());
+      return {
+        technicalDetailsCount: technicalDetails.length,
+        allTechnicalDetailsClosed: technicalDetails.every((details) => !details.open),
+        primaryText: primary.textContent ?? "",
+      };
+    });
+    if (crDetailSurface.technicalDetailsCount === 0) fail("в детали заявки отсутствуют технические сведения для проверки closed state");
+    if (!crDetailSurface.allTechnicalDetailsClosed) fail("технические сведения заявки раскрыты в основном UI");
+    if (/\/legalName|\/taxId|Путь/u.test(crDetailSurface.primaryText)) fail("в основной детали заявки виден сырой attribute path или «Путь»");
+    if (/\{\s*"|JSON Patch|op\s*[:=]|path\s*[:=]/i.test(crDetailSurface.primaryText)) fail("в основной детали заявки виден raw JSON/JSON Patch");
+    if (UUID_RE.test(crDetailSurface.primaryText)) fail(`в основной детали заявки виден UUID: ${crDetailSurface.primaryText.match(UUID_RE)?.[0]}`);
+    await assertNoRootOverflow(page, "деталь созданной заявки на изменение");
+    await page.getByRole("button", { name: "К списку", exact: true }).click();
+    await page.waitForURL(/#\/change-requests$/u, { timeout: 10000 });
+    await assertNoRootOverflow(page, "созданная заявка на изменение");
+    check("создание заявки и человекочитаемая деталь без raw JSON Pointer/UUID", true, "active request -> деталь -> закрытые технические сведения");
 
     // ---- P3-I1-R2 negative probes: restricted routes + entity-scoped duplicate context --------------
     const setHash = async (h) => {
@@ -453,6 +530,10 @@ async function run() {
       const pipeline = await visibleText(operatorPage);
       if (!/Исправьте причину/.test(pipeline)) fail("на операторской странице нет объяснения workflow redrive");
       if (UUID_RE.test(pipeline)) fail(`в операторском списке виден UUID вне технических сведений: ${pipeline.match(UUID_RE)?.[0]}`);
+      await Promise.race([
+        operatorPage.locator("table tbody tr").first().waitFor({ state: "visible", timeout: 15000 }),
+        operatorPage.getByText("Карантин пуст", { exact: true }).waitFor({ state: "visible", timeout: 15000 }),
+      ]).catch(() => fail("операторская страница не показала ни строки карантина, ни явное состояние «Карантин пуст» за 15 секунд"));
       const rowCount = await operatorPage.locator("table tbody tr").count();
       if (rowCount === 0) {
         fail("critical quarantine checks require a seeded or pre-existing quarantine fixture; карантин пуст");
@@ -470,7 +551,7 @@ async function run() {
       await redriveButton.click();
       const redriveHeading = operatorPage.getByRole("heading", { name: /^Возврат:/u });
       await redriveHeading.waitFor({ timeout: 10000 });
-      await operatorPage.getByLabel("Что исправлено", { exact: true }).waitFor({ timeout: 10000 });
+      await operatorPage.getByRole("textbox", { name: /Что исправлено/u }).waitFor({ timeout: 10000 });
       const focusedHeading = await operatorPage.evaluate(() => {
         const active = document.activeElement;
         return active?.tagName === "H2" && (active.textContent ?? "").startsWith("Возврат:");

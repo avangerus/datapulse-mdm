@@ -149,6 +149,7 @@ function MatchCaseView(props: Readonly<{ matchCase: MatchCase; matchCaseId: stri
                   left={matchCase.left}
                   right={matchCase.right}
                   attributeLabel={presentation.attributeLabel}
+                  attributeType={presentation.attributeType}
                 />
               </Panel>
 

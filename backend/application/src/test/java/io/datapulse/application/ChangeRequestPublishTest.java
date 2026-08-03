@@ -97,6 +97,7 @@ final class ChangeRequestPublishTest {
         when(changes.changeRequest(tenantId, changeRequestId)).thenReturn(Optional.of(new ChangeReadPort.ChangeRequestView(
                 changeRequestId,
                 masterEntityId,
+                "supplier",
                 "approved",
                 2,
                 "исходная причина",

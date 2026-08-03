@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { invoke } from "../../platform/http";
 import { mutationContext, readContext } from "../../platform/session";
-import type { AcceptedCommand, ManualOverridePage } from "../../shared/api-types";
+import type { AcceptedCommand, ManualOverridePage, PublishedAttribute } from "../../shared/api-types";
 import { useApiMutation, useApiQuery } from "../../shared/use-api";
 import { EmptyState, Field, MutationStatus, Panel, QueryView, ReasonField, TechnicalDetails } from "../../shared/ui/primitives";
 import { SchemaField, inferFieldType } from "../../shared/ui/SchemaField";
@@ -13,6 +13,7 @@ export type OverridesPanelProps = Readonly<{
   payload: Record<string, unknown>;
   /** Model-driven attribute label (S1 presentation contract), passed by the owning screen. */
   attributeLabel: (pathOrName: string) => string;
+  attributeType: (pathOrName: string) => PublishedAttribute["type"] | undefined;
   onChanged?: () => void;
 }>;
 
@@ -22,6 +23,10 @@ function parseOverrideValue(raw: string): unknown {
   } catch {
     return raw;
   }
+}
+
+function isStructured(type: PublishedAttribute["type"] | undefined): boolean {
+  return type === "object" || type === "collection" || type === "reference";
 }
 
 export function OverridesPanel(props: OverridesPanelProps) {
@@ -69,6 +74,7 @@ export function OverridesPanel(props: OverridesPanelProps) {
   );
 
   async function handleSet() {
+    if (isStructured(props.attributeType(attribute))) return;
     const ok = await setMutation.execute();
     if (ok) {
       setAttribute(attributes[0] ?? "");
@@ -81,7 +87,9 @@ export function OverridesPanel(props: OverridesPanelProps) {
   }
 
   const canRelease = releaseReason.trim().length >= 3;
-  const canSet = attribute.trim().length > 0 && overrideReason.trim().length >= 3;
+  const selectedType = props.attributeType(attribute);
+  const selectedStructured = isStructured(selectedType);
+  const canSet = attribute.trim().length > 0 && !selectedStructured && overrideReason.trim().length >= 3;
 
   return (
     <Panel title="Ручные фиксации значений">
@@ -108,7 +116,7 @@ export function OverridesPanel(props: OverridesPanelProps) {
                     {page.items.map((item) => (
                       <tr key={item.overrideId}>
                         <td>{props.attributeLabel(item.attributePath)}</td>
-                        <td>{formatValue(item.value)}</td>
+                        <td>{formatValue(item.value, props.attributeType(item.attributePath))}</td>
                         <td>{item.lockedBy}</td>
                         <td>{item.reason}</td>
                         <td>{formatDateTime(item.lockedAt)}</td>
@@ -145,7 +153,7 @@ export function OverridesPanel(props: OverridesPanelProps) {
       ) : (
         <div className="dp-filters">
           <Field label="Атрибут *">
-            <select value={attribute} onChange={(event) => setAttribute(event.target.value)}>
+            <select value={attribute} onChange={(event) => { setAttribute(event.target.value); setRawValue(""); }}>
               {attributes.map((key) => (
                 <option key={key} value={key}>
                   {props.attributeLabel(key)}
@@ -154,12 +162,16 @@ export function OverridesPanel(props: OverridesPanelProps) {
             </select>
           </Field>
           <Field label="Значение">
-            <SchemaField
-              type={inferFieldType(props.payload[attribute])}
-              value={rawValue}
-              ariaLabel={`Значение для «${props.attributeLabel(attribute)}»`}
-              onChange={setRawValue}
-            />
+            {selectedStructured ? (
+              <p className="dp-field-hint">Составное значение пока нельзя зафиксировать вручную. Редактор будет добавлен после 1.0.</p>
+            ) : (
+              <SchemaField
+                type={inferFieldType(props.payload[attribute])}
+                value={rawValue}
+                ariaLabel={`Значение для «${props.attributeLabel(attribute)}»`}
+                onChange={setRawValue}
+              />
+            )}
           </Field>
           <Field label="Действует до">
             <input type="datetime-local" value={validUntil} onChange={(event) => setValidUntil(event.target.value)} />
