@@ -12,6 +12,7 @@ import { DuplicatesScreen } from "./features/duplicates/DuplicatesScreen";
 import { DuplicateComparisonScreen } from "./features/duplicates/DuplicateComparisonScreen";
 import { ChangeRequestsScreen } from "./features/change-requests/ChangeRequestsScreen";
 import { OnboardingScreen } from "./features/onboarding/OnboardingScreen";
+import { PipelineQuarantineScreen } from "./features/pipeline/PipelineQuarantineScreen";
 import { beginLogin, completeLogin, isAuthenticated, logout } from "./platform/auth";
 import { canConfigureSources, sessionIdentity } from "./platform/session";
 import { translateMessage } from "./shared/i18n";
@@ -41,7 +42,10 @@ const DAILY_GROUP: NavGroup = {
 // not the security boundary; the API returns 403 to anyone without the role regardless of the nav.
 const ADMIN_GROUP: NavGroup = {
   title: "Настройка данных",
-  items: [{ hash: "#/onboarding", title: "Источники", match: "onboarding" }],
+  items: [
+    { hash: "#/onboarding", title: "Источники", match: "onboarding" },
+    { hash: "#/pipeline", title: "Операции", match: "pipeline" },
+  ],
 };
 
 function navGroups(): readonly NavGroup[] {
@@ -57,6 +61,7 @@ const TITLES: Readonly<Record<string, string>> = {
   "change-requests": "Заявки на изменения",
   quality: "Качество",
   onboarding: "Настройка данных",
+  pipeline: "Операции",
   publications: "Публикации",
   ingestion: "Источники и загрузки",
 };
@@ -112,6 +117,8 @@ function Screen() {
       // Role-gated: a user without mdm:configure is redirected to Обзор (the backend also refuses
       // every admin API call with 403, so this is UX only — not the security boundary).
       return canConfigureSources() ? <OnboardingScreen route={route} /> : <Redirect to="/overview" />;
+    case "pipeline":
+      return canConfigureSources() ? <PipelineQuarantineScreen route={route} /> : <Redirect to="/overview" />;
     default:
       return <div className="dp-empty">Страница не найдена: {route.path}</div>;
   }

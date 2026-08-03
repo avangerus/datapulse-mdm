@@ -88,4 +88,8 @@ datapulse:
     source-priority: ${SOURCE_PRIORITY:}
   publication:
     webhook-urls: ${PUBLICATION_WEBHOOK_URLS:}
-    max-attempts: ${PUBLICATION_MAX_ATTEMPTS:8}
+    # max-attempts is deliberately gone. V0040 moved the retry budget into
+    # mdm_delivery.pipeline_retry_budget so that all three consumers share one definition of
+    # "spent"; publication keeps the same value of 8 it had here. A budget that can only be
+    # changed by a migration cannot be weakened at runtime, and leaving a dead knob that looks
+    # like it still controls something is worse than removing it.

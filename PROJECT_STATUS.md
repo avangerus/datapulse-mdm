@@ -6,6 +6,13 @@
 
 ## Текущая координата
 
+**Актуальный checkpoint: 2026-08-03.** Поверх исторического P2-I5 baseline подготовлен
+кандидат hardening для pipeline quarantine/redrive: миграции V0040–V0042, generation-aware
+claim/ACK fence, bounded business reference, операторский экран карантина и proposed
+delivery gate. Статус этого checkpoint — **READY FOR OWNER ACCEPTANCE**, не ACCEPT/DONE и не
+релиз 1.0: active frozen gate/CI ещё не менялись, proposed bundle не установлен, живой
+staging/browser и полноценная сборка backend/frontend в этой среде не выполнены.
+
 - Текущий этап: `P3-I2` — Source onboarding & mapping vertical slice, **DONE (CSV-вертикаль)**: реальный
   путь интеграционного специалиста CSV→«Поставщик» через ingestion/matching/golden конвейер (см. раздел
   P3-I2). Ранее: `P3-I1` — Supplier Stewardship Vertical Slice, **ACCEPT** после двух раундов независимого
@@ -37,8 +44,9 @@
   ALL PASS (1920 c). Staging реально апгрейжен по runbook (V0039 + новый образ +
   ops-оверлей), delivery-регрессия 23/23. Порядок далее: `P2-I5` NFR/Security → UAT →
   `P3-I4` Release Candidate → `P3-I5` Production rollout (без перенумерации).
-- **Текущая координата: `P2-I5` — Release NFR & Security certification (IN PROGRESS,
-  начата 2026-07-24 поверх `e925fc0`).**
+- **Текущая координата: `P2-I5` — Release NFR & Security certification (IN PROGRESS;
+  текущий pipeline-hardening checkpoint — READY FOR OWNER ACCEPTANCE, начата 2026-07-24
+  поверх `e925fc0`).**
 - `P2-I1` — PARTIAL/DEFERRED: Synology Git Server даёт только bare git (нет PR/required CI).
 - Завершённая итерация: `P3-I3` — Consumer Delivery V1; **S1 = ACCEPT / DONE (baseline
   `2ce7450`)**, **S2 = ACCEPT / DONE (baseline `1173f9a`)**, **S3a = ACCEPT / DONE (baseline
@@ -89,7 +97,7 @@ Exit gate: ...
 | `P2-I3` | Product UX и onboarding | Русское рабочее место MDM: Обзор, навигация, выбор вместо UUID, объяснения, browser acceptance | PARTIAL |
 | `P2-I3-CLOSEOUT` | Metadata-driven multi-domain workplace + coherent demo | Три типа мастер-данных в двух доменах проходят реальные пользовательские пути без supplier-specific UI, сырых кодов и backend-угадывания presentation semantics; Codd/Norman/Hoare без blocker'ов | ACCEPT / DONE (`c9f66d1`) |
 | `P2-I4` | Operations readiness | Метрики, логи, алерты, backup/restore и проверенные runbooks | ACCEPT / DONE (`fe04124`; bundle installed `e925fc0`; installed full-gate PASS 582 c) |
-| `P2-I5` | NFR и security | Load/soak, concurrency, tenant penetration, dependency/license checks | IN PROGRESS |
+| `P2-I5` | NFR и security | Load/soak, concurrency, tenant penetration, dependency/license checks | IN PROGRESS (pipeline candidate READY FOR OWNER ACCEPTANCE) |
 | `P3-I1` | Supplier Stewardship vertical slice | Рабочий контур ответственного за данные (Обзор, Мастер-данные, Проверка дублей, Заявки, Качество) на реальных API; два раунда независимого UX-аудита пройдены (R1, R2); Публикации и онбординг источников вынесены в P3-I2 | ACCEPT |
 | `P3-I2` | Source onboarding & mapping vertical slice | Контур интеграционного специалиста: источник → CSV → объект → сопоставление → dry run → активация → реальная загрузка через конвейер → мастер-записи; V0018 Control Plane, роль mdm:configure | DONE (CSV) |
 | `P3-I3` | Consumer delivery V1 | Внешний потребитель безопасно обновляет свою локальную реплику периодическим immutable snapshot только явно опубликованного current state | ACCEPT / DONE (`a3c3344`; mandatory bundle installed `ec6f143`; installed full-gate PASS 483s) |
@@ -3270,6 +3278,33 @@ git add tools .claude && git commit
 matching/golden. Это новый архитектурный класс, обнаруженный после независимых ревью, и по
 правилу итерации работа на нём остановлена, а не продолжена бесконечными раундами. Все остальные
 доказательства собраны на одном текущем билде и воспроизводимы.
+
+### 16. Current pipeline-hardening checkpoint (2026-08-03)
+
+Разделы 10–15 выше сохраняют отчёт исходного P2-I5 NFR-прогона и его исторический Critical.
+Текущий working-tree candidate этот класс уже закрывает реализацией, но ещё не принят владельцем:
+
+- V0040 добавляет event-only retry budget, tenant/RLS quarantine inventory, audit и адресный
+  redrive; V0041 делает hot path claim-friendly; V0042 вводит token claim/ACK с redrive-generation
+  fence и fail-closed legacy ACK после redrive.
+- API/UI добавляют роль-ограниченный quarantine workflow, bounded business reference с безопасным
+  fallback, технические UUID только в details, счётчик `Возвраты`, generation-scoped idempotency
+  key и восстановление keyboard focus после Cancel. Канонический upgrade-runbook теперь требует
+  остановить старый application/worker до V0040–V0042 и запрещает mixed-version redrive.
+- На текущих байтах disposable proposed V0040 oracle повторён: **39/39 PASS**. Active
+  `tools/quality-gate.mjs`: **27/27 PASS**, но это structural run без `FULL_GATE_RUN_ID`.
+  Proposed verifier подтвердил **13/13 SHA**, затем корректно отказался из-за намеренно грязного
+  дерева. `node --check`, OpenAPI/checksum JSON, `render-contracts.mjs` и `git diff --check` — PASS.
+
+Независимые финальные вердикты Codd, Norman и Hoare — **CONDITIONAL**: кодовая схема и oracle
+признаны направленно корректными, но acceptance блокируют отсутствие clean reviewed HEAD,
+owner-only install, installed proposed full-gate/CI enforcement и свежего live staging/browser
+NFR evidence. Backend/full frontend build также не выполнялись в этой среде (нет доступного
+Gradle/JDK и frontend dependencies неполны). Live UI acceptance не заявляется.
+
+**Итог checkpoint: READY FOR OWNER ACCEPTANCE, не ACCEPT/DONE и не release 1.0.** Следующий
+внешний шаг — решение владельца о clean commit и установке proposed bundle; без этой авторизации
+агент не меняет active frozen trust root и не делает NAS push.
 
 ## Правило завершения итерации
 

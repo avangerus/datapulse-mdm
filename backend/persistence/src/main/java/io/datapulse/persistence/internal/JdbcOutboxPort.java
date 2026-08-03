@@ -32,11 +32,13 @@ public final class JdbcOutboxPort implements OutboxReadPort {
             )
     );
 
-    private final Db db;
     private final Db workerDb;
 
-    public JdbcOutboxPort(Db db, Db workerDb) {
-        this.db = db;
+    // Both the claim and the acknowledgement are global, cross-tenant worker functions, so this
+    // port only ever needs the least-privilege worker pool. The tenant-scoped pool went away with
+    // failedAttemptCount(): V0040 derives the retry budget in the database, so nothing in Java
+    // counts attempts any more.
+    public JdbcOutboxPort(Db workerDb) {
         this.workerDb = workerDb;
     }
 
@@ -47,7 +49,7 @@ public final class JdbcOutboxPort implements OutboxReadPort {
         // The global, cross-tenant claim runs under the least-privilege app_worker pool;
         // app_runtime is REVOKEd from claim_pipeline_events in V0014.
         return workerDb.inTransaction(null, connection -> {
-            var sql = "SELECT * FROM mdm_api.claim_pipeline_events(?, ?, ?)";
+            var sql = "SELECT * FROM mdm_api.claim_pipeline_events_with_token(?, ?, ?)";
             try (var statement = connection.prepareStatement(sql)) {
                 statement.setString(1, consumer);
                 statement.setArray(2, connection.createArrayOf("text", eventTypes.toArray(new String[0])));
@@ -65,7 +67,8 @@ public final class JdbcOutboxPort implements OutboxReadPort {
                                 resultSet.getObject("occurred_at", OffsetDateTime.class).toInstant(),
                                 resultSet.getObject("correlation_id", UUID.class),
                                 resultSet.getObject("causation_id", UUID.class),
-                                JsonCodec.parseObject(resultSet.getString("payload"))
+                                JsonCodec.parseObject(resultSet.getString("payload")),
+                                resultSet.getObject("claim_id", UUID.class)
                         ));
                     }
                     return result;
@@ -75,33 +78,27 @@ public final class JdbcOutboxPort implements OutboxReadPort {
     }
 
     @Override
-    public int failedAttemptCount(TenantId tenantId, UUID eventId, String consumer) {
-        return db.inTransaction(tenantId, connection -> {
-            var sql = "SELECT count(*) AS failures FROM mdm_delivery.delivery_attempt"
-                    + " WHERE event_id = ? AND consumer = ? AND status = 'retryable-failure'";
-            try (var statement = connection.prepareStatement(sql)) {
-                statement.setObject(1, eventId);
-                statement.setString(2, consumer);
-                try (var resultSet = statement.executeQuery()) {
-                    resultSet.next();
-                    return resultSet.getInt("failures");
-                }
-            }
-        });
-    }
-
-    @Override
-    public void recordAttempt(TenantId tenantId, UUID eventId, String consumer, int attempt, String status, String errorCode) {
+    public void recordAttempt(TenantId tenantId, UUID eventId, String consumer, String status, String errorCode, UUID claimId, String failureClass) {
         // V0015 moves record_delivery_attempt to the least-privilege worker role (REVOKEd from
         // app_runtime), so acknowledgements must go through the worker pool, like claim().
+        // V0040 adds the failure class as a sixth argument; the five-argument form is kept in the
+        // database only because verify-invariants.sql and probes-v15.sql pin that signature.
         workerDb.inTransaction(null, connection -> {
-            var sql = "SELECT mdm_api.record_delivery_attempt(?, ?, ?, ?, ?)";
+            var sql = claimId == null
+                    ? "SELECT mdm_api.record_delivery_attempt(?, ?, ?, ?, ?, ?)"
+                    : "SELECT mdm_api.record_delivery_attempt(?, ?, ?, ?, ?, ?, ?)";
             try (var statement = connection.prepareStatement(sql)) {
                 statement.setObject(1, tenantId.value());
                 statement.setObject(2, eventId);
                 statement.setString(3, consumer);
                 statement.setString(4, status);
                 statement.setString(5, errorCode);
+                if (claimId == null) {
+                    statement.setString(6, failureClass);
+                } else {
+                    statement.setString(6, failureClass);
+                    statement.setObject(7, claimId);
+                }
                 try (var resultSet = statement.executeQuery()) {
                     resultSet.next();
                 }

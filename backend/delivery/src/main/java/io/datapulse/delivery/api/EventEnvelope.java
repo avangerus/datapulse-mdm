@@ -17,8 +17,25 @@ public record EventEnvelope(
         Instant occurredAt,
         UUID correlationId,
         UUID causationId,
-        Map<String, Object> payload
+        Map<String, Object> payload,
+        UUID claimId
 ) {
+    public EventEnvelope(
+            UUID eventId,
+            String eventType,
+            TenantId tenantId,
+            String aggregateType,
+            EntityId aggregateId,
+            long aggregateVersion,
+            Instant occurredAt,
+            UUID correlationId,
+            UUID causationId,
+            Map<String, Object> payload
+    ) {
+        this(eventId, eventType, tenantId, aggregateType, aggregateId, aggregateVersion,
+                occurredAt, correlationId, causationId, payload, null);
+    }
+
     public EventEnvelope {
         Objects.requireNonNull(eventId, "eventId");
         if (eventType == null || !eventType.matches("[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)+\\.v[1-9][0-9]*")) throw new IllegalArgumentException("Versioned eventType required");
@@ -32,4 +49,3 @@ public record EventEnvelope(
         payload = Map.copyOf(payload);
     }
 }
-

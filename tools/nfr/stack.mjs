@@ -76,6 +76,7 @@ export const IDENTITIES = {
   ingestSub: "10000000-0000-0000-0000-000000000001",
   reviewerSub: "10000000-0000-0000-0000-000000000002",
   executorSub: "10000000-0000-0000-0000-000000000003",
+  integrationSub: "10000000-0000-0000-0000-000000000004",
   tenant2Sub: "20000000-0000-0000-0000-000000000001",
   publicClientId: "datapulse-staging",
   consumerAClientId: "datapulse-consumer-a",
@@ -408,6 +409,10 @@ export function bootstrapRoleBindings(env) {
     [IDENTITIES.tenant1, IDENTITIES.reviewerSub, "data_steward"],
     [IDENTITIES.tenant1, IDENTITIES.executorSub, "data_steward"],
     [IDENTITIES.tenant2, IDENTITIES.tenant2Sub, "data_steward"],
+    // V0040: redriving a quarantined pipeline event is administrative operation of the platform,
+    // and mdm_api.redrive_pipeline_event verifies the role HERE rather than trusting the token's
+    // scope — so the operator identity needs a real binding, not just mdm:configure in Keycloak.
+    [IDENTITIES.tenant1, IDENTITIES.integrationSub, "platform_operator"],
   ];
   for (const [tenant, subject, role] of bindings) {
     const sql = [

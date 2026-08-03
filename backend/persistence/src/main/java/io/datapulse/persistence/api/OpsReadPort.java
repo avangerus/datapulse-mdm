@@ -27,7 +27,24 @@ public interface OpsReadPort {
             long dbSizeBytes) {
     }
 
+    /**
+     * One row per pipeline consumer describing terminal quarantine (V0040).
+     *
+     * @param quarantinedEvents        events that spent their retry budget and are held, not retried
+     * @param oldestQuarantinedSeconds age of the oldest one — a rising value means nobody is triaging
+     * @param retryingEvents           still-actionable events that have already failed at least once,
+     *                                 which is the early signal that precedes a quarantine
+     */
+    record QuarantineEntry(
+            String consumer,
+            long quarantinedEvents,
+            double oldestQuarantinedSeconds,
+            long retryingEvents) {
+    }
+
     List<BacklogEntry> pipelineBacklog();
 
     DeliverySummary deliverySummary();
+
+    List<QuarantineEntry> pipelineQuarantine();
 }

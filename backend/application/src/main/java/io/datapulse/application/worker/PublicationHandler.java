@@ -1,12 +1,7 @@
 package io.datapulse.application.worker;
 
-import io.datapulse.delivery.api.ConsumerNames;
-import io.datapulse.delivery.api.DeliveryDecision;
 import io.datapulse.delivery.api.EventEnvelope;
-import io.datapulse.delivery.api.OutboxReadPort;
-import io.datapulse.delivery.api.RetryPolicy;
 import io.datapulse.integrations.api.WebhookPublisher;
-import java.time.Duration;
 import java.util.List;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
@@ -14,25 +9,29 @@ import org.springframework.stereotype.Component;
 @Component
 public class PublicationHandler {
 
-    public enum Outcome { DELIVERED, RETRY, DEAD_LETTER }
+    public enum Outcome { DELIVERED, RETRY }
 
     private final WebhookPublisher publisher;
-    private final OutboxReadPort outbox;
     private final List<String> webhookUrls;
-    private final RetryPolicy retryPolicy;
 
     public PublicationHandler(
             WebhookPublisher publisher,
-            OutboxReadPort outbox,
-            @Value("${datapulse.publication.webhook-urls}") List<String> webhookUrls,
-            @Value("${datapulse.publication.max-attempts}") int maxAttempts
+            @Value("${datapulse.publication.webhook-urls}") List<String> webhookUrls
     ) {
         this.publisher = publisher;
-        this.outbox = outbox;
         this.webhookUrls = List.copyOf(webhookUrls);
-        this.retryPolicy = new RetryPolicy(maxAttempts, Duration.ofSeconds(1), 2.0);
     }
 
+    // V0040 moved the retry budget into mdm_api.record_delivery_attempt, the sole write path, so
+    // that all three consumers share one definition of "spent" instead of publication having a
+    // private one. This handler no longer counts attempts: it reports whether the webhook call
+    // succeeded, and the database decides when reporting a failure becomes a dead-letter.
+    //
+    // Publication's OBSERVABLE behaviour is unchanged on purpose — mdm_delivery.pipeline_retry_budget
+    // keeps its budget at 8 and pipeline_retry_delay returns zero for this consumer, so its retry
+    // cadence stays exactly what the certified P3-I3 delivery evidence measured. Giving publication
+    // real backoff would silently re-time that evidence and is a separate, separately-certified
+    // change.
     public Outcome handle(EventEnvelope event) {
         if (webhookUrls.isEmpty()) {
             return Outcome.DELIVERED;
@@ -43,10 +42,6 @@ public class PublicationHandler {
             }
             return Outcome.DELIVERED;
         } catch (WebhookPublisher.PublicationFailedException exception) {
-            var failedAttempts = outbox.failedAttemptCount(event.tenantId(), event.eventId(), ConsumerNames.PUBLICATION) + 1;
-            if (DeliveryDecision.next(retryPolicy, failedAttempts) instanceof DeliveryDecision.DeadLetter) {
-                return Outcome.DEAD_LETTER;
-            }
             return Outcome.RETRY;
         }
     }

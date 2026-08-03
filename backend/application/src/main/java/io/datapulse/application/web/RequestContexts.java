@@ -37,19 +37,28 @@ public class RequestContexts {
         if (claimed != null) {
             roles.addAll(claimed);
         }
+        addMappedRoles(roles, jwt.getClaimAsStringList("realm_roles"));
         var scope = jwt.getClaimAsString("scope");
-        if (scope != null) {
-            for (var token : scope.split(" ")) {
-                switch (token) {
-                    case "mdm:steward" -> roles.add("data_steward");
-                    case "mdm:change" -> roles.add("data_editor");
-                    case "mdm:model" -> roles.add("model_designer");
-                    case "mdm:ingest" -> roles.add("integration_service");
-                    default -> { }
-                }
+        if (scope != null) addMappedRoles(roles, java.util.List.of(scope.split(" ")));
+        return roles;
+    }
+
+    private static void addMappedRoles(java.util.Set<String> roles, java.util.List<String> claims) {
+        if (claims == null) return;
+        for (var token : claims) {
+            switch (token) {
+                case "mdm:steward" -> roles.add("data_steward");
+                case "mdm:change" -> roles.add("data_editor");
+                case "mdm:model" -> roles.add("model_designer");
+                case "mdm:ingest" -> roles.add("integration_service");
+                // Administrative operation of the platform itself, kept separate from daily
+                // stewardship. mdm_api.redrive_pipeline_event verifies this role against
+                // mdm_security.actor_role_binding, which app_runtime cannot write, so the
+                // scope/realm claim alone is never sufficient — the database is the authority.
+                case "mdm:configure" -> roles.add("platform_operator");
+                default -> { }
             }
         }
-        return roles;
     }
 
     // Raw OAuth scope membership check (distinct from rolesOf's mdm:steward -> data_steward business

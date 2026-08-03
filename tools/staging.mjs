@@ -70,6 +70,7 @@ export const STAGING = {
   ingestSub: "10000000-0000-0000-0000-000000000001",
   reviewerSub: "10000000-0000-0000-0000-000000000002",
   executorSub: "10000000-0000-0000-0000-000000000003",
+  integrationSub: "10000000-0000-0000-0000-000000000004",
   tenant2Sub: "20000000-0000-0000-0000-000000000001",
   // Consumer Delivery confidential clients (client_credentials). The delivery-admin client holds
   // ONLY mdm:delivery-admin (no publication authority); consumers hold ONLY mdm:consume.
@@ -162,17 +163,26 @@ function genSecrets() {
 // reviewer's OIDC subject to data_steward in tenant 1, via the app_admin login (app_runtime
 // cannot write actor_role_binding). Idempotent — safe to re-run.
 function bootstrapRoleBindings(env) {
-  const sql = [
-    `SET datapulse.tenant_id = '${STAGING.tenant1}';`,
-    `SET datapulse.actor_id = 'staging-role-admin';`,
-    `SELECT mdm_api.grant_actor_role('${STAGING.tenant1}'::uuid, 'staging-role-admin',`,
-    `  gen_random_uuid(), gen_random_uuid(), gen_random_uuid(),`,
-    `  '${STAGING.reviewerSub}', 'data_steward', 'P2-I2 staging bootstrap: reviewer is a data steward');`,
-  ].join(" ");
-  const result = compose(env, ["exec", "-T", "database", "psql", "-v", "ON_ERROR_STOP=1",
-    "-U", "app_admin", "-d", "datapulse", "-c", sql], { capture: true });
-  if (result.status !== 0) die(`role-binding bootstrap failed: ${(result.stdout || "") + (result.stderr || "")}`);
-  log("bootstrap: reviewer subject bound to data_steward (tenant 1) via app_admin");
+  const bindings = [
+    [STAGING.reviewerSub, "data_steward", "P2-I2 staging bootstrap: reviewer is a data steward"],
+    // V0040: mdm_api.redrive_pipeline_event verifies the operator role against this binding rather
+    // than trusting the token's mdm:configure scope, so the administrative identity needs a real
+    // one or every redrive is refused with 42501.
+    [STAGING.integrationSub, "platform_operator", "P2-I5-C1 staging bootstrap: integration specialist operates the pipeline"],
+  ];
+  for (const [subject, role, reason] of bindings) {
+    const sql = [
+      `SET datapulse.tenant_id = '${STAGING.tenant1}';`,
+      `SET datapulse.actor_id = 'staging-role-admin';`,
+      `SELECT mdm_api.grant_actor_role('${STAGING.tenant1}'::uuid, 'staging-role-admin',`,
+      `  gen_random_uuid(), gen_random_uuid(), gen_random_uuid(),`,
+      `  '${subject}', '${role}', '${reason}');`,
+    ].join(" ");
+    const result = compose(env, ["exec", "-T", "database", "psql", "-v", "ON_ERROR_STOP=1",
+      "-U", "app_admin", "-d", "datapulse", "-c", sql], { capture: true });
+    if (result.status !== 0) die(`role-binding bootstrap failed for ${subject}: ${(result.stdout || "") + (result.stderr || "")}`);
+  }
+  log(`bootstrap: ${bindings.length} actor role bindings ensured (tenant 1) via app_admin`);
 }
 
 function up() {

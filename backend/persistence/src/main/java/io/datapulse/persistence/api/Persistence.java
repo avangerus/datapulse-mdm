@@ -13,6 +13,7 @@ import io.datapulse.persistence.internal.JdbcModelReadPort;
 import io.datapulse.persistence.internal.JdbcApprovalReadPort;
 import io.datapulse.persistence.internal.JdbcOutboxPort;
 import io.datapulse.persistence.internal.JdbcOverrideReadPort;
+import io.datapulse.persistence.internal.JdbcPipelineOpsPort;
 import io.datapulse.persistence.internal.JdbcQualityReadPort;
 import io.datapulse.persistence.internal.JdbcSourceConfigReadPort;
 import io.datapulse.persistence.internal.JdbcStewardshipReadPort;
@@ -36,6 +37,7 @@ public final class Persistence implements AutoCloseable {
     private final ApprovalReadPort approvals;
     private final SourceConfigReadPort sourceConfig;
     private final OpsReadPort ops;
+    private final PipelineOpsPort pipelineOps;
 
     Persistence(Db db, Db workerDb, int deliveryCleanupChunkRows, int deliveryCleanupMaxChunksPerTick) {
         this.db = db;
@@ -51,13 +53,16 @@ public final class Persistence implements AutoCloseable {
         this.ingestion = new JdbcIngestionReadPort(db);
         this.worker = new JdbcWorkerReadPort(db);
         // Only the global cross-tenant worker calls (claim/expire) run on the app_worker pool.
-        this.outbox = new JdbcOutboxPort(db, workerDb);
+        this.outbox = new JdbcOutboxPort(workerDb);
         this.quality = new JdbcQualityReadPort(db);
         this.overrides = new JdbcOverrideReadPort(db, workerDb);
         this.approvals = new JdbcApprovalReadPort(db);
         this.sourceConfig = new JdbcSourceConfigReadPort(db);
         // Cross-tenant read-only observability aggregates (V0039) run on the worker pool too.
         this.ops = new JdbcOpsReadPort(workerDb);
+        // The operator's quarantine inventory and redrive are tenant-bound and actor-bound, so
+        // unlike the fleet-wide ops aggregates they run on the runtime pool.
+        this.pipelineOps = new JdbcPipelineOpsPort(db);
     }
 
     public AtomicMutationStore mutations() {
@@ -98,6 +103,10 @@ public final class Persistence implements AutoCloseable {
 
     public QualityReadPort quality() {
         return quality;
+    }
+
+    public PipelineOpsPort pipelineOps() {
+        return pipelineOps;
     }
 
     public OverrideReadPort overrides() {

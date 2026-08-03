@@ -55,6 +55,9 @@ public class OpsMetrics implements AutoCloseable {
 
     private final Map<String, AtomicLong> backlogCount = new ConcurrentHashMap<>();
     private final Map<String, AtomicLong> backlogOldestSeconds = new ConcurrentHashMap<>();
+    private final Map<String, AtomicLong> quarantinedEvents = new ConcurrentHashMap<>();
+    private final Map<String, AtomicLong> quarantinedOldestSeconds = new ConcurrentHashMap<>();
+    private final Map<String, AtomicLong> retryingEvents = new ConcurrentHashMap<>();
     private final AtomicLong subscriptionsActive = new AtomicLong();
     private final AtomicLong freshnessStale = new AtomicLong();
     private final AtomicLong ackFailed = new AtomicLong();
@@ -130,6 +133,24 @@ public class OpsMetrics implements AutoCloseable {
             Gauge.builder("datapulse.pipeline.backlog.oldest.seconds", oldest, AtomicLong::get)
                     .tag("consumer", consumer)
                     .description("Age of the oldest actionable backlog event for this consumer").register(registry);
+            // V0040 terminal quarantine. Cardinality stays fixed at 3 consumers; the event and
+            // tenant identifiers behind these counts are reachable only through the tenant-bound
+            // operator inventory, never as a label.
+            var quarantined = quarantinedEvents.computeIfAbsent(consumer, key -> new AtomicLong());
+            var quarantinedOldest = quarantinedOldestSeconds.computeIfAbsent(consumer, key -> new AtomicLong());
+            var retrying = retryingEvents.computeIfAbsent(consumer, key -> new AtomicLong());
+            Gauge.builder("datapulse.pipeline.quarantined.events", quarantined, AtomicLong::get)
+                    .tag("consumer", consumer)
+                    .description("Events held in terminal quarantine after spending their retry budget — awaiting an operator redrive")
+                    .register(registry);
+            Gauge.builder("datapulse.pipeline.quarantined.oldest.seconds", quarantinedOldest, AtomicLong::get)
+                    .tag("consumer", consumer)
+                    .description("Age of the oldest quarantined event; a rising value means nobody is triaging")
+                    .register(registry);
+            Gauge.builder("datapulse.pipeline.retrying.events", retrying, AtomicLong::get)
+                    .tag("consumer", consumer)
+                    .description("Actionable events that have already failed at least once — the signal that precedes a quarantine")
+                    .register(registry);
         }
         Gauge.builder("datapulse.delivery.subscriptions.active", subscriptionsActive, AtomicLong::get).register(registry);
         Gauge.builder("datapulse.delivery.freshness.stale", freshnessStale, AtomicLong::get)
@@ -143,8 +164,11 @@ public class OpsMetrics implements AutoCloseable {
         Gauge.builder("datapulse.delivery.snapshots.failed", snapshotsFailed, AtomicLong::get).register(registry);
         Gauge.builder("datapulse.delivery.reclaimed.pending.cleanup", reclaimedPending, AtomicLong::get)
                 .description("RECLAIMED snapshots with residual payload (bounded-GC work queue depth)").register(registry);
+        // This legacy gauge is intentionally publication-only. Matching and golden quarantine
+        // use datapulse.pipeline.quarantined.events{consumer}; keeping the old gauge narrow avoids
+        // making a non-publication failure page the publication SLO.
         Gauge.builder("datapulse.delivery.dead.letter.events", deadLetterEvents, AtomicLong::get)
-                .description("Distinct dead-lettered (tenant,event,consumer) triples — must stay 0").register(registry);
+                .description("Distinct currently-quarantined publication triples — must stay 0").register(registry);
         Gauge.builder("datapulse.db.size.bytes", dbSizeBytes, AtomicLong::get).register(registry);
         Gauge.builder("datapulse.ops.refresh.last.success.epoch.seconds", refreshLastSuccessEpoch, AtomicLong::get)
                 .description("Epoch seconds of the last successful observability refresh sweep").register(registry);
@@ -186,6 +210,12 @@ public class OpsMetrics implements AutoCloseable {
                 backlogCount.computeIfAbsent(entry.consumer(), key -> new AtomicLong()).set(entry.backlogCount());
                 backlogOldestSeconds.computeIfAbsent(entry.consumer(), key -> new AtomicLong())
                         .set(Math.round(entry.oldestAgeSeconds()));
+            }
+            for (var entry : ops.pipelineQuarantine()) {
+                quarantinedEvents.computeIfAbsent(entry.consumer(), key -> new AtomicLong()).set(entry.quarantinedEvents());
+                quarantinedOldestSeconds.computeIfAbsent(entry.consumer(), key -> new AtomicLong())
+                        .set(Math.round(entry.oldestQuarantinedSeconds()));
+                retryingEvents.computeIfAbsent(entry.consumer(), key -> new AtomicLong()).set(entry.retryingEvents());
             }
             var summary = ops.deliverySummary();
             subscriptionsActive.set(summary.subscriptionsActive());

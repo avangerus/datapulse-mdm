@@ -1,5 +1,10 @@
 # Upgrade (не zero-downtime)
 
+Для миграций V0040–V0042 действует обязательный **no-overlap**: старый application/worker
+останавливается и подтверждается остановленным **до** применения миграций и до любого redrive.
+Generation fence делает устаревший ACK безопасным, но не отменяет побочный эффект, который
+старый worker мог выполнить до ACK. Rolling upgrade со смешанными worker-версиями запрещён.
+
 **Предусловия:** maintenance window; go/no-go чеклист (README §6) — в т.ч. СВЕЖИЙ
 проверенный бэкап (это и есть план отката при миграциях); целевой коммит назван
 владельцем; прочитан [rollback.md](rollback.md).
@@ -19,8 +24,16 @@
    git log --oneline <старый>..<целевой> -- database/migrations   # есть ли НОВЫЕ миграции?
    ```
 
-3. Если новых миграций НЕТ → шаг 5. Если ЕСТЬ — применить их к работающей БД
-   ДО перезапуска приложения, по одной, в порядке номеров:
+3. Если новых миграций НЕТ → шаг 5. Если ЕСТЬ — сначала остановить старый application/worker
+   и проверить, что ни один старый worker не продолжает тикать:
+   ```
+   docker compose -p datapulse-staging -f deploy/compose.yaml -f deploy/compose.staging.yaml stop application
+   docker compose -p datapulse-staging -f deploy/compose.yaml -f deploy/compose.staging.yaml ps application
+   ```
+   В выводе не должно быть работающего `application`; при сомнении — STOP и дождаться
+   завершения/истечения старых worker leases по [incident-pipeline-quarantine.md](incident-pipeline-quarantine.md).
+   Только после этого применить миграции к остановленной application при работающей БД,
+   по одной, в порядке номеров:
    ```
    node tools/migration-checksum.mjs database/migrations/V00XX__<имя>.sql
    ```
@@ -32,7 +45,8 @@
    **Ожидается:** завершение без ERROR. При ERROR → [failed-migration.md](failed-migration.md),
    НЕ переходить к шагу 5.
 
-4. Повторить шаг 3 для каждой новой миграции по возрастанию номера.
+4. Повторить шаг 3 для каждой новой миграции по возрастанию номера. До запуска нового
+   application не выполнять redrive и не возвращать старый worker в работу.
 
 5. Пересобрать и перезапустить приложение (даунтайм начинается здесь):
    ```

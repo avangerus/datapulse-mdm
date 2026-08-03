@@ -153,6 +153,7 @@ const PROTECTED_PATHS = [
   "tools/upgrade-probe.mjs",
   "tools/delivery-v0030-upgrade.mjs",
   "tools/delivery-v0034-upgrade.mjs",
+  "tools/delivery-v0040-upgrade.mjs",
   "tools/delivery-reference-consumer.mjs",
   "tools/delivery-ack-gc-barrier.mjs",
   "tools/delivery-ack-recovery-barrier.mjs",
@@ -186,7 +187,7 @@ const CHECKSUMS_PATH = "database/migrations/checksums.json";
 // resolved directly against tmpdir() below and folded into the Bash name
 // pattern like every other frozen artifact.
 const LOCK_FILE_NAME = "datapulse-full-gate.lock";
-const PROTECTED_NAME_PATTERN = /(?:full-gate-runner\.mjs|quality-gate\.mjs|full-gate\.mjs|render-contracts\.mjs|migration-checksum\.mjs|e2e-phase1\.mjs|probe-runner\.mjs|probe-concurrency\.mjs|upgrade-probe\.mjs|delivery-v0030-upgrade\.mjs|delivery-v0034-upgrade\.mjs|delivery-reference-consumer\.mjs|delivery-ack-gc-barrier\.mjs|delivery-ack-recovery-barrier\.mjs|delivery-bounded-gc-barrier\.mjs|delivery-s3b-capacity\.mjs|delivery-gate-proof-mutation-battery\.mjs|numeric-boundary-corpus\.mjs|numeric-golden-vectors\.json|probes-v(?:14|15|16)\.sql|pre-tool\.mjs|stop-gate\.mjs|verify-invariants\.sql|quality-gates\.yml|settings\.json|checksums\.json|datapulse-full-gate\.lock|presentation-s1-acceptance\.mjs|presentation-s1-upgrade\.mjs|ops-v0039-upgrade\.mjs|backup\.mjs|restore\.mjs|ops-observability-acceptance\.mjs|dr-restore-acceptance\.mjs|release-dr-gate\.mjs)|\.claude[\\/]|frontend[\\/]src[\\/]generated/i;
+const PROTECTED_NAME_PATTERN = /(?:full-gate-runner\.mjs|quality-gate\.mjs|full-gate\.mjs|render-contracts\.mjs|migration-checksum\.mjs|e2e-phase1\.mjs|probe-runner\.mjs|probe-concurrency\.mjs|upgrade-probe\.mjs|delivery-v0030-upgrade\.mjs|delivery-v0034-upgrade\.mjs|delivery-v0040-upgrade\.mjs|delivery-reference-consumer\.mjs|delivery-ack-gc-barrier\.mjs|delivery-ack-recovery-barrier\.mjs|delivery-bounded-gc-barrier\.mjs|delivery-s3b-capacity\.mjs|delivery-gate-proof-mutation-battery\.mjs|numeric-boundary-corpus\.mjs|numeric-golden-vectors\.json|probes-v(?:14|15|16)\.sql|pre-tool\.mjs|stop-gate\.mjs|verify-invariants\.sql|quality-gates\.yml|settings\.json|checksums\.json|datapulse-full-gate\.lock|presentation-s1-acceptance\.mjs|presentation-s1-upgrade\.mjs|ops-v0039-upgrade\.mjs|backup\.mjs|restore\.mjs|ops-observability-acceptance\.mjs|dr-restore-acceptance\.mjs|release-dr-gate\.mjs)|\.claude[\\/]|frontend[\\/]src[\\/]generated/i;
 
 // Normalise to forward slashes AFTER resolve() — on win32 resolve() emits
 // backslashes, which would defeat the forward-slash path checks below.
@@ -383,7 +384,7 @@ if (tool === "Bash") {
     // exact node invocation, which the gate itself (and a human) must still
     // be able to run.
     const ALLOWED = [
-      /^node\s+(?:\.\/)?tools[\\/](?:quality-gate|full-gate|render-contracts|migration-checksum|probe-runner|probe-concurrency|delivery-v0030-upgrade|delivery-v0034-upgrade|delivery-reference-consumer|delivery-ack-gc-barrier|delivery-ack-recovery-barrier|delivery-bounded-gc-barrier|delivery-s3b-capacity|delivery-gate-proof-mutation-battery|presentation-s1-acceptance|presentation-s1-upgrade|ops-v0039-upgrade|backup|restore|ops-observability-acceptance|dr-restore-acceptance|release-dr-gate)\.mjs(?:\s+[\w.\\/:"-]+)*\s*$/i,
+      /^node\s+(?:\.\/)?tools[\\/](?:quality-gate|full-gate|render-contracts|migration-checksum|probe-runner|probe-concurrency|delivery-v0030-upgrade|delivery-v0034-upgrade|delivery-v0040-upgrade|delivery-reference-consumer|delivery-ack-gc-barrier|delivery-ack-recovery-barrier|delivery-bounded-gc-barrier|delivery-s3b-capacity|delivery-gate-proof-mutation-battery|presentation-s1-acceptance|presentation-s1-upgrade|ops-v0039-upgrade|backup|restore|ops-observability-acceptance|dr-restore-acceptance|release-dr-gate)\.mjs(?:\s+[\w.\\/:"-]+)*\s*$/i,
     ];
     const singleCommand = !/[;&|\r\n]|\$\(|`|[<>]\(/.test(command.replace(/\|\|/g, ";"));
     if (!(singleCommand && ALLOWED.some((rule) => rule.test(command.trim())))) {

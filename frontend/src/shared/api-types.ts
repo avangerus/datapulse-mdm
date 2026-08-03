@@ -5,6 +5,39 @@ export type AcceptedCommand = Readonly<{
   status: "accepted";
 }>;
 
+export type PipelineBusinessReferenceTarget = Readonly<{
+  resourceType: string;
+  resourceId: Uuid;
+  entityType?: string;
+}>;
+
+export type PipelineBusinessReference = Readonly<{
+  label: string;
+  context?: string;
+  target?: PipelineBusinessReferenceTarget;
+}>;
+
+export type PipelineQuarantineEntry = Readonly<{
+  eventId: Uuid;
+  consumer: string;
+  eventType: string;
+  aggregateType: string;
+  aggregateId: Uuid;
+  correlationId?: Uuid | null;
+  occurredAt: string;
+  quarantinedAt: string;
+  attempts: number;
+  lastErrorCode?: string | null;
+  failureClass?: "event" | "infrastructure" | null;
+  redriveCount: number;
+  businessReference?: PipelineBusinessReference;
+}>;
+
+export type PipelineQuarantinePage = Readonly<{
+  items: readonly PipelineQuarantineEntry[];
+  nextPageToken?: string | null;
+}>;
+
 export type Problem = Readonly<{
   type: string;
   title: string;

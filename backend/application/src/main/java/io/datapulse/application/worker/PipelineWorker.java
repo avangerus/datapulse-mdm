@@ -27,6 +27,7 @@ public class PipelineWorker {
     private final MatchingHandler matching;
     private final GoldenHandler golden;
     private final PublicationHandler publication;
+    private final PipelineFailureClassifier classifier;
     private final WorkerHeartbeat heartbeat;
     private final MeterRegistry meters;
     private final int batchSize;
@@ -38,6 +39,7 @@ public class PipelineWorker {
             MatchingHandler matching,
             GoldenHandler golden,
             PublicationHandler publication,
+            PipelineFailureClassifier classifier,
             WorkerHeartbeat heartbeat,
             MeterRegistry meters,
             @Value("${datapulse.pipeline.batch-size}") int batchSize
@@ -48,6 +50,7 @@ public class PipelineWorker {
         this.matching = matching;
         this.golden = golden;
         this.publication = publication;
+        this.classifier = classifier;
         this.heartbeat = heartbeat;
         this.meters = meters;
         this.batchSize = batchSize;
@@ -104,13 +107,25 @@ public class PipelineWorker {
         for (var event : outbox.claim(consumer, batchSize)) {
             eventContext(event, consumer);
             try {
-                handler.accept(event);
-                acknowledge(event, consumer, "delivered", null);
+                try {
+                    handler.accept(event);
+                } catch (RuntimeException exception) {
+                    var classification = classifier.classify(exception);
+                    log.warn("consumer {} failed on event {} ({}): {}",
+                            consumer, event.eventId(), classification.errorCode(), exception.getMessage());
+                    // Only the handler belongs in the event-failure classifier. A successful
+                    // handler followed by a failed ACK must not be turned into a retryable event
+                    // attempt: the business side effect may already be committed. The ACK error
+                    // propagates to poll(), which marks the worker unhealthy and retries safely
+                    // through the deterministic command idempotency key.
+                    acknowledge(event, consumer, "retryable-failure", classification.errorCode(),
+                            classification.failureClass().wireName());
+                    countProcessed(consumer, "retryable-failure");
+                    countFailure(consumer, classification);
+                    continue;
+                }
+                acknowledge(event, consumer, "delivered", null, null);
                 countProcessed(consumer, "delivered");
-            } catch (RuntimeException exception) {
-                log.warn("consumer {} failed on event {}: {}", consumer, event.eventId(), exception.getMessage());
-                acknowledge(event, consumer, "retryable-failure", exception.getClass().getSimpleName());
-                countProcessed(consumer, "retryable-failure");
             } finally {
                 clearEventContext();
             }
@@ -123,9 +138,13 @@ public class PipelineWorker {
             try {
                 var outcome = publication.handle(event);
                 switch (outcome) {
-                    case DELIVERED -> acknowledge(event, ConsumerNames.PUBLICATION, "delivered", null);
-                    case RETRY -> acknowledge(event, ConsumerNames.PUBLICATION, "retryable-failure", "webhook-failure");
-                    case DEAD_LETTER -> acknowledge(event, ConsumerNames.PUBLICATION, "dead-lettered", "retry-budget-exhausted");
+                    case DELIVERED -> acknowledge(event, ConsumerNames.PUBLICATION, "delivered", null, null);
+                    // A webhook that refuses THIS event is event-class: that is what preserves
+                    // publication's certified budget of 8 followed by a dead-letter. Calling it
+                    // infrastructure would exempt it from the budget and make publication retry
+                    // for ever — a regression of already-accepted P3-I3 behaviour.
+                    case RETRY -> acknowledge(event, ConsumerNames.PUBLICATION, "retryable-failure", "webhook-failure",
+                            PipelineFailureClassifier.FailureClass.EVENT.wireName());
                 }
                 meters.counter("datapulse.publication.outcomes", "outcome", outcome.name().toLowerCase()).increment();
             } finally {
@@ -134,8 +153,25 @@ public class PipelineWorker {
         }
     }
 
+    // The status here is what the WORKER reported, not what the database derived: whether a
+    // reported failure became a quarantine is answered by datapulse.pipeline.quarantined.events,
+    // which is read straight from the log of record instead of from the worker's intent.
     private void countProcessed(String consumer, String status) {
         meters.counter("datapulse.pipeline.processed", "consumer", consumer, "status", status).increment();
+    }
+
+    // Fixed, low-cardinality labels only: consumer (3 values) x classification (2 values).
+    private void countFailure(String consumer, PipelineFailureClassifier.Classification classification) {
+        meters.counter("datapulse.pipeline.failures",
+                "consumer", consumer,
+                "classification", classification.failureClass().wireName()).increment();
+        if (!classification.recognised()) {
+            // The classifier's ignorance must be an alertable signal, never silence: an
+            // unrecognised failure defaults to infrastructure, which does not spend the event
+            // budget, so without this counter a new exception type could quietly restore the very
+            // unbounded-retry behaviour this correction removes.
+            meters.counter("datapulse.pipeline.unclassified.failures").increment();
+        }
     }
 
     // Worker-side diagnostic context: log lines emitted while handling an event carry the same
@@ -156,11 +192,12 @@ public class PipelineWorker {
         MDC.remove("consumer");
     }
 
-    private void acknowledge(EventEnvelope event, String consumer, String status, String errorCode) {
-        try {
-            outbox.recordAttempt(event.tenantId(), event.eventId(), consumer, 0, status, errorCode);
-        } catch (RuntimeException exception) {
-            log.error("cannot record delivery attempt for event {}: {}", event.eventId(), exception.getMessage());
-        }
+    // A failure to RECORD the attempt is no longer swallowed. Once the retry budget is derived
+    // from the attempt log, an acknowledgement that silently disappears means the budget never
+    // advances and the poison event survives the whole correction. Letting it propagate reaches
+    // poll()'s fence, which marks the heartbeat FAILED — an observable, alertable state — and the
+    // next tick retries; the deterministic idempotency key makes re-running the handler safe.
+    private void acknowledge(EventEnvelope event, String consumer, String status, String errorCode, String failureClass) {
+        outbox.recordAttempt(event.tenantId(), event.eventId(), consumer, status, errorCode, event.claimId(), failureClass);
     }
 }
