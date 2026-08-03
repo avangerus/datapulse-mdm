@@ -269,14 +269,14 @@ export function PipelineQuarantineScreen(_props: PipelineQuarantineScreenProps) 
                 <table className="dp-table">
                   <thead>
                     <tr>
-                      <th>Событие</th>
-                      <th>Объект</th>
-                      <th>Обработчик</th>
-                      <th>Причина</th>
-                      <th>Попытки</th>
-                      <th>Возвраты</th>
-                      <th>В карантине</th>
-                      <th aria-label="Действия" />
+                      <th scope="col">Событие</th>
+                      <th scope="col">Объект</th>
+                      <th scope="col">Обработчик</th>
+                      <th scope="col">Причина</th>
+                      <th scope="col">Попытки</th>
+                      <th scope="col">Возвраты</th>
+                      <th scope="col">В карантине</th>
+                      <th scope="col" aria-label="Действия" />
                     </tr>
                   </thead>
                   <tbody>

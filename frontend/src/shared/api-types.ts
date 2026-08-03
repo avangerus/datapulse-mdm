@@ -207,6 +207,7 @@ export type ChangeRequestSummary = Readonly<{
 
 export type ChangeRequestDetail = ChangeRequestSummary &
   Readonly<{
+    entityType: string;
     changes: readonly ChangeOperation[];
   }>;
 

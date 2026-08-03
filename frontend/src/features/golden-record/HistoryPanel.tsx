@@ -4,8 +4,9 @@ import { readContext } from "../../platform/session";
 import type { EntityVersionPage, GoldenRecord } from "../../shared/api-types";
 import { useApiQuery } from "../../shared/use-api";
 import { label } from "../../shared/i18n";
+import { useEntityPresentation } from "../../shared/model-presentation";
 import { Badge, EmptyState, Panel, QueryView, statusTone } from "../../shared/ui/primitives";
-import { formatDateTime, formatPercent } from "../../shared/format";
+import { formatDateTime, formatPercent, formatValue } from "../../shared/format";
 
 export type HistoryPanelProps = Readonly<{
   entityType: string;
@@ -13,6 +14,7 @@ export type HistoryPanelProps = Readonly<{
 }>;
 
 export function HistoryPanel(props: HistoryPanelProps) {
+  const presentation = useEntityPresentation(props.entityType);
   const { state } = useApiQuery(
     () =>
       invoke<EntityVersionPage>("listEntityVersions", readContext(), {
@@ -40,12 +42,12 @@ export function HistoryPanel(props: HistoryPanelProps) {
             <table className="dp-table">
               <thead>
                 <tr>
-                  <th>Версия</th>
-                  <th>Статус</th>
-                  <th>ЖЦ</th>
-                  <th>Качество</th>
-                  <th>Рассчитана</th>
-                  <th>Опубликована</th>
+                  <th scope="col">Версия</th>
+                  <th scope="col">Статус</th>
+                  <th scope="col">ЖЦ</th>
+                  <th scope="col">Качество</th>
+                  <th scope="col">Рассчитана</th>
+                  <th scope="col">Опубликована</th>
                 </tr>
               </thead>
               <tbody>
@@ -72,7 +74,36 @@ export function HistoryPanel(props: HistoryPanelProps) {
       </QueryView>
       {selectedVersion === undefined ? null : (
         <QueryView state={detail.state}>
-          {(data) => (data === undefined ? null : <pre>{JSON.stringify(data.payload, null, 2)}</pre>)}
+          {(data) => {
+            if (data === undefined) return null;
+            const attributes = Object.entries(data.payload);
+            return (
+              <Panel title={`Значения версии ${selectedVersion}`}>
+                {attributes.length === 0 ? (
+                  <EmptyState message="Значения не заполнены" />
+                ) : (
+                  <div className="dp-table-scroll">
+                    <table className="dp-table">
+                      <thead>
+                        <tr>
+                          <th scope="col">Атрибут</th>
+                          <th scope="col">Значение</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {attributes.map(([attribute, value]) => (
+                          <tr key={attribute}>
+                            <td>{presentation.attributeLabel(attribute)}</td>
+                            <td>{formatValue(value, presentation.attributeType(attribute))}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </Panel>
+            );
+          }}
         </QueryView>
       )}
     </Panel>

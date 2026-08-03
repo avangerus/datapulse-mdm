@@ -1456,10 +1456,11 @@
       "ChangeRequestDetail": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["changeRequestId", "entityId", "status", "baseVersion", "reason", "requestedBy", "createdAt", "changes"],
+        "required": ["changeRequestId", "entityId", "entityType", "status", "baseVersion", "reason", "requestedBy", "createdAt", "changes"],
         "properties": {
           "changeRequestId": { "$ref": "#/components/schemas/Uuid" },
           "entityId": { "$ref": "#/components/schemas/Uuid" },
+          "entityType": { "$ref": "#/components/schemas/Identifier" },
           "status": { "$ref": "#/components/schemas/ChangeRequestStatus" },
           "baseVersion": { "type": "integer", "minimum": 1 },
           "reason": { "type": "string" },

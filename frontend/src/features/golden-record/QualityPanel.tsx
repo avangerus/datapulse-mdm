@@ -22,6 +22,7 @@ export type QualityPanelProps = Readonly<{
   entityId: string;
   /** Model-driven attribute label (S1 presentation contract), passed by the owning screen. */
   attributeLabel: (pathOrName: string) => string;
+  attributeType: (pathOrName: string) => import("../../shared/api-types").PublishedAttribute["type"] | undefined;
   onChanged?: () => void;
 }>;
 
@@ -148,7 +149,7 @@ export function QualityPanel(props: QualityPanelProps) {
                             <Badge tone={severityTone(item.severity)}>{label("severity", item.severity)}</Badge>
                           </td>
                           <td>{item.message}</td>
-                          <td>{formatValue(item.actualValue)}</td>
+                          <td>{formatValue(item.actualValue, item.attributePath === undefined ? undefined : props.attributeType(item.attributePath))}</td>
                           <td>
                             <Badge tone={statusTone(item.status)}>{label("qualityIssueStatus", item.status)}</Badge>
                           </td>

@@ -8,6 +8,8 @@ export type AttributeTableProps = Readonly<{
   payload: Record<string, unknown>;
   /** Model-driven attribute label (S1 presentation contract), passed by the owning screen. */
   attributeLabel: (pathOrName: string) => string;
+  /** Declared published-model type; absent only for an unknown attribute/model. */
+  attributeType: (pathOrName: string) => import("../../shared/api-types").PublishedAttribute["type"] | undefined;
 }>;
 
 function sourceText(entry: AttributeProvenance): string {
@@ -48,7 +50,7 @@ export function AttributeTable(props: AttributeTableProps) {
                 <tr key={`${entry.attributePath}-${entry.sourceRecordVersionId}`}>
                   <td>{props.attributeLabel(entry.attributePath)}</td>
                   <td>
-                    <b>{formatValue(value)}</b>
+                    <b>{formatValue(value, props.attributeType(entry.attributePath))}</b>
                   </td>
                   <td>
                     <span className="dp-source-chip">

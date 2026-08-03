@@ -16,6 +16,7 @@ public interface ChangeReadPort {
     record ChangeRequestView(
             UUID changeRequestId,
             UUID masterEntityId,
+            String entityType,
             String status,
             long baseVersion,
             String reason,

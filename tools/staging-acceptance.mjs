@@ -182,9 +182,16 @@ const supplierModel = {
   domain: "procurement",
   entityType: "supplier",
   version: 1,
+  presentation: {
+    domainLabel: "Закупки",
+    singularLabel: "Поставщик",
+    pluralLabel: "Поставщики",
+    titleAttribute: "legalName",
+    listAttributes: ["taxId"],
+  },
   attributes: [
-    { name: "legalName", type: "string", required: true, classification: "internal", searchable: true },
-    { name: "taxId", type: "string", required: true, classification: "confidential", searchable: true },
+    { name: "legalName", type: "string", required: true, classification: "internal", searchable: true, label: "Юридическое наименование" },
+    { name: "taxId", type: "string", required: true, classification: "confidential", searchable: true, label: "ИНН" },
     { name: "registrationNumber", type: "string", required: false, classification: "confidential" },
   ],
   matching: {
@@ -219,18 +226,51 @@ const supplierModel = {
 // Ensure the "supplier" model is published under tenant1 (idempotent across
 // re-runs of this script against a long-lived staging stack).
 async function ensureSupplierModelPublished(token) {
+  const hasRequiredLabels = (model) => {
+    const attributes = model?.definition?.attributes;
+    const labelFor = (name) => attributes?.find((attribute) => attribute?.name === name)?.label;
+    return labelFor("legalName") === "Юридическое наименование" && labelFor("taxId") === "ИНН";
+  };
+  const hasRequiredPresentation = (model) => {
+    const presentation = model?.definition?.presentation;
+    return model?.status === "published"
+      && presentation?.domainLabel === supplierModel.presentation.domainLabel
+      && presentation?.singularLabel === supplierModel.presentation.singularLabel
+      && presentation?.pluralLabel === supplierModel.presentation.pluralLabel
+      && presentation?.titleAttribute === "legalName"
+      && Array.isArray(presentation?.listAttributes)
+      && presentation.listAttributes.length === 1
+      && presentation.listAttributes[0] === "taxId"
+      && hasRequiredLabels(model);
+  };
+
+  const current = await api("GET", "/models/supplier", token);
+  if (current.status === 200 && hasRequiredPresentation(current.body)) return current.body;
+  if (current.status !== 200 && current.status !== 404) {
+    throw new Error(`GET /models/supplier returned ${current.status}: ${JSON.stringify(current.body)}`);
+  }
+
   const list = await api("GET", "/models", token, undefined, 200);
   const existing = (list.body.items ?? []).find((model) => model.modelId === "supplier");
-  if (existing && existing.status === "published") return existing;
   if (!existing) {
     await api("POST", "/models", token, { modelId: "supplier", definition: supplierModel }, 202);
     await api("POST", "/models/supplier/publish", token, { baseVersion: 1, reason: "staging acceptance: publish supplier model" }, 202);
   } else {
-    await api("POST", "/models/supplier/publish", token, { baseVersion: existing.latestVersion, reason: "staging acceptance: publish supplier model" }, 202);
+    const existingLatestVersion = existing.latestVersion;
+    await api("POST", "/models", token, { modelId: "supplier", definition: supplierModel }, 202);
+    const version = await poll(`supplier model version after ${existingLatestVersion}`, async () => {
+      const after = await api("GET", "/models", token, undefined, 200);
+      const model = (after.body.items ?? []).find((item) => item.modelId === "supplier");
+      return model && model.latestVersion > existingLatestVersion ? model.latestVersion : null;
+    });
+    await api("POST", "/models/supplier/publish", token, { baseVersion: version, reason: "staging acceptance: publish supplier model" }, 202);
   }
-  const after = await api("GET", "/models", token, undefined, 200);
-  const published = (after.body.items ?? []).find((model) => model.modelId === "supplier");
-  if (!published || published.status !== "published") throw new Error(`supplier model did not reach published status: ${JSON.stringify(published)}`);
+
+  const published = await poll("supplier model published with presentation", async () => {
+    const after = await api("GET", "/models/supplier", token);
+    return after.status === 200 && hasRequiredPresentation(after.body) ? after.body : null;
+  });
+  if (!published) throw new Error("supplier model did not reach published status with the required presentation");
   return published;
 }
 
@@ -293,9 +333,11 @@ async function main() {
     });
     // P3-I1: the master-records list summary now projects the business key (ИНН) and active source
     // systems so the UI list can show them without an N+1 fetch. Assert both are populated.
-    if (entity.taxId !== "7707083893") throw new Error(`entity summary taxId is ${JSON.stringify(entity.taxId)}, expected 7707083893 (list taxId projection)`);
+    const taxIdSummary = entity.summaryValues?.find((summary) => summary.attribute === "taxId");
+    if (!taxIdSummary) throw new Error(`entity summaryValues is missing the taxId entry, expected an attribute="taxId" summary with value 7707083893`);
+    if (taxIdSummary.value !== "7707083893") throw new Error(`entity summaryValues taxId value is ${JSON.stringify(taxIdSummary.value)}, expected 7707083893`);
     if (!(entity.sourceSystems ?? "").includes("staging-acceptance")) throw new Error(`entity summary sourceSystems is ${JSON.stringify(entity.sourceSystems)}, expected to include "staging-acceptance"`);
-    return `source record ${externalId} ingested under tenant1 by ingest-user (app_worker pipeline ran) -> golden entity ${entity.entityId} v${entity.version}, state=${entity.lifecycleState}, ИНН=${entity.taxId}, источники=${entity.sourceSystems}`;
+    return `source record ${externalId} ingested under tenant1 by ingest-user (app_worker pipeline ran) -> golden entity ${entity.entityId} v${entity.version}, state=${entity.lifecycleState}, ИНН=${taxIdSummary.value}, источники=${entity.sourceSystems}`;
   });
 
   // ---- Check 3: tenant isolation ----
@@ -312,8 +354,8 @@ async function main() {
       throw new Error("tenant2-user's JWT (different tenant_id) unexpectedly saw tenant1's entity in the list endpoint");
     }
     const asTenant2Direct = await api("GET", `/entities/supplier/${entity.entityId}`, tokens.tenant2);
-    if (asTenant2Direct.status < 400) {
-      throw new Error(`tenant2-user unexpectedly read tenant1's golden record directly (status ${asTenant2Direct.status})`);
+    if (asTenant2Direct.status !== 404) {
+      throw new Error(`tenant2-user direct GET of tenant1's golden record returned HTTP ${asTenant2Direct.status}; expected exactly HTTP 404`);
     }
     return `tenant1 (reviewer-user, tenant_id=${STAGING.tenant1}) sees entity ${entity.entityId}; tenant2-user (tenant_id=${STAGING.tenant2}) sees neither in the list (0 items) nor by direct GET (${asTenant2Direct.status})`;
   });
@@ -332,12 +374,12 @@ async function main() {
     await api("POST", `/change-requests/${changeRequestId}/submit`, tokens.executor, undefined, 202);
 
     const selfApprove = await api("POST", `/change-requests/${changeRequestId}/approve`, tokens.executor, { reason: "self-approval attempt" });
-    if (selfApprove.status < 400) throw new Error(`executor-user (author) approving their own change request was NOT rejected (status ${selfApprove.status})`);
+    if (selfApprove.status !== 403) throw new Error(`executor-user (author) self-approval returned HTTP ${selfApprove.status}; expected exactly HTTP 403`);
 
     await api("POST", `/change-requests/${changeRequestId}/approve`, tokens.reviewer, { reason: "independent review: legal name correction verified" }, 202);
 
     const selfPublish = await api("POST", `/change-requests/${changeRequestId}/publish`, tokens.executor, undefined);
-    if (selfPublish.status < 400) throw new Error(`executor-user (author) publishing their own approved change request was NOT rejected (status ${selfPublish.status})`);
+    if (selfPublish.status !== 403) throw new Error(`executor-user (author) self-publication returned HTTP ${selfPublish.status}; expected exactly HTTP 403`);
 
     await api("POST", `/change-requests/${changeRequestId}/publish`, tokens.reviewer, undefined, 202);
     publishedGolden = await poll("published golden record after independent publication", async () => {

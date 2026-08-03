@@ -174,6 +174,7 @@ function GoldenRecordScreenBody(props: BodyProps) {
                     provenance={golden.provenance}
                     payload={golden.payload}
                     attributeLabel={presentation.attributeLabel}
+                    attributeType={presentation.attributeType}
                   />
                 </Panel>
               ) : null}
@@ -187,6 +188,7 @@ function GoldenRecordScreenBody(props: BodyProps) {
                   entityType={props.entityType}
                   entityId={props.entityId}
                   attributeLabel={presentation.attributeLabel}
+                  attributeType={presentation.attributeType}
                   onChanged={goldenQuery.reload}
                 />
               ) : null}
@@ -287,6 +289,7 @@ function GoldenRecordScreenBody(props: BodyProps) {
                     baseVersion={golden.version}
                     payload={golden.payload}
                     attributeLabel={presentation.attributeLabel}
+                    attributeType={presentation.attributeType}
                     onCreated={() => {
                       goldenQuery.reload();
                       requestsQuery.reload();
@@ -307,6 +310,7 @@ function GoldenRecordScreenBody(props: BodyProps) {
                       entityId={props.entityId}
                       payload={golden.payload}
                       attributeLabel={presentation.attributeLabel}
+                      attributeType={presentation.attributeType}
                       onChanged={goldenQuery.reload}
                     />
                   </details>

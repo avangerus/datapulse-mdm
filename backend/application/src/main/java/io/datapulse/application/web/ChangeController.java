@@ -177,6 +177,7 @@ public class ChangeController {
         return new ChangeRequestDetailResponse(
                 view.changeRequestId(),
                 view.masterEntityId(),
+                view.entityType(),
                 view.status(),
                 view.baseVersion(),
                 view.reason(),
@@ -238,6 +239,7 @@ public class ChangeController {
     public record ChangeRequestDetailResponse(
             UUID changeRequestId,
             UUID entityId,
+            String entityType,
             String status,
             long baseVersion,
             String reason,

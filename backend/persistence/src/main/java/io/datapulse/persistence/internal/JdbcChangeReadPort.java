@@ -24,11 +24,13 @@ public final class JdbcChangeReadPort implements ChangeReadPort {
     public Page<ChangeRequestView> listChangeRequests(TenantId tenantId, Optional<UUID> entityId, Optional<String> status, int pageSize, int offset) {
         return db.inTransaction(tenantId, connection -> {
             var conditions = new ArrayList<String>();
-            entityId.ifPresent(id -> conditions.add("master_entity_id = ?"));
-            status.ifPresent(value -> conditions.add("status = ?"));
+            entityId.ifPresent(id -> conditions.add("cr.master_entity_id = ?"));
+            status.ifPresent(value -> conditions.add("cr.status = ?"));
             var where = conditions.isEmpty() ? "" : "WHERE " + String.join(" AND ", conditions);
-            var sql = "SELECT id, master_entity_id, status, base_version, reason, requested_by, created_at, decided_by, decided_at, patch FROM mdm_data.change_request "
-                    + where + " ORDER BY created_at DESC LIMIT ? OFFSET ?";
+            var sql = "SELECT cr.id, cr.master_entity_id, me.entity_type, cr.status, cr.base_version, cr.reason, cr.requested_by, cr.created_at, cr.decided_by, cr.decided_at, cr.patch"
+                    + " FROM mdm_data.change_request cr"
+                    + " JOIN mdm_data.master_entity me ON me.tenant_id = cr.tenant_id AND me.id = cr.master_entity_id "
+                    + where + " ORDER BY cr.created_at DESC LIMIT ? OFFSET ?";
             try (var statement = connection.prepareStatement(sql)) {
                 var index = 1;
                 if (entityId.isPresent()) statement.setObject(index++, entityId.get());
@@ -49,8 +51,10 @@ public final class JdbcChangeReadPort implements ChangeReadPort {
     @Override
     public Optional<ChangeRequestView> changeRequest(TenantId tenantId, UUID changeRequestId) {
         return db.inTransaction(tenantId, connection -> {
-            var sql = "SELECT id, master_entity_id, status, base_version, reason, requested_by, created_at, decided_by, decided_at, patch"
-                    + " FROM mdm_data.change_request WHERE id = ?";
+            var sql = "SELECT cr.id, cr.master_entity_id, me.entity_type, cr.status, cr.base_version, cr.reason, cr.requested_by, cr.created_at, cr.decided_by, cr.decided_at, cr.patch"
+                    + " FROM mdm_data.change_request cr"
+                    + " JOIN mdm_data.master_entity me ON me.tenant_id = cr.tenant_id AND me.id = cr.master_entity_id"
+                    + " WHERE cr.id = ?";
             try (var statement = connection.prepareStatement(sql)) {
                 statement.setObject(1, changeRequestId);
                 try (var resultSet = statement.executeQuery()) {
@@ -72,6 +76,7 @@ public final class JdbcChangeReadPort implements ChangeReadPort {
         return new ChangeRequestView(
                 resultSet.getObject("id", UUID.class),
                 resultSet.getObject("master_entity_id", UUID.class),
+                resultSet.getString("entity_type"),
                 resultSet.getString("status"),
                 resultSet.getLong("base_version"),
                 resultSet.getString("reason"),

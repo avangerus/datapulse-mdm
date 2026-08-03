@@ -7,6 +7,7 @@ export type ComparisonMatrixProps = Readonly<{
   right: SourceRecordPreview;
   /** Model-driven attribute label (S1 presentation contract), passed by the owning screen. */
   attributeLabel: (pathOrName: string) => string;
+  attributeType: (pathOrName: string) => import("../../shared/api-types").PublishedAttribute["type"] | undefined;
 }>;
 
 function attributeKeys(
@@ -42,11 +43,17 @@ export function ComparisonMatrix(props: ComparisonMatrixProps) {
         {keys.map((key) => {
           const leftPresent = Object.prototype.hasOwnProperty.call(props.left.payload, key);
           const rightPresent = Object.prototype.hasOwnProperty.call(props.right.payload, key);
-          const leftText = formatValue(props.left.payload[key]);
-          const rightText = formatValue(props.right.payload[key]);
+          const type = props.attributeType(key);
+          const leftText = formatValue(props.left.payload[key], type);
+          const rightText = formatValue(props.right.payload[key], type);
 
           const both = leftPresent && rightPresent;
-          const matches = both && leftText === rightText;
+          // A shared summary (for example, two objects with two fields) is not proof that the
+          // structured source values match. Without a structured comparator in 1.0, preserve a
+          // conservative "различие" instead of claiming equality from presentation text.
+          const matches = both && (type === "object" || type === "collection" || type === "reference"
+            ? Object.is(props.left.payload[key], props.right.payload[key])
+            : leftText === rightText);
           const cellClass = !both ? "" : matches ? "dp-cell-match" : "dp-cell-conflict";
           const verdict = !both ? (
             <Badge tone="info">—</Badge>
