@@ -42,8 +42,9 @@
 //     installer simultaneously is OUTSIDE the in-repo threat model — no in-repo
 //     artifact can anchor against its own filesystem owner.
 
-import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 
@@ -56,9 +57,62 @@ const RUNNER_PATH = join(root, "tools", "full-gate-runner.mjs");
 // runner itself is intentionally changed and re-reviewed. quality-gate re-derives
 // the runner's actual sha256 and asserts it equals THIS pin; verify-bundle's
 // MANIFEST independently records the same runner sha for the pre-install check.
-const RUNNER_SHA256 = "4846103ebfb6cabf5ee329807f1e064be7adc6f43a2159ec7cd1afd618af4b62";
+const RUNNER_SHA256 = "0baa80d5dcfb2c8e17be21ce74d66a9869eaefcd1733c3d651e21f5bc241346b";
 
 const startedAt = Date.now();
+const LOCK_PATH = join(tmpdir(), "datapulse-full-gate.lock");
+const LOCK_MAX_AGE_MS = 45 * 60_000;
+const rootLockToken = { pid: process.pid, uuid: randomUUID(), createdAt: Date.now(), purpose: "full-gate-root" };
+let holdsRootLock = false;
+
+function readLock() {
+  try { return JSON.parse(readFileSync(LOCK_PATH, "utf8")); } catch { return null; }
+}
+
+function processAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch { return false; }
+}
+
+function lockIsStale(token) {
+  return !processAlive(token?.pid)
+    || typeof token.createdAt !== "number"
+    || Date.now() - token.createdAt > LOCK_MAX_AGE_MS;
+}
+
+function releaseRootLock() {
+  if (!holdsRootLock) return;
+  const token = readLock();
+  if (token?.uuid === rootLockToken.uuid) {
+    try { rmSync(LOCK_PATH, { force: true }); } catch { /* best effort on process exit */ }
+  }
+  holdsRootLock = false;
+}
+
+function failRoot(message) {
+  releaseRootLock();
+  process.stderr.write(`\nFULL GATE ROOT: ${message}\n`);
+  process.exit(1);
+}
+
+function acquireRootLock() {
+  try {
+    writeFileSync(LOCK_PATH, JSON.stringify(rootLockToken), { flag: "wx" });
+    holdsRootLock = true;
+    return;
+  } catch (error) {
+    if (error.code !== "EEXIST") failRoot(`cannot create shared lock ${LOCK_PATH} (${error.message}); refusing to run`);
+  }
+  const token = readLock();
+  if (token === null) failRoot(`shared lock ${LOCK_PATH} is unreadable or partially written; refusing to guess ownership`);
+  if (lockIsStale(token)) failRoot(`shared lock ${LOCK_PATH} is stale; inspect the owner and remove it manually before retrying`);
+  failRoot(`a live full-gate or bundle install already owns ${LOCK_PATH}; refusing to overlap evidence`);
+}
+
+// Hold the shared lock BEFORE reading the runner bytes. The installer uses the same
+// lock, so a byte swap cannot occur between this root's hash and its child spawn.
+process.on("exit", releaseRootLock);
+acquireRootLock();
 
 // (1)+(2): read the exact bytes we will run and gate on the reviewed pin. There is
 // no self-attestation and no fallback — an unreadable or mismatched runner is RED.
@@ -80,7 +134,11 @@ process.stdout.write(`[full-gate] trust-root: inner runner ${RUNNER_REL} matches
 
 // (3): spawn the SAME file whose bytes were just verified. This is the only
 // component permitted to run the runner on a canonical path.
-const result = spawnSync(process.execPath, [RUNNER_PATH], { stdio: "inherit", cwd: root });
+const result = spawnSync(process.execPath, [RUNNER_PATH], {
+  stdio: "inherit",
+  cwd: root,
+  env: { ...process.env, FULL_GATE_ROOT_LOCK: "1" },
+});
 if (result.error) {
   process.stderr.write(`\nFULL GATE ROOT: inner runner failed to start (${result.error.message}).\n`);
   process.exit(1);

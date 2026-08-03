@@ -34,7 +34,9 @@ const versions = JSON.parse(readFileSync(join(ROOT, "versions.json"), "utf8"));
 const IMG = `postgres:${versions.postgres}-alpine${versions.alpine}`;
 const TENANT = "11111111-1111-1111-1111-111111111111";
 const ALL = readdirSync(MIG).filter((f) => /^V\d{4}__.*\.sql$/.test(f)).sort();
-const UP_TO_V0038 = ALL.filter((f) => !/^V0039__/.test(f));
+// The populated upgrade must apply exactly V0001..V0038 first. Filtering only "not V0039"
+// accidentally pulled later migrations into the pre-upgrade corpus once V0040+ existed.
+const UP_TO_V0038 = ALL.filter((f) => Number(f.slice(1, 5)) < 39);
 
 // =====================================================================
 // Child-proof completion receipt (mirrors tools/delivery-v0034-upgrade.mjs): the child writes

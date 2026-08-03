@@ -37,8 +37,10 @@
 //     There is no result file and no adoption path (removed from the prior
 //     proposed version, which is exactly the defect audit-5 flags: adopting a
 //     foreign PASS means a run that never executed its own stages can exit 0).
-//     An empty or partially written lock is never treated as stale (only a
-//     fully-written token whose PID is dead is reclaimed).
+//     An empty or partially written lock is never treated as stale. A fully-written
+//     stale token is reported fail-closed for manual inspection/removal; automatic
+//     delete/reacquire would let two reclaimers remove a fresh lock between their read
+//     and exclusive-create attempts.
 //  3. SIGINT/SIGTERM are handled: the handler tears down the EXACT resources
 //     this run created — recorded in `activeResources` as they are created
 //     ({ composeFiles, env, projectName } for a compose stack and/or
@@ -168,6 +170,7 @@ import { verifyBarrierReceipt } from "./delivery-ack-gc-barrier.mjs";
 import { verifyAckRecoveryReceipt } from "./delivery-ack-recovery-barrier.mjs";
 import { verifyBoundedGcReceipt } from "./delivery-bounded-gc-barrier.mjs";
 import { verifyDeliveryV34UpgradeReceipt } from "./delivery-v0034-upgrade.mjs";
+import { verifyDeliveryV0040UpgradeReceipt } from "./delivery-v0040-upgrade.mjs";
 import { verifyCapacityReceipt } from "./delivery-s3b-capacity.mjs";
 import { verifyPresentationS1AcceptanceReceipt } from "./presentation-s1-acceptance.mjs";
 import { verifyPresentationS1UpgradeReceipt } from "./presentation-s1-upgrade.mjs";
@@ -262,6 +265,17 @@ const deliveryV34UpgradeReceipt = {
   secret: randomBytes(32).toString("hex"),
   observeNonce: randomBytes(24).toString("hex"),
   observeMark: "[delivery-v0034-upgrade-observed]",
+};
+
+// P2-I5-C1: the bounded retry/quarantine/redrive populated-upgrade oracle is a
+// mandatory standard child-proof stage. Its receipt proves the exact live
+// checks; its observed nonce makes a real child spawn the primary anchor.
+const deliveryV40UpgradeReceipt = {
+  path: join(tmpdir(), `datapulse-delivery-v0040-upgrade-receipt-${runId}.json`),
+  challenge: randomBytes(24).toString("hex"),
+  secret: randomBytes(32).toString("hex"),
+  observeNonce: randomBytes(24).toString("hex"),
+  observeMark: "[delivery-v0040-upgrade-observed]",
 };
 
 // P3-I3-S3c: the deterministic bounded-GC serialization barrier (tools/delivery-bounded-gc-barrier.mjs) is
@@ -503,8 +517,9 @@ const LOCK_MAX_AGE_MS = 45 * 60_000;
 // reports true forever and the lock can never be reclaimed. A lock whose
 // `createdAt` is older than the run deadline cannot possibly still be a live
 // full-gate run (every run either finishes or is bounded by that same
-// ceiling), so it is treated as stale and reclaimable regardless of whether
-// its recorded pid currently happens to be alive.
+// ceiling), so it is reported as stale and requires manual inspection/removal;
+// it is never auto-deleted regardless of whether its recorded pid currently
+// happens to be alive.
 function isLockStale(token) {
   if (!processAlive(token.pid)) return true;
   if (typeof token.createdAt !== "number" || Date.now() - token.createdAt > LOCK_MAX_AGE_MS) return true;
@@ -532,13 +547,7 @@ function acquireOrWait() {
       sleep(1000);
       continue;
     }
-    if (isLockStale(token)) {
-      // Owner is dead, OR owner pid is alive but the lock is older than any
-      // real run could still legitimately be holding it (PID reuse): reclaim
-      // once and retry.
-      try { rmSync(lockFile, { force: true }); } catch { /* raced */ }
-      continue;
-    }
+    if (isLockStale(token)) throw new Error(`stale full-gate lock at ${lockFile}; inspect the owner and remove it manually before retrying`);
     // A live, fresh run owns the lock. Wait for it to release, then
     // re-attempt acquisition ourselves. We NEVER read a result file and NEVER
     // adopt the other run's PASS/FAIL — this run always executes the full
@@ -548,10 +557,7 @@ function acquireOrWait() {
       sleep(3000);
       const current = readToken(lockFile);
       if (current === null || current.uuid !== waitingOn) break; // released; go re-acquire
-      if (isLockStale(current)) {
-        try { rmSync(lockFile, { force: true }); } catch { /* raced */ }
-        break;
-      }
+      if (isLockStale(current)) throw new Error(`stale full-gate lock at ${lockFile}; inspect the owner and remove it manually before retrying`);
     }
   }
   throw new Error(`timed out waiting for the full-gate lock (${lockFile}); if a run crashed, remove it manually`);
@@ -873,6 +879,21 @@ async function stageDeliveryV34Upgrade() {
   }
 }
 
+// P2-I5-C1: V0039 -> V0040 proves the bounded pipeline retry, quarantine and
+// redrive contract on populated data. Use the same observed child-proof path as
+// the other frozen upgrade oracles; a child exit code or a parent-made receipt
+// is not sufficient to record this mandatory stage.
+async function stageDeliveryV40Upgrade() {
+  log("5i2/7 delivery-v0040-upgrade", "bounded pipeline retry/quarantine/redrive upgrade probe (tools/delivery-v0040-upgrade.mjs): clean V0001..V0042 install + populated V0039->V0042");
+  const v40Namespace = `delivery-v0040-upgrade-${runId}-`;
+  activeResources.dbContainerNamePrefixes = [...activeResources.dbContainerNamePrefixes, v40Namespace];
+  try {
+    await runChildProofStage("delivery-v0040-upgrade", "tools/delivery-v0040-upgrade.mjs", deliveryV40UpgradeReceipt, verifyDeliveryV0040UpgradeReceipt, childProofEnv(deliveryV40UpgradeReceipt, "DELIVERY_V40_UPGRADE", { PROBE_CONTAINER_NAMESPACE: v40Namespace }));
+  } finally {
+    activeResources.dbContainerNamePrefixes = activeResources.dbContainerNamePrefixes.filter((prefix) => prefix !== v40Namespace);
+  }
+}
+
 // P3-I3-S3c: the deterministic bounded-GC serialization barrier — a MANDATORY STANDARD child-proof stage
 // proving the split retention GC (reclaim_one tombstone under a units-of-ms SNAP hold + advisory-lock-free
 // chunked cleanup) serialises correctly (G1-G8) against a throwaway postgres. Same observed child-proof
@@ -1075,7 +1096,7 @@ function stageE2E() {
 // quality-gate.mjs can verify each receipt's HMAC, not just its presence.
 // This is the ONLY place that secret is ever handed to another process.
 function verifyMandatoryStageReceipts() {
-  log("mandatory-stages", `verifying runtime receipts for run ${runId} (probes, probe-concurrency, upgrade, delivery-upgrade, delivery-v0034-upgrade, barrier, ack-recovery, bounded-gc-barrier, presentation-acceptance, presentation-upgrade, ops-v0039-upgrade, e2e, numeric-corpus${RELEASE ? ", capacity" : ""})`);
+  log("mandatory-stages", `verifying runtime receipts for run ${runId} (probes, probe-concurrency, upgrade, delivery-upgrade, delivery-v0034-upgrade, barrier, ack-recovery, bounded-gc-barrier, presentation-acceptance, presentation-upgrade, ops-v0039-upgrade, delivery-v0040-upgrade, e2e, numeric-corpus${RELEASE ? ", capacity" : ""})`);
   // The child-proof stages (delivery-upgrade, barrier, ack-recovery) require quality-gate to
   // INDEPENDENTLY re-verify the CHILD-produced receipt and re-derive the proof the stage receipt must be
   // bound to; hand it the child receipt path/challenge/secret so a parent that self-issued a stage
@@ -1089,6 +1110,7 @@ function verifyMandatoryStageReceipts() {
   const { path: arPath, challenge: arChallenge, secret: arSecret } = ackRecoveryReceipt;
   const { path: bgPath, challenge: bgChallenge, secret: bgSecret } = boundedGcBarrierReceipt;
   const { path: v34Path, challenge: v34Challenge, secret: v34Secret } = deliveryV34UpgradeReceipt;
+  const { path: v40Path, challenge: v40Challenge, secret: v40Secret } = deliveryV40UpgradeReceipt;
   const { path: capPath, challenge: capChallenge, secret: capSecret } = capacityReceipt;
   const { path: paPath, challenge: paChallenge, secret: paSecret } = presentationAcceptanceReceipt;
   const { path: puPath, challenge: puChallenge, secret: puSecret } = presentationUpgradeReceipt;
@@ -1116,6 +1138,9 @@ function verifyMandatoryStageReceipts() {
       DELIVERY_V34_UPGRADE_RECEIPT_PATH: v34Path,
       DELIVERY_V34_UPGRADE_RECEIPT_CHALLENGE: v34Challenge,
       DELIVERY_V34_UPGRADE_RECEIPT_SECRET: v34Secret,
+      DELIVERY_V40_UPGRADE_RECEIPT_PATH: v40Path,
+      DELIVERY_V40_UPGRADE_RECEIPT_CHALLENGE: v40Challenge,
+      DELIVERY_V40_UPGRADE_RECEIPT_SECRET: v40Secret,
       S3B_CAPACITY_RECEIPT_PATH: capPath,
       S3B_CAPACITY_RECEIPT_CHALLENGE: capChallenge,
       S3B_CAPACITY_RECEIPT_SECRET: capSecret,
@@ -1134,7 +1159,11 @@ function verifyMandatoryStageReceipts() {
 
 const startedAt = Date.now();
 log("start", `run id ${runId}`);
-acquireOrWait();
+// The external trust-root acquires the shared lock before hashing this runner,
+// closing the installer-vs-hash TOCTOU window. Direct child execution keeps the
+// legacy lock path for diagnostics, but the canonical root-owned path does not
+// double-acquire it.
+if (process.env.FULL_GATE_ROOT_LOCK !== "1") acquireOrWait();
 
 try {
   stagePolicy();
@@ -1163,6 +1192,8 @@ try {
   await stagePresentationUpgrade();
   // P2-I4 outcome A: the V0039 observability-functions oracle, same pattern.
   await stageOpsV39Upgrade();
+  // P2-I5-C1: the V0040 pipeline retry/quarantine/redrive oracle is mandatory after the V0039 baseline.
+  await stageDeliveryV40Upgrade();
   stageComposeSmoke();
   stageE2E();
   // P3-I3-S3b/S3c: the heavy 100k capacity certification runs ONLY in release mode, as the last stage.
@@ -1186,6 +1217,7 @@ try {
   try { rmSync(ackRecoveryReceipt.path, { force: true }); } catch { /* best effort */ }
   try { rmSync(boundedGcBarrierReceipt.path, { force: true }); } catch { /* best effort */ }
   try { rmSync(deliveryV34UpgradeReceipt.path, { force: true }); } catch { /* best effort */ }
+  try { rmSync(deliveryV40UpgradeReceipt.path, { force: true }); } catch { /* best effort */ }
   try { rmSync(capacityReceipt.path, { force: true }); } catch { /* best effort */ }
   try { rmSync(presentationAcceptanceReceipt.path, { force: true }); } catch { /* best effort */ }
   try { rmSync(presentationUpgradeReceipt.path, { force: true }); } catch { /* best effort */ }

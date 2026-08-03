@@ -8,7 +8,8 @@
 //     are EXECUTE-able by app_worker ONLY (never app_runtime, never PUBLIC); the frozen V0032
 //     reclaim_delivery_snapshots(integer) is still present and app_worker-executable (byte-identical,
 //     unused by production but kept for the S3a oracles); V0034/V0035 introduced NO new table, column or
-//     RLS policy in mdm_delivery (only the functions).
+//     RLS policy in mdm_delivery (only the functions) — measured as a DELTA across exactly those two
+//     migrations rather than as an absolute count (see the note at the check itself).
 //
 //   PHASE 2 — POPULATED V0033 -> V0034 -> V0035 UPGRADE. Apply V0001..V0033, then SEED state exactly as
 //     the pre-V0034 world would have left it: one subscription with FOUR READY snapshots (gen 100..103)
@@ -39,6 +40,11 @@ const IMG = `postgres:${versions.postgres}-alpine${versions.alpine}`;
 const TENANT = "11111111-1111-1111-1111-111111111111";
 const ALL = readdirSync(MIG).filter((f) => /^V\d{4}__.*\.sql$/.test(f)).sort();
 const UP_TO_V0033 = ALL.filter((f) => /^V00(0\d|1\d|2\d|3[0-3])__/.test(f)); // V0001..V0033
+// The two migrations whose schema delta this probe certifies, and everything after them. Expressed as
+// NUMERIC bounds, so a later migration can never silently join either set the way it could a
+// "not-V00xx" filter.
+const V0034_V0035 = ALL.filter((f) => [34, 35].includes(Number(f.slice(1, 5))));
+const AFTER_V0035 = ALL.filter((f) => Number(f.slice(1, 5)) > 35);
 
 // =====================================================================
 // Runtime-proof completion receipt (mirrors tools/delivery-v0030-upgrade.mjs). This probe is a MANDATORY
@@ -188,13 +194,31 @@ const grant = (cn, role, fn) => psql(cn, `SELECT has_function_privilege('${role}
 const snapMd5 = (cn, id) => psql(cn, `SELECT md5(to_jsonb(s)::text) FROM mdm_delivery.delivery_snapshot s WHERE id='${id}';`);
 const st = (cn, id) => psql(cn, `SELECT state||'|'||item_count||'|'||(SELECT count(*) FROM mdm_delivery.delivery_snapshot_item i WHERE i.snapshot_id=s.id)||'|'||(SELECT count(*) FROM mdm_delivery.delivery_snapshot_part p WHERE p.snapshot_id=s.id) FROM mdm_delivery.delivery_snapshot s WHERE id='${id}';`);
 const evid = (cn, id) => psql(cn, `SELECT (SELECT count(*) FROM mdm_audit.audit_event WHERE object_id='${id}' AND action='delivery-snapshot.reclaimed')||'/'||(SELECT count(*) FROM mdm_delivery.outbox_event WHERE aggregate_id='${id}' AND event_type='delivery-snapshot.reclaimed.v1');`);
+// The mdm_delivery schema surface this probe holds V0034/V0035 to. Counted as one string so the check
+// reports WHAT moved, not merely that something did. information_schema.tables covers views too, which
+// is deliberate: a view is as much new surface as a table.
+const deliverySurface = (cn) => psql(cn, `SELECT (SELECT count(*) FROM information_schema.tables WHERE table_schema='mdm_delivery')||' tables/'||(SELECT count(*) FROM information_schema.columns WHERE table_schema='mdm_delivery' AND table_name='delivery_snapshot')||' snapshot-cols';`);
 
 async function run() {
 let cleanCn, upgCn;
 try {
   // ---------- PHASE 1: clean install ----------
   cleanCn = startDb();
-  for (const f of ALL) apply(cleanCn, f);
+  // The schema invariant is measured as a DELTA across EXACTLY V0034+V0035, then the remaining
+  // migrations are applied so every other phase-1 check still runs against a full install.
+  //
+  // It used to be an ABSOLUTE pin (mdm_delivery == 14 tables, delivery_snapshot == 21 columns) taken
+  // after applying every migration. That asserted "mdm_delivery never grows again" — which is not what
+  // this check is named for, and not something any probe can promise on behalf of future work. V0040
+  // legitimately adds mdm_delivery.delivery_redrive plus the two pipeline-state views, and reddened it.
+  // A delta keeps the tripwire exactly as strict for the two migrations this oracle certifies (a stray
+  // ALTER TABLE ADD COLUMN slipping into the bounded-GC surface still fails it) while being immune to
+  // every later migration, which is the only form of the claim that can stay true.
+  for (const f of UP_TO_V0033) apply(cleanCn, f);
+  const deliverySurfaceBefore = deliverySurface(cleanCn);
+  for (const f of V0034_V0035) apply(cleanCn, f);
+  const deliverySurfaceAfter = deliverySurface(cleanCn);
+  for (const f of AFTER_V0035) apply(cleanCn, f);
   const fns = psql(cleanCn, `SELECT string_agg(proname, ',' ORDER BY proname) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='mdm_api' AND proname IN ('reclaim_one_delivery_snapshot','cleanup_reclaimed_delivery_payload');`);
   ok("clean install: both bounded-GC functions exist", fns === "cleanup_reclaimed_delivery_payload,reclaim_one_delivery_snapshot", `functions=${fns}`);
   const r1w = grant(cleanCn, "app_worker", "reclaim_one_delivery_snapshot"), r1r = grant(cleanCn, "app_runtime", "reclaim_one_delivery_snapshot");
@@ -211,13 +235,9 @@ try {
   ok("clean install: obsolete reclaim_delivery_snapshots closed (V0036: grant=f, 42501 under app_worker, body present for oracles)",
     v32w === "f" && v32present === "1" && /permission denied|42501/i.test(denied),
     `worker-exec=${v32w} (must be f); body present=${v32present}; live app_worker call -> ${denied.split("\n").find((l) => /ERROR/.test(l))?.slice(0, 70)}`);
-  // PINNED V0033-era schema invariant (not merely recorded): mdm_delivery holds exactly 14 tables and
-  // delivery_snapshot exactly 21 columns. V0034/V0035 add only functions, so ANY new delivery table or
-  // snapshot column (e.g. a future ALTER TABLE ADD COLUMN slipping into the bounded-GC surface) reddens
-  // this check instead of silently passing a non-empty count.
-  const tables = psql(cleanCn, `SELECT count(*) FROM information_schema.tables WHERE table_schema='mdm_delivery';`);
-  const cols = psql(cleanCn, `SELECT count(*) FROM information_schema.columns WHERE table_schema='mdm_delivery' AND table_name='delivery_snapshot';`);
-  ok("clean install: V0034/V0035 introduced no new table and no new delivery_snapshot column", tables === "14" && cols === "21", `mdm_delivery tables=${tables}/14, delivery_snapshot cols=${cols}/21 (pinned invariant)`);
+  ok("clean install: V0034/V0035 introduced no new table and no new delivery_snapshot column",
+    deliverySurfaceBefore === deliverySurfaceAfter,
+    `mdm_delivery surface across V0034+V0035: ${deliverySurfaceBefore} -> ${deliverySurfaceAfter} (delta must be empty)`);
   process.stdout.write(`[phase1] clean V0001..V0035 verified\n\n`);
 
   // ---------- PHASE 2: populated V0033 -> V0034 -> V0035 ----------
