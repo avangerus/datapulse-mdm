@@ -9,9 +9,11 @@
 **Актуальный checkpoint: 2026-08-03.** Поверх исторического P2-I5 baseline подготовлен
 кандидат hardening для pipeline quarantine/redrive: миграции V0040–V0042, generation-aware
 claim/ACK fence, bounded business reference, операторский экран карантина и proposed
-delivery gate. Статус этого checkpoint — **READY FOR OWNER ACCEPTANCE**, не ACCEPT/DONE и не
-релиз 1.0: active frozen gate/CI ещё не менялись, proposed bundle не установлен, живой
-staging/browser и полноценная сборка backend/frontend в этой среде не выполнены.
+delivery gate. Proposed bundle установлен через owner-authorized transaction и зафиксирован
+в active trust root (`26d7487`). Статус этого checkpoint — **READY FOR OWNER ACCEPTANCE**, не
+ACCEPT/DONE и не релиз 1.0: canonical full-gate дошёл до backend `BUILD SUCCESSFUL`, но frontend
+остановился на недоступном official npm audit endpoint; живой staging/browser и свежий NFR gate
+не завершены.
 
 - Текущий этап: `P3-I2` — Source onboarding & mapping vertical slice, **DONE (CSV-вертикаль)**: реальный
   путь интеграционного специалиста CSV→«Поставщик» через ingestion/matching/golden конвейер (см. раздел
@@ -3291,20 +3293,21 @@ matching/golden. Это новый архитектурный класс, обн
   fallback, технические UUID только в details, счётчик `Возвраты`, generation-scoped idempotency
   key и восстановление keyboard focus после Cancel. Канонический upgrade-runbook теперь требует
   остановить старый application/worker до V0040–V0042 и запрещает mixed-version redrive.
-- На текущих байтах disposable proposed V0040 oracle повторён: **39/39 PASS**. Active
-  `tools/quality-gate.mjs`: **27/27 PASS**, но это structural run без `FULL_GATE_RUN_ID`.
-  Proposed verifier подтвердил **13/13 SHA**, затем корректно отказался из-за намеренно грязного
-  дерева. `node --check`, OpenAPI/checksum JSON, `render-contracts.mjs` и `git diff --check` — PASS.
+- На текущих байтах disposable proposed V0040 oracle повторён: **39/39 PASS**. После owner-authorized
+  install active `tools/quality-gate.mjs`: **28/28 PASS** (post-install structural gate).
+  Proposed verifier подтвердил **13/13 SHA** на clean reviewed HEAD `1c18ffa`; active install
+  зафиксирован commit `26d7487`. Canonical full-gate: backend `BUILD SUCCESSFUL`; frontend
+  `npm ci`/typecheck/build диагностически прошли через mirror, но официальный `npm audit` endpoint
+  не ответил после пяти retry и поэтому canonical acceptance token не выдан.
+  `node --check`, OpenAPI/checksum JSON, `render-contracts.mjs` и `git diff --check` — PASS.
 
-Независимые финальные вердикты Codd, Norman и Hoare — **CONDITIONAL**: кодовая схема и oracle
-признаны направленно корректными, но acceptance блокируют отсутствие clean reviewed HEAD,
-owner-only install, installed proposed full-gate/CI enforcement и свежего live staging/browser
-NFR evidence. Backend/full frontend build также не выполнялись в этой среде (нет доступного
-Gradle/JDK и frontend dependencies неполны). Live UI acceptance не заявляется.
+Независимые delta-вердикты: Codd — **ACCEPT** по data/concurrency/RLS delta; Norman и Hoare —
+**CONDITIONAL** из-за отсутствия live browser, свежего canonical full-gate receipt, CI enforcement
+новых negative probes и NFR evidence. Live UI acceptance не заявляется.
 
-**Итог checkpoint: READY FOR OWNER ACCEPTANCE, не ACCEPT/DONE и не release 1.0.** Следующий
-внешний шаг — решение владельца о clean commit и установке proposed bundle; без этой авторизации
-агент не меняет active frozen trust root и не делает NAS push.
+**Итог checkpoint: READY FOR OWNER ACCEPTANCE, не ACCEPT/DONE и не release 1.0.** Следующие
+шаги: повторить canonical full-gate при доступном official npm audit, затем провести live
+staging/browser/NFR acceptance и отдельно решить frozen CI residual. NAS push не выполнялся.
 
 ## Правило завершения итерации
 
