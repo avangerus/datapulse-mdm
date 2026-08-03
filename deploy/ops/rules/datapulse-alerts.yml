@@ -53,13 +53,23 @@ groups:
         annotations:
           summary: "Oldest actionable backlog event is over 2 hours old"
           runbook: "runbooks/incident-backlog-growth.md"
+      # This frozen publication alert remains publication-only. Matching and golden quarantine
+      # use the separate fixed-cardinality alert below so a pipeline failure cannot page the
+      # publication SLO by accident.
       - alert: DataPulsePublicationDeadLetter
         expr: datapulse_delivery_dead_letter_events > 0
         for: 1m
         labels: { severity: warning }
         annotations:
-          summary: "Dead-lettered pipeline events exist (hidden publication loss)"
-          runbook: "runbooks/incident-backlog-growth.md"
+          summary: "A publication event was abandoned after exhausting its deterministic-failure budget and is held in quarantine"
+          runbook: "runbooks/incident-pipeline-quarantine.md"
+      - alert: DataPulsePipelineQuarantine
+        expr: sum by(consumer) (datapulse_pipeline_quarantined_events) > 0
+        for: 1m
+        labels: { severity: warning }
+        annotations:
+          summary: "A pipeline event is held in terminal quarantine"
+          runbook: "runbooks/incident-pipeline-quarantine.md"
 
   - name: datapulse-delivery
     rules:

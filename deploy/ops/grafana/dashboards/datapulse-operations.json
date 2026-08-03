@@ -609,6 +609,65 @@
       }
     },
     {
+      "id": 30,
+      "type": "timeseries",
+      "title": "Pipeline quarantine (events held after exhausting their retry budget)",
+      "description": "Quarantined = abandoned by that consumer and awaiting an explicit operator redrive; retrying = already failed at least once but still actionable, the signal that precedes a quarantine. Runbook: runbooks/incident-pipeline-quarantine.md",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "datapulse-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 26,
+        "w": 12,
+        "h": 7
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by(consumer) (datapulse_pipeline_quarantined_events)",
+          "legendFormat": "quarantined {{consumer}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by(consumer) (datapulse_pipeline_retrying_events)",
+          "legendFormat": "retrying {{consumer}}"
+        },
+        {
+          "refId": "C",
+          "expr": "sum by(consumer, classification) (rate(datapulse_pipeline_failures_total[5m]))",
+          "legendFormat": "failures {{consumer}}/{{classification}}"
+        },
+        {
+          "refId": "D",
+          "expr": "rate(datapulse_pipeline_unclassified_failures_total[5m])",
+          "legendFormat": "unclassified failures"
+        }
+      ],
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 8,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
       "id": 13,
       "type": "timeseries",
       "title": "Publication outcomes (rate)",

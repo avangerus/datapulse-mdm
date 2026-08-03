@@ -53,8 +53,10 @@ node tools\proposed\install-bundle.mjs <reviewed-HEAD-sha>
 1. **recover-first** — при старте, если найден незакрытый журнал предыдущего (аварийно убитого)
    прогона, сначала восстанавливается исходное состояние из его резервных копий, и только потом
    возможна новая установка.
-2. **verify** — запускает `verify-bundle.mjs <sha>` (reviewed-commit == HEAD, чистое дерево,
-   sha манифеста). При неудаче НИЧЕГО не трогает.
+2. **verify + sealed source snapshot** — общий verifier проверяет `reviewed-commit == HEAD`, чистое
+   дерево и sha-манифест, затем сохраняет под `.git/` точные проверенные байты. Перед каждым
+   `atomic install` installer повторно хеширует именно этот buffer против того же manifest и копирует
+   его; он **не** перечитывает изменяемый `tools/proposed/*` после verify. При неудаче НИЧЕГО не трогает.
 3. **journal + backup под `.git`** — до первой записи каждая цель (её исходные байты `sha256` и
    режим) сохраняется в резервную копию и в журнал `.git/datapulse-bundle-install.journal.json`;
    оба переживают убийство процесса.
@@ -80,8 +82,20 @@ node tools\proposed\install-bundle.mjs <reviewed-HEAD-sha>
    активным остаётся journal-aware `quality-gate`, обычный прогон гейта над смешанным деревом
    гарантированно красный (`INSTALL_JOURNAL`).
 
+Существующий повреждённый/неразбираемый журнал не считается отсутствующим: installer не пытается
+угадать recovery и не начинает новую установку. Сначала человек должен подтвердить/восстановить
+активные файлы и удалить журнал; до этого операция завершится fail-closed.
+
+Установка также захватывает общий `TEMP/datapulse-full-gate.lock` в том же формате, что и
+`full-gate-runner.mjs`: живой full-gate или другая установка блокируют операцию, а stale-lock
+открывает fail-closed ошибку и требует ручной проверки/удаления после подтверждения владельца.
+Автоматическое delete/reacquire не используется: поэтому byte-swap не может пересечься с доказательством,
+которое ещё выполняется на прежнем наборе файлов.
+
 После успеха — `node tools/full-gate.mjs` для полного доказательства обязательных стадий (включая
-receipt-проверку numeric-corpus), затем закоммитить установленные файлы.
+receipt-проверку numeric-corpus), затем закоммитить установленные файлы. Этот README и bundle
+являются только **proposed**: они не изменяют active CI или active full-gate и не заявляют их
+принуждение до явной человеческой установки и независимой проверки.
 
 | Файл-источник (`tools/proposed/…`) | Заменяет (активный путь) |
 |---|---|
@@ -91,6 +105,10 @@ receipt-проверку numeric-corpus), затем закоммитить ус
 | `full-gate.mjs` | `tools/full-gate.mjs` (минимальный trust-root: пин + spawn) |
 | `full-gate-runner.mjs` | `tools/full-gate-runner.mjs` (C4: внутренний runner — вся оркестрация + observer) |
 | `e2e-phase1.mjs` | `tools/e2e-phase1.mjs` |
+| `delivery-v0030-upgrade.mjs` | `tools/delivery-v0030-upgrade.mjs` (byte-identical dependency child-proof verifier) |
+| `delivery-v0034-upgrade.mjs` | `tools/delivery-v0034-upgrade.mjs` (bounded-GC child-proof oracle) |
+| `ops-v0039-upgrade.mjs` | `tools/ops-v0039-upgrade.mjs` (correct V0001..V0038 populated-upgrade oracle) |
+| `delivery-v0040-upgrade.mjs` | `tools/delivery-v0040-upgrade.mjs` (retry/quarantine/redrive child-proof oracle; V0041 checkpoint is observed before V0042) |
 | `install-bundle.mjs`, `verify-bundle.mjs`, `README.md` | не копируются — вспомогательные, для установки/ревью |
 
 Активные (не в `tools/proposed/`, но защищаемые pre-tool'ом) участники numeric-гейта —
@@ -122,8 +140,8 @@ receipt-проверку numeric-corpus), затем закоммитить ус
 2. **Сериализация прогонов и освобождение lock'а:** эксклюзивный lock-файл в TEMP с
    PID владельца. Ошибочный прогон устанавливает `process.exitCode` (не
    `process.exit`), поэтому `finally` и обработчик `exit` выполняются и lock снимается;
-   lock, оставленный мёртвым процессом, переиспользуется однократно (аудит 3: прежний
-   `process.exit(1)` в catch оставлял вечный lock).
+   lock, оставленный мёртвым процессом, диагностируется как stale и требует ручной проверки/удаления
+   (автоматический reclaim оставлял delete/reacquire race между конкурирующими процессами).
 3. **Аудит-5 — только сериализация, БЕЗ усыновления чужого результата:** прежняя
    версия (аудит 4) ждущего прогона могла прочитать `resultFile` конкурента и выйти с
    его PASS/FAIL, ни разу не выполнив ни одной стадии сама — это и есть дыра, которую
@@ -313,10 +331,9 @@ receipt-проверку numeric-corpus), затем закоммитить ус
    вместе с `FULL_GATE_RUN_ID`, в `verifyMandatoryStageReceipts()`.
 8. **Lock ограничен по времени, не только по liveness (требование 5f):**
    lock, чей `pid`-владелец жив, но чей `createdAt` старше ~45-минутного
-   потолка прогона, теперь тоже считается протухшим и переиспользуемым —
-   защита от переиспользования PID (мёртвый владелец, чей pid ОС отдала
-   другому, живому процессу, иначе удерживал бы lock вечно). Allow-list
-   владельца в `releaseLock()` не менялся.
+   потолка прогона, считается протухшим и fail-closed требует ручной проверки/удаления —
+   автоматический reclaim запрещён из-за delete/reacquire race и риска переиспользования PID.
+   Allow-list владельца в `releaseLock()` не менялся.
 
 **quality-gate.mjs:**
 9. **`gateMandatoryStagesPresent` проверяет HMAC, не только наличие
@@ -926,6 +943,22 @@ acceptance/upgrade промотируются именно этим bundle; stan
   `ops-observability-acceptance` и `dr-restore-acceptance`. Нагрузочная и soak-фазы измеряются
   десятками минут и требуют собственного disposable-стенда с корпусом.
 - `.github/workflows/quality-gates.yml` по-прежнему не меняется (прецедент Аудита-8 / S3a).
+
+### P2-I5-C1 — обязательное доказательство bounded retry / quarantine / redrive
+
+`tools/delivery-v0040-upgrade.mjs` теперь import-safe child-proof oracle: после ровно 39
+успешных live checks он печатает primary-observation строку с fresh run nonce/results digest и
+пишет HMAC receipt, привязанный к challenge, точному digest `V0040` и полному набору check names.
+`verifyDeliveryV0040UpgradeReceipt` не запускает контейнер и re-derives это доказательство в
+родителе. Любая неполная/подменённая проба, неверный secret, миграционный tamper или отсутствие
+observation оставляет mandatory stage красным.
+
+`full-gate-runner.mjs` проводит `delivery-v0040-upgrade` через observed
+`runChildProofStage`; `quality-gate.mjs` требует stage receipt, child-proof pin и реальный spawn,
+а `pre-tool.mjs` защищает oracle и разрешает только его канонический single-line node запуск.
+Bundle включает byte-identical copies `delivery-v0030-upgrade.mjs` и
+`delivery-v0040-upgrade.mjs`, поэтому relative imports runner/gate не зависят от неописанного
+активного файла; installer journal-устанавливает их вместе с их pins.
 
 ## Принципиальная граница (не решается внутри репозитория)
 

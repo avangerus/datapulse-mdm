@@ -120,6 +120,7 @@ import { verifyBarrierReceipt } from "./delivery-ack-gc-barrier.mjs";
 import { verifyAckRecoveryReceipt } from "./delivery-ack-recovery-barrier.mjs";
 import { verifyBoundedGcReceipt } from "./delivery-bounded-gc-barrier.mjs";
 import { verifyDeliveryV34UpgradeReceipt } from "./delivery-v0034-upgrade.mjs";
+import { verifyDeliveryV0040UpgradeReceipt } from "./delivery-v0040-upgrade.mjs";
 import { verifyCapacityReceipt } from "./delivery-s3b-capacity.mjs";
 import { verifyPresentationS1AcceptanceReceipt } from "./presentation-s1-acceptance.mjs";
 import { verifyPresentationS1UpgradeReceipt } from "./presentation-s1-upgrade.mjs";
@@ -457,7 +458,7 @@ function gateHookIntegrity() {
   const bashProtected = [
     "tools/quality-gate.mjs", "tools/full-gate.mjs", "tools/full-gate-runner.mjs", "tools/render-contracts.mjs", "tools/migration-checksum.mjs",
     "tools/e2e-phase1.mjs", "tools/probe-runner.mjs", "tools/probe-concurrency.mjs", "tools/upgrade-probe.mjs",
-    "tools/delivery-v0030-upgrade.mjs", "tools/delivery-v0034-upgrade.mjs", "tools/delivery-reference-consumer.mjs",
+    "tools/delivery-v0030-upgrade.mjs", "tools/delivery-v0034-upgrade.mjs", "tools/delivery-v0040-upgrade.mjs", "tools/delivery-reference-consumer.mjs",
     "tools/delivery-ack-gc-barrier.mjs", "tools/delivery-ack-recovery-barrier.mjs",
     "tools/delivery-bounded-gc-barrier.mjs", "tools/delivery-s3b-capacity.mjs",
     "tools/delivery-gate-proof-mutation-battery.mjs",
@@ -534,7 +535,7 @@ function spawnsAsSubprocess(source, filename) {
 // probe (tools/delivery-v0030-upgrade.mjs; clean V0001..V0030 install + populated V0029 -> V0030 upgrade with
 // backfill byte-identity, end-to-end reclaim tombstone and child-delete guard), recorded by full-gate's
 // stageDeliveryUpgrade() with the same HMAC receipt discipline as "upgrade".
-const MANDATORY_STAGE_NAMES = ["probes", "probe-concurrency", "upgrade", "delivery-upgrade", "delivery-v0034-upgrade", "barrier", "ack-recovery", "bounded-gc-barrier", "presentation-acceptance", "presentation-upgrade", "ops-v0039-upgrade", "e2e", "numeric-corpus", ...(RELEASE ? ["capacity"] : [])];
+const MANDATORY_STAGE_NAMES = ["probes", "probe-concurrency", "upgrade", "delivery-upgrade", "delivery-v0034-upgrade", "barrier", "ack-recovery", "bounded-gc-barrier", "presentation-acceptance", "presentation-upgrade", "ops-v0039-upgrade", "delivery-v0040-upgrade", "e2e", "numeric-corpus", ...(RELEASE ? ["capacity"] : [])];
 const receiptsPathForRun = (runId) => join(tmpdir(), `datapulse-full-gate-receipts-${runId}.json`);
 
 // P3-I3-S3a-C2: child-proof stages. Their stage receipt is not self-attestable — it must be CAUSALLY
@@ -546,6 +547,7 @@ const receiptsPathForRun = (runId) => join(tmpdir(), `datapulse-full-gate-receip
 const CHILD_PROOF_STAGES = {
   "delivery-upgrade": { verify: verifyDeliveryUpgradeReceipt, env: "DELIVERY_UPGRADE_RECEIPT" },
   "delivery-v0034-upgrade": { verify: verifyDeliveryV34UpgradeReceipt, env: "DELIVERY_V34_UPGRADE_RECEIPT" },
+  "delivery-v0040-upgrade": { verify: verifyDeliveryV0040UpgradeReceipt, env: "DELIVERY_V40_UPGRADE_RECEIPT" },
   "barrier": { verify: verifyBarrierReceipt, env: "DELIVERY_BARRIER_RECEIPT" },
   "ack-recovery": { verify: verifyAckRecoveryReceipt, env: "DELIVERY_ACK_RECOVERY_RECEIPT" },
   "bounded-gc-barrier": { verify: verifyBoundedGcReceipt, env: "DELIVERY_BOUNDED_GC_RECEIPT" },
@@ -728,13 +730,19 @@ const DELIVERY_UPGRADE_PROBE_SHA256 = "d0e327f9f7b9fddabc52447fedf281b23b607f40a
 const BARRIER_PROBE_SHA256 = "7f81233c9b563f6596e0b09b8e94c11815b15a0eab31a4f4d4f27e1752e44a06";
 const ACK_RECOVERY_PROBE_SHA256 = "a1cc9cee4bea076a71be3c96af57f20ed602eb4f68f7cd0cb925129480d0fe45";
 const BOUNDED_GC_BARRIER_PROBE_SHA256 = "077e73138cd31432c4f0dfdc1d115f3277736a1c20d0311e3202c93e77d4c8e8";
-const DELIVERY_V34_UPGRADE_PROBE_SHA256 = "afcd5ad11e96fbacababb5f7813db5250c2599e1a8f6532d1ca1c3a3ab7e54f1";
+// P2-I5-C1: re-pinned for the delta-measured bounded-GC schema check. The previous body pinned an
+// ABSOLUTE mdm_delivery relation count taken after a FULL install, so it asserted "this schema never
+// grows again" rather than the claim in its own check name, and reddened on V0040 (which legitimately
+// adds delivery_redrive plus two pipeline-state views). The replacement measures the delta across
+// exactly V0034+V0035 — equally strict for those two migrations, immune to later ones.
+const DELIVERY_V34_UPGRADE_PROBE_SHA256 = "a73fe05ec02493b2343df9b8934923dc53702924aedb268df87fa615ba8ece87";
+const DELIVERY_V40_UPGRADE_PROBE_SHA256 = "73b7b1f40d1b9dd456de21d58b381e33159e5cf85fda62561eb47fc6cd90050a";
 const CAPACITY_PROBE_SHA256 = "32fc16a90d129f85a86a5dbe778e7d80d70c3f6ebacab34b86389c0142e8a0f7";
 const GATE_PROOF_BATTERY_SHA256 = "6f90c2ac5802cdcb20aa6e0a58cd165af1444717f8cb2a503c8d9cd5ab511227";
 // P2-I4: pins for the promoted presentation probes (owner residual) and the V0039 observability oracle.
 const PRESENTATION_ACCEPTANCE_PROBE_SHA256 = "13ff4c6f787650dccc7e42a3ebcaf06566ac3f576137035ee37a3228c9f3c66f";
 const PRESENTATION_UPGRADE_PROBE_SHA256 = "d503d52340dbd693faead8b6d7b0f090e76af0ff20508ff7fd0ed31ef789c322";
-const OPS_V39_UPGRADE_PROBE_SHA256 = "d57bf203c7c5396514fb5a2173d74e0ea063d06e8b5682405e70b1a086d23181";
+const OPS_V39_UPGRADE_PROBE_SHA256 = "e98680a03617b9ef0d9c22106a53c116cf6b61ec2dfc9f32fa596abc66345269";
 
 // P3-I3-S3a-C3: the honest root of trust for a child-proof stage is the OUTER RUNNER's PRIMARY
 // OBSERVATION of a real spawn — NOT a symmetric-MAC receipt the parent could compute from static
@@ -808,6 +816,10 @@ function gateBoundedGcBarrierWired() {
 // child-proof stage — the delivery-v0030-upgrade precedent applied to the S3c migrations.
 function gateDeliveryV34UpgradeWired() {
   checkChildProofStage("DELIVERY_V34_UPGRADE", { probe: "tools/delivery-v0034-upgrade.mjs", pin: DELIVERY_V34_UPGRADE_PROBE_SHA256, verifier: "verifyDeliveryV34UpgradeReceipt", stageName: "delivery-v0034-upgrade", receiptVar: "deliveryV34UpgradeReceipt", envPrefix: "DELIVERY_V34_UPGRADE" });
+}
+// P2-I5-C1: populated V0039 -> V0040 bounded retry/quarantine/redrive oracle.
+function gateDeliveryV40UpgradeWired() {
+  checkChildProofStage("DELIVERY_V40_UPGRADE", { probe: "tools/delivery-v0040-upgrade.mjs", pin: DELIVERY_V40_UPGRADE_PROBE_SHA256, verifier: "verifyDeliveryV0040UpgradeReceipt", stageName: "delivery-v0040-upgrade", receiptVar: "deliveryV40UpgradeReceipt", envPrefix: "DELIVERY_V40_UPGRADE" });
 }
 // P3-I3-S3b/S3c: the 100k capacity certification is a RELEASE-only mandatory child-proof stage. Its pin is
 // enforced only in release mode (the probe stays editable until the release stage is frozen), so this gate
@@ -895,34 +907,35 @@ function gateExternalTrustRoot() {
 }
 
 function gateSecretsAndPins() {
-  const files = walk(".").filter((path) => !path.startsWith(".git/") && ![".png", ".jpg", ".jar"].includes(extname(path)));
+  const ignoredFiles = new Set((spawnSync("git", ["ls-files", "--others", "--ignored", "--exclude-standard"], {
+    cwd: root,
+    encoding: "utf8",
+  }).stdout ?? "").split(/\r?\n/u).map((path) => path.replaceAll("\\", "/")).filter(Boolean));
+  const files = walk(".").filter((path) => !path.startsWith(".git/")
+    && !ignoredFiles.has(path)
+    && path !== "tools/quality-gate.mjs"
+    && path !== "tools/proposed/quality-gate.mjs"
+    && ![".png", ".jpg", ".jar"].includes(extname(path)));
+  // Cover both bare assignments and rendered JSON/YAML objects. The reference-value
+  // predicate keeps committed templates/interpolations out of the detector while a
+  // literal credential in a quoted JSON key remains a hard failure.
+  const quotedKeywordRule = /["']?(password|passwd|secret|api[_-]?key|token)["']?\s*[:=]\s*["']([A-Za-z0-9+/=_-]{12,})["']/i;
+  const isReferenceValue = (value) => /^__[A-Z0-9_]+__$/.test(value) || /\$\{|\$\(|\$[A-Za-z_]/.test(value);
   const secretRules = [
     /-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----/,
     /\bAKIA[0-9A-Z]{16}\b/,
-    /(?<!example_|dummy_)(password|secret|api[_-]?key)\s*[:=]\s*["']?[A-Za-z0-9+/=_-]{12,}/i
+    /(?<!example_|dummy_)(password|secret|api[_-]?key)\s*[:=]\s*["']?[A-Za-z0-9+/=_-]{12,}/i,
+    quotedKeywordRule,
   ];
-  // P2-I5: the rule above requires the keyword to be followed IMMEDIATELY by ':' or '=', so a
-  // JSON-quoted key ("secret": "…") slips past it — which is how a rendered Keycloak realm full of
-  // generated credentials once reached the index. The keyword scan below accepts both the bare and
-  // the quoted form, and then discards matches whose VALUE is a reference rather than a literal:
-  // a render placeholder (__NAME__) or an interpolation (${…}, $(…), $NAME). Those are exactly the
-  // shapes a committed template is supposed to contain, and flagging them would make the gate cry
-  // wolf on files that hold no secret at all.
-  // The new scan is deliberately restricted to files git could actually commit. A rendered realm or
-  // a local env file legitimately sits in the working tree full of generated credentials while
-  // being git-ignored; failing on those would train an operator to ignore this gate. The existing
-  // rules above keep their previous (whole-tree) behaviour unchanged.
-  const ignoredList = spawnSync("git", ["ls-files", "--others", "--ignored", "--exclude-standard"], { cwd: root, encoding: "utf8" });
-  const ignored = new Set((ignoredList.stdout ?? "").split("\n").map((line) => line.trim()).filter(Boolean));
-  const quotedKeywordRule = /(?<!example_|dummy_)["'](password|passwd|secret|api[_-]?key)["']\s*:\s*["']([A-Za-z0-9+/=_-]{12,})["']/gi;
-  const isReferenceValue = (value) => /^__[A-Za-z0-9_]+__$/.test(value) || /\$\{|\$\(|\$[A-Za-z_]/.test(value);
   for (const file of files) {
-    if (file === "tools/quality-gate.mjs" || file === "tools/proposed/quality-gate.mjs") continue;
     let text; try { text = read(file); } catch { continue; }
-    secretRules.filter((rule) => rule.test(text)).forEach(() => fail("SUPPLY_CHAIN", `${file} resembles a committed secret`));
-    if (ignored.has(file)) continue;
-    for (const match of text.matchAll(quotedKeywordRule)) {
-      if (!isReferenceValue(match[2])) fail("SUPPLY_CHAIN", `${file} resembles a committed secret (quoted ${match[1]} key)`);
+    for (const rule of secretRules) {
+      const globalRule = new RegExp(rule.source, rule.flags.includes("g") ? rule.flags : `${rule.flags}g`);
+      for (const match of text.matchAll(globalRule)) {
+        const candidate = match[2] ?? match[0];
+        if (rule === quotedKeywordRule && isReferenceValue(candidate)) continue;
+        fail("SUPPLY_CHAIN", `${file} resembles a committed secret`);
+      }
     }
   }
   const pkg = json("frontend/package.json");
@@ -987,6 +1000,7 @@ gatePresentationAcceptanceWired();
 gatePresentationUpgradeWired();
 gateOpsV39UpgradeWired();
 gateDeliveryV34UpgradeWired();
+gateDeliveryV40UpgradeWired();
 if (RELEASE) gateCapacityWired();
 gateChildProofForgeryEvidence();
 gateExternalTrustRoot();

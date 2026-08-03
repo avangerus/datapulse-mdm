@@ -32,6 +32,25 @@ public final class JdbcOpsReadPort implements OpsReadPort {
     }
 
     @Override
+    public List<QuarantineEntry> pipelineQuarantine() {
+        return workerDb.inTransaction(null, connection -> {
+            var sql = "SELECT consumer, quarantined_events, oldest_quarantined_seconds, retrying_events"
+                    + " FROM mdm_api.ops_pipeline_quarantine()";
+            try (var statement = connection.prepareStatement(sql); var resultSet = statement.executeQuery()) {
+                var result = new ArrayList<QuarantineEntry>();
+                while (resultSet.next()) {
+                    result.add(new QuarantineEntry(
+                            resultSet.getString("consumer"),
+                            resultSet.getLong("quarantined_events"),
+                            resultSet.getDouble("oldest_quarantined_seconds"),
+                            resultSet.getLong("retrying_events")));
+                }
+                return List.copyOf(result);
+            }
+        });
+    }
+
+    @Override
     public DeliverySummary deliverySummary() {
         return workerDb.inTransaction(null, connection -> {
             var sql = "SELECT subscriptions_active, freshness_stale, ack_failed, never_installed,"

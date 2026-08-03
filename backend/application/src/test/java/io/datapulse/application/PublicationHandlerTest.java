@@ -1,15 +1,9 @@
 package io.datapulse.application;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.when;
 
 import io.datapulse.application.worker.PublicationHandler;
-import io.datapulse.delivery.api.ConsumerNames;
 import io.datapulse.delivery.api.EventEnvelope;
-import io.datapulse.delivery.api.OutboxReadPort;
 import io.datapulse.integrations.api.WebhookPublisher;
 import io.datapulse.kernel.EntityId;
 import io.datapulse.kernel.TenantId;
@@ -20,9 +14,18 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 
+/**
+ * V0040 moved the retry budget out of this handler and into
+ * {@code mdm_api.record_delivery_attempt}, so that all three consumers share ONE definition of
+ * "budget spent" instead of publication owning a private one that counted every
+ * {@code retryable-failure} ever recorded (which, after a redrive, would have dead-lettered
+ * immediately and disagreed with the log).
+ *
+ * <p>What is left to unit-test here is exactly what the handler still decides: whether the webhook
+ * call succeeded. The budget itself is proven where it now lives — against a real database, by
+ * {@code tools/delivery-v0040-upgrade.mjs} and the poison-event chaos scenario.
+ */
 final class PublicationHandlerTest {
-
-    private static final int MAX_ATTEMPTS = 3;
 
     private static EventEnvelope event() {
         return new EventEnvelope(
@@ -41,54 +44,44 @@ final class PublicationHandlerTest {
 
     @Test
     void deliversWhenNoWebhooksConfigured() {
-        var outbox = mock(OutboxReadPort.class);
         var handler = new PublicationHandler((url, published) -> {
             throw new WebhookPublisher.PublicationFailedException("must not be called");
-        }, outbox, List.of(), MAX_ATTEMPTS);
+        }, List.of());
 
         assertEquals(PublicationHandler.Outcome.DELIVERED, handler.handle(event()));
     }
 
     @Test
     void deliversToEveryConfiguredWebhook() {
-        var outbox = mock(OutboxReadPort.class);
         var calls = new AtomicInteger();
         var handler = new PublicationHandler(
                 (url, published) -> calls.incrementAndGet(),
-                outbox,
-                List.of("https://a.invalid", "https://b.invalid"),
-                MAX_ATTEMPTS);
+                List.of("https://a.invalid", "https://b.invalid"));
 
         assertEquals(PublicationHandler.Outcome.DELIVERED, handler.handle(event()));
         assertEquals(2, calls.get());
     }
 
     @Test
-    void failureConsultsPersistedCounterAndRetriesBelowBudget() {
-        var outbox = mock(OutboxReadPort.class);
-        var event = event();
-        when(outbox.failedAttemptCount(event.tenantId(), event.eventId(), ConsumerNames.PUBLICATION)).thenReturn(0);
+    void webhookFailureIsReportedAsRetryWithoutCountingAttempts() {
         var handler = new PublicationHandler((url, published) -> {
             throw new WebhookPublisher.PublicationFailedException("down");
-        }, outbox, List.of("https://a.invalid"), MAX_ATTEMPTS);
+        }, List.of("https://a.invalid"));
 
-        assertEquals(PublicationHandler.Outcome.RETRY, handler.handle(event));
-        verify(outbox).failedAttemptCount(eq(event.tenantId()), eq(event.eventId()), eq(ConsumerNames.PUBLICATION));
+        // No persisted counter is consulted: the handler is stateless about budget, which is why a
+        // fresh instance after a process restart behaves identically to a long-lived one.
+        assertEquals(PublicationHandler.Outcome.RETRY, handler.handle(event()));
     }
 
     @Test
-    void restartSurvivableCounterDeadLettersOnceBudgetIsExhausted() {
-        // Simulates a fresh handler instance (e.g. after a process restart) that has no
-        // in-memory retry state at all; the outbox-backed counter alone must be enough
-        // to make the dead-letter decision on the very first call.
-        var outbox = mock(OutboxReadPort.class);
-        var event = event();
-        when(outbox.failedAttemptCount(event.tenantId(), event.eventId(), ConsumerNames.PUBLICATION))
-                .thenReturn(MAX_ATTEMPTS - 1);
+    void oneFailingWebhookMakesTheWholeAttemptRetryable() {
+        var calls = new AtomicInteger();
         var handler = new PublicationHandler((url, published) -> {
-            throw new WebhookPublisher.PublicationFailedException("down");
-        }, outbox, List.of("https://a.invalid"), MAX_ATTEMPTS);
+            if (calls.incrementAndGet() == 2) {
+                throw new WebhookPublisher.PublicationFailedException("second endpoint down");
+            }
+        }, List.of("https://a.invalid", "https://b.invalid"));
 
-        assertEquals(PublicationHandler.Outcome.DEAD_LETTER, handler.handle(event));
+        assertEquals(PublicationHandler.Outcome.RETRY, handler.handle(event()));
     }
 }

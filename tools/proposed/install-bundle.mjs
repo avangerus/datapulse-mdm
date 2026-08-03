@@ -34,14 +34,23 @@
 //
 //   node tools/proposed/install-bundle.mjs <reviewed-HEAD-sha>
 //
-import { copyFileSync, existsSync, mkdirSync, openSync, fsyncSync, closeSync, writeFileSync, readFileSync, renameSync, rmSync, statSync, chmodSync } from "node:fs";
+import { existsSync, mkdirSync, openSync, fsyncSync, closeSync, writeFileSync, readFileSync, renameSync, rmSync, statSync, chmodSync } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
-import { join, resolve, dirname, basename } from "node:path";
+import { tmpdir } from "node:os";
+import { join, resolve, dirname, basename, relative, isAbsolute } from "node:path";
 import { spawnSync } from "node:child_process";
+import { MANIFEST, verifyBundle } from "./verify-bundle.mjs";
 
 const proposedDir = resolve(import.meta.dirname);
 const root = resolve(proposedDir, "..", "..");
 const gitDir = join(root, ".git");
+// The installer and the proposed full-gate share one serialization lock. A bundle
+// swap while a full-gate is between its policy stage and its child probes would
+// otherwise produce evidence for no coherent byte set.
+const FULL_GATE_LOCK_PATH = join(tmpdir(), "datapulse-full-gate.lock");
+const LOCK_MAX_AGE_MS = 45 * 60_000;
+const installLockToken = { pid: process.pid, uuid: randomBytes(24).toString("hex"), createdAt: Date.now(), purpose: "bundle-install" };
+let holdsInstallLock = false;
 
 // Test-only deterministic fault injection (unset in normal use). INSTALL_FAULT=crash-after-copy-<n> simulates an
 // abrupt kill (process.exit, no signal handler, no rollback) right after the n-th file copy, leaving an open
@@ -53,8 +62,49 @@ const gitDir = join(root, ".git");
 // after the non-gate restores but before the quality-gate restore (probing repeatable recovery).
 const FAULT = process.env.INSTALL_FAULT ?? "";
 const JOURNAL_PATH = join(gitDir, "datapulse-bundle-install.journal.json");
+let verifiedSnapshotDir = null;
 
-// proposed source file (in tools/proposed/) -> active target (repo-relative). ORDER MATTERS: quality-gate.mjs is
+function readSharedLock() {
+  try { return JSON.parse(readFileSync(FULL_GATE_LOCK_PATH, "utf8")); } catch { return null; }
+}
+
+function processAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch { return false; }
+}
+
+function sharedLockIsStale(token) {
+  return !processAlive(token?.pid)
+    || typeof token.createdAt !== "number"
+    || Date.now() - token.createdAt > LOCK_MAX_AGE_MS;
+}
+
+function releaseSharedLock() {
+  if (!holdsInstallLock) return;
+  const token = readSharedLock();
+  if (token?.uuid === installLockToken.uuid) {
+    try { rmSync(FULL_GATE_LOCK_PATH, { force: true }); } catch { /* best effort on process exit */ }
+  }
+  holdsInstallLock = false;
+}
+
+function acquireSharedLock() {
+  try {
+    writeFileSync(FULL_GATE_LOCK_PATH, JSON.stringify(installLockToken), { flag: "wx" });
+    holdsInstallLock = true;
+    return;
+  } catch (error) {
+    if (error.code !== "EEXIST") die(`cannot create shared full-gate lock: ${error.message}`);
+  }
+  const token = readSharedLock();
+  if (token === null) die("shared full-gate lock is unreadable or partially written; refusing to guess ownership");
+  if (!sharedLockIsStale(token)) {
+    die(`a live full-gate or bundle install already owns ${FULL_GATE_LOCK_PATH}; wait for it to finish`);
+  }
+  die(`shared full-gate lock is stale; inspect the owner and remove ${FULL_GATE_LOCK_PATH} manually before retrying`);
+}
+
+// sealed proposed source file (under .git) -> active target (repo-relative). ORDER MATTERS: quality-gate.mjs is
 // installed FIRST (so its INSTALL_JOURNAL guard is live for the rest of the transaction) and, in rollback,
 // restored LAST (so the guard stays red until every other file is back to its original bytes).
 const FILES = [
@@ -71,11 +121,29 @@ const FILES = [
   // tree until recovery completes.
   ["full-gate-runner.mjs", "tools/full-gate-runner.mjs"],
   ["e2e-phase1.mjs", "tools/e2e-phase1.mjs"],
+  // The proposed runner/quality gate import these child-proof upgrade oracles by
+  // relative path. Install the reviewed byte-identical copies transactionally so
+  // the bundle never relies on an unmanifested active dependency.
+  ["delivery-v0030-upgrade.mjs", "tools/delivery-v0030-upgrade.mjs"],
+  // P2-I5-C1: the bounded-GC upgrade oracle. Its schema check pinned an ABSOLUTE mdm_delivery
+  // relation count measured after a FULL install, which asserted "this schema never grows again"
+  // instead of the claim in its own name, and so reddened on V0040. The replacement measures the
+  // delta across exactly V0034+V0035. quality-gate.mjs re-pins its sha in the same transaction, so
+  // the two MUST be installed together or the pin check fails closed.
+  ["delivery-v0034-upgrade.mjs", "tools/delivery-v0034-upgrade.mjs"],
+  // The V0039 populated oracle must run before V0040+ in its upgrade phase. Install the
+  // corrected self-contained copy transactionally; the active frozen script remains untouched
+  // until a human installs this whole bundle.
+  ["ops-v0039-upgrade.mjs", "tools/ops-v0039-upgrade.mjs"],
+  // P2-I5-C1: V0040 bounded retry/quarantine/redrive oracle, frozen with the
+  // runner/quality pin that requires its observed child proof.
+  ["delivery-v0040-upgrade.mjs", "tools/delivery-v0040-upgrade.mjs"],
 ];
 
 const sha256 = (buf) => createHash("sha256").update(buf).digest("hex");
 
 function die(message, code = 1) {
+  releaseSharedLock();
   console.error(`\ninstall-bundle: ${message}`);
   process.exit(code);
 }
@@ -104,8 +172,53 @@ function writeJournal(state) {
   try { fsyncPath(JOURNAL_PATH); } catch { /* best effort */ }
 }
 
-function readJournal() {
-  try { return JSON.parse(readFileSync(JOURNAL_PATH, "utf8")); } catch { return null; }
+function under(parent, candidate) {
+  const rel = relative(resolve(parent), resolve(candidate));
+  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+function validateJournal(journal) {
+  if (!journal || typeof journal !== "object" || Array.isArray(journal)) return "journal must be an object";
+  if (typeof journal.nonce !== "string" || !/^[0-9a-f]{48}$/i.test(journal.nonce)) return "journal nonce is missing or malformed";
+  if (!["installing", "verifying", "recovery-required"].includes(journal.phase)) return `journal phase is invalid (${journal.phase})`;
+  if (typeof journal.backupDir !== "string" || !under(gitDir, journal.backupDir)) return "journal backup directory is outside .git";
+  if (journal.verifiedSnapshotDir !== undefined && (typeof journal.verifiedSnapshotDir !== "string" || !under(gitDir, journal.verifiedSnapshotDir))) return "journal verified snapshot directory is outside .git";
+  if (!Array.isArray(journal.files) || journal.files.length !== FILES.length) return "journal file set is missing or has the wrong size";
+  for (let i = 0; i < FILES.length; i += 1) {
+    const entry = journal.files[i];
+    const [, target] = FILES[i];
+    if (!entry || typeof entry !== "object" || entry.target !== target || typeof entry.preexisting !== "boolean" || typeof entry.installed !== "boolean") return `journal entry ${i} is invalid`;
+    if (entry.preexisting) {
+      if (typeof entry.backup !== "string" || !under(journal.backupDir, entry.backup) || !/^[0-9a-f]{64}$/i.test(entry.originalSha256 ?? "") || !Number.isInteger(entry.originalMode)) return `journal entry ${target} has invalid original backup metadata`;
+    } else if (entry.backup !== null || entry.originalSha256 !== null || entry.originalMode !== null) {
+      return `journal entry ${target} does not faithfully represent an absent original target`;
+    }
+  }
+  return null;
+}
+
+function readJournalState() {
+  if (!existsSync(JOURNAL_PATH)) return { kind: "absent" };
+  try {
+    const journal = JSON.parse(readFileSync(JOURNAL_PATH, "utf8"));
+    const invalid = validateJournal(journal);
+    return invalid ? { kind: "invalid", reason: invalid } : { kind: "valid", journal };
+  } catch (error) {
+    return { kind: "invalid", reason: `unparseable (${error.message})` };
+  }
+}
+
+function currentJournalOr(fallback) {
+  const state = readJournalState();
+  if (state.kind === "valid") return state.journal;
+  if (state.kind === "absent") return fallback;
+  die(`existing install journal is corrupt: ${state.reason}; refusing recovery or a new install until a human restores/verifies the active files and removes ${JOURNAL_PATH}`, 2);
+}
+
+function removeVerifiedSnapshot() {
+  if (!verifiedSnapshotDir) return;
+  try { rmSync(verifiedSnapshotDir, { recursive: true, force: true }); } catch { /* best effort after transaction completion */ }
+  verifiedSnapshotDir = null;
 }
 
 // P3-I2-R10 (continuation): rollback COMMIT BARRIER. A failed install must never half-restore itself into a
@@ -204,7 +317,11 @@ function restoreFromJournal(journal, contextLabel) {
 function finalizeRolledBack(journal) {
   // Every file verified byte-identical to its original: safe to drop the journal and backups.
   try { rmSync(journal.backupDir, { recursive: true, force: true }); } catch { /* best effort */ }
+  if (journal.verifiedSnapshotDir && under(gitDir, journal.verifiedSnapshotDir)) {
+    try { rmSync(journal.verifiedSnapshotDir, { recursive: true, force: true }); } catch { /* best effort */ }
+  }
   try { rmSync(JOURNAL_PATH, { force: true }); } catch { /* best effort */ }
+  removeVerifiedSnapshot();
 }
 
 function markRecoveryRequired(journal, failures) {
@@ -231,9 +348,19 @@ function rollback(journal, reason) {
   markRecoveryRequired(journal, result.failures);
 }
 
+if (!existsSync(gitDir)) die(".git directory not found; run this from a git working tree (the journal/backups live under .git).");
+// Acquire before leftover-journal recovery as well: recovery itself restores active
+// gate bytes and must not overlap a running full-gate.
+acquireSharedLock();
+process.on("exit", releaseSharedLock);
+
 // ---- startup: recover any leftover journal from a previous, abruptly-killed run BEFORE anything else ----
-const leftover = readJournal();
-if (leftover) {
+const leftoverState = readJournalState();
+if (leftoverState.kind === "invalid") {
+  die(`existing install journal is corrupt: ${leftoverState.reason}; refusing recovery or a new install until a human restores/verifies the active files and removes ${JOURNAL_PATH}`, 2);
+}
+if (leftoverState.kind === "valid") {
+  const leftover = leftoverState.journal;
   if (leftover.phase === "recovery-required") {
     die(`a previous install needs manual recovery (RECOVERY_REQUIRED). Restore the files under ${leftover.backupDir} and remove ${JOURNAL_PATH} before retrying.`, 2);
   }
@@ -248,15 +375,19 @@ const reviewedSha = process.argv[2];
 if (!reviewedSha) {
   die("usage: node tools/proposed/install-bundle.mjs <reviewed-HEAD-sha>  (the exact commit a human reviewed out-of-band)");
 }
-if (!existsSync(gitDir)) die(".git directory not found; run this from a git working tree (the journal/backups live under .git).");
 
-// Step 1 — verify. No file is touched unless this passes.
-console.log("install-bundle: [1/5] verifying bundle (reviewed commit, clean tree, manifest)...");
-const verify = spawnSync(process.execPath, [join(proposedDir, "verify-bundle.mjs"), reviewedSha], { stdio: "inherit", cwd: root });
-if (verify.status !== 0) die("verify-bundle failed; nothing was installed. Resolve the failures above and retry.");
+// Step 1 — verify and seal the exact checked source buffers under .git. No active
+// file is touched unless the shared verifier accepts the reviewed commit, clean tree
+// and manifest, and each later copy re-hashes its snapshot buffer against MANIFEST.
+const nonce = randomBytes(24).toString("hex");
+verifiedSnapshotDir = join(gitDir, `datapulse-bundle-verified-${nonce}`);
+console.log("install-bundle: [1/5] verifying bundle and sealing checked source bytes...");
+if (!verifyBundle({ reviewedSha, snapshotDir: verifiedSnapshotDir }).ok) {
+  verifiedSnapshotDir = null; // verifier removed its failed snapshot itself
+  die("verify-bundle failed; nothing was installed. Resolve the failures above and retry.");
+}
 
 // Step 2 — capture originals + backups + journal, all under .git, BEFORE the first write.
-const nonce = randomBytes(24).toString("hex");
 const backupDir = join(gitDir, `datapulse-bundle-backups-${nonce}`);
 mkdirSync(backupDir, { recursive: true });
 console.log(`install-bundle: [2/5] journaling originals + backups under ${backupDir}`);
@@ -276,14 +407,14 @@ for (const [, target] of FILES) {
     journalFiles.push({ target, backup: null, preexisting: false, originalSha256: null, originalMode: null, installed: false });
   }
 }
-const journal = { nonce, phase: "installing", backupDir, startedAt: new Date().toISOString(), files: journalFiles };
+const journal = { nonce, phase: "installing", backupDir, verifiedSnapshotDir, startedAt: new Date().toISOString(), files: journalFiles };
 writeJournal(journal); // durable point-of-no-partial: from here, any exit path restores from this journal
 
 // Signal handlers: idempotent rollback of THIS transaction.
 for (const signal of ["SIGINT", "SIGTERM"]) {
   process.on(signal, () => {
     console.error(`\ninstall-bundle: ${signal} received — rolling back the open transaction`);
-    rollback(readJournal() ?? journal, `${signal} during install`);
+    rollback(currentJournalOr(journal), `${signal} during install`);
   });
 }
 
@@ -292,7 +423,9 @@ try {
   console.log(`install-bundle: [3/5] atomically installing ${FILES.length} files (quality-gate first)...`);
   for (let i = 0; i < FILES.length; i++) {
     const [src, target] = FILES[i];
-    atomicWrite(join(root, target), readFileSync(join(proposedDir, src)));
+    const sealed = readFileSync(join(verifiedSnapshotDir, src));
+    if (sha256(sealed) !== MANIFEST[src]) throw new Error(`${src}: verified snapshot no longer matches the checked manifest bytes`);
+    atomicWrite(join(root, target), sealed);
     journal.files[i].installed = true;
     writeJournal(journal);
     console.log(`  installed ${src} -> ${target}`);
@@ -302,7 +435,7 @@ try {
     }
   }
 } catch (error) {
-  rollback(readJournal() ?? journal, `copy failed: ${error.message}`);
+  rollback(currentJournalOr(journal), `copy failed: ${error.message}`);
 }
 
 // Step 4 — post-verify with the transaction nonce (the only invocation allowed to pass while the journal is open).
@@ -313,7 +446,7 @@ const gate = spawnSync(process.execPath, [join(root, "tools", "quality-gate.mjs"
   cwd: root,
   env: { ...process.env, INSTALL_TX_NONCE: nonce },
 });
-if (gate.status !== 0) rollback(readJournal() ?? journal, "post-install quality-gate.mjs was not green");
+if (gate.status !== 0) rollback(currentJournalOr(journal), "post-install quality-gate.mjs was not green");
 
 // Step 5 — commit: drop the journal + backups.
 finalizeRolledBack(journal); // (same cleanup: remove journal + backups now that the transaction is committed)

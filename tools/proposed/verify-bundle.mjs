@@ -1,69 +1,42 @@
-// Pre-install integrity check for a human installing the audit-6 poka-yoke
-// bundle from tools/proposed/. Run this BEFORE copying any proposed file over
-// its active counterpart (see tools/proposed/README.md for the copy steps).
-//
-// Checks:
-//  1. `git status --porcelain` at HEAD is empty (no uncommitted changes) —
-//     installing over a dirty tree makes the install unauditable and
-//     unreversible (you couldn't tell "pre-install local edits" apart from
-//     "the bundle itself" in a later `git diff`).
-//  2. Every file in tools/proposed/ that this bundle covers has a sha256 that
-//     matches the MANIFEST embedded below, computed and pinned at the moment
-//     this bundle was finalised and reviewed. A mismatch means a proposed
-//     file was edited after review/hashing — the bundle must be re-reviewed
-//     (and this manifest regenerated) before installing.
-//  3. (Audit-6, requirement 8) `git rev-parse HEAD` equals an EXPECTED
-//     reviewed commit SHA passed as argv[2]. A human review happens
-//     out-of-band (outside this repo/tooling); that review is only meaningful
-//     if the bundle is installed at the EXACT commit that was reviewed — not
-//     "whatever HEAD happens to be right now". Without a valid 40-hex-char
-//     SHA argument, or with one that does not match HEAD, this refuses to
-//     proceed. This is intentionally independent of check 1 (git-clean): a
-//     clean tree at the WRONG commit is still not what was reviewed.
-//
-// This file cannot literally embed the sha256 of its OWN bytes (a value that
-// changes the bytes whose hash it records is not a fixed point). Its own
-// manifest entry is instead the hash of its source with that one entry's
-// value canonicalised to a fixed placeholder before hashing — computed the
-// same way here at verify time as it was when the manifest was generated, so
-// the check is still a real integrity check of everything else in this file
-// (including the MANIFEST's structure, the other eight hashes, and all the
-// logic below), just not of the literal digest string itself.
+// Pre-install integrity check for a human installing the proposed poka-yoke
+// bundle from tools/proposed/. The installer imports verifyBundle() so the
+// verifier can seal a byte-checked source snapshot before any active target is
+// written; it never verifies one read of a proposed source and later copies a
+// second read of that mutable path.
 //
 // Usage: node tools/proposed/verify-bundle.mjs <expected-HEAD-sha>
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join, relative, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
+import { pathToFileURL } from "node:url";
 
 const root = resolve(import.meta.dirname, "..", "..");
 const proposedDir = resolve(import.meta.dirname);
+const gitDir = join(root, ".git");
 const SELF_NAME = "verify-bundle.mjs";
 
 // sha256 of each proposed file this bundle covers, computed when the bundle
-// was finalised. Regenerate whenever ANY proposed file changes by re-running
-// this script's sibling generator inline (see "regenerate" note below) —
-// there is no separate generator script; the values below were computed with
-// the same sha256Of/selfHash functions this file uses to verify them.
-const MANIFEST = {
-  "full-gate.mjs": "67a2c3028292e9333c73681d6d4ee9eb6314069bc2ef29d5752599740a01281f",
-  "full-gate-runner.mjs": "4846103ebfb6cabf5ee329807f1e064be7adc6f43a2159ec7cd1afd618af4b62",
-  "quality-gate.mjs": "1e8e8c3f37ed298a6a784c6a3737baaa0bbea5e1803d8d66f7ff685c19b91fda",
-  "pre-tool.mjs": "c2da41878c821ffddc293e379dbbe1b87c8398461555e42110f7afbc633f4fde",
+// was finalised. Regenerate all entries whenever any proposed bundle file
+// changes. SELF_NAME is hashed after canonicalising only its own manifest value.
+export const MANIFEST = {
+  "full-gate.mjs": "d026ad2cb83229ff3e0632546f05b83597fe1cfbbab41f5bf5ca3bc61ba3dd8d",
+  "full-gate-runner.mjs": "0baa80d5dcfb2c8e17be21ce74d66a9869eaefcd1733c3d651e21f5bc241346b",
+  "quality-gate.mjs": "1ef7cd6e0ea49f18e27fe4be61eacac9a747068f0941bc607a69b425d3d72b5b",
+  "delivery-v0030-upgrade.mjs": "d0e327f9f7b9fddabc52447fedf281b23b607f40a42ba3e7137bd52c5a6ef490",
+  "delivery-v0034-upgrade.mjs": "a73fe05ec02493b2343df9b8934923dc53702924aedb268df87fa615ba8ece87",
+  "delivery-v0040-upgrade.mjs": "73b7b1f40d1b9dd456de21d58b381e33159e5cf85fda62561eb47fc6cd90050a",
+  "ops-v0039-upgrade.mjs": "e98680a03617b9ef0d9c22106a53c116cf6b61ec2dfc9f32fa596abc66345269",
+  "pre-tool.mjs": "0af0d45566bcf69a1240b92a1994edaef9c443b6bd59a3e5c083eb82ab4f2e09",
   "settings.json": "b5e65b7cb8c4231d00324bfac35200fbc5f85ef7d6a255ab96381c5248d6f183",
-  "README.md": "63f95c968993cd7ced33d99cbe5a830d572d2c8a9e6342bd281b80f6e4dedbe6",
+  "README.md": "fd08b1856c17f2e28683eabcc7bf43d3cd4720efccff4d41fa7d99d9abd2ce19",
   "e2e-phase1.mjs": "fcb07d95e5212999cf36371e1fcf088a9b302985a3a25554357d42c6beab90e9",
-  "install-bundle.mjs": "046428f386f8a2fc3c765f8ea0ea0003f854b827039556d1e289dfa033ecb829",
-  [SELF_NAME]: "4f0673da862161148317716c80e7400a7571be2b5cbe8c79660ba7f7162b4594",
+  "install-bundle.mjs": "abe939a3940fd42cf34979572fdcedb0506ccb02458200ee4b07bded7c698089",
+  [SELF_NAME]: "25f38c27337966a486e68e6a96cc2a1378cb08d09334dad3b732cf38a6667ade",
 };
 
-function sha256Of(path) {
-  return createHash("sha256").update(readFileSync(path)).digest("hex");
-}
+const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
-// Canonicalise this file's own source by blanking out its own manifest entry
-// (whatever value currently sits there) to a fixed placeholder, so hashing
-// the result is a stable fixed point regardless of what digest is embedded.
 function selfHash() {
   const raw = readFileSync(join(proposedDir, SELF_NAME), "utf8");
   const canonical = raw.replace(
@@ -73,90 +46,102 @@ function selfHash() {
   return createHash("sha256").update(canonical, "utf8").digest("hex");
 }
 
-let failed = false;
-
-// Audit-6, requirement 8: the human installer must pass the reviewed commit
-// SHA (out-of-band reviewed, e.g. approved in a PR or a signed-off note) and
-// this must equal `git rev-parse HEAD` right now. This is deliberately a
-// separate, mandatory check from checkGitClean(): a clean tree sitting on a
-// commit that was never reviewed is not safe to install from either.
-function checkReviewedCommit() {
-  const expected = process.argv[2];
-  if (!expected) {
-    console.error("FAIL reviewed-commit: no reviewed commit SHA supplied.");
-    console.error("       Usage: node tools/proposed/verify-bundle.mjs <expected-HEAD-sha>");
-    console.error("       <expected-HEAD-sha> must be the exact commit a human reviewed out-of-band.");
-    failed = true;
-    return;
-  }
-  if (!/^[0-9a-f]{40}$/i.test(expected)) {
-    console.error(`FAIL reviewed-commit: "${expected}" is not a full 40-hex-character git commit SHA.`);
-    failed = true;
-    return;
-  }
+function checkReviewedCommit(expected) {
+  if (!expected) return "no reviewed commit SHA supplied";
+  if (!/^[0-9a-f]{40}$/i.test(expected)) return `"${expected}" is not a full 40-hex-character git commit SHA`;
   const result = spawnSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" });
-  if (result.error || result.status !== 0) {
-    console.error(`FAIL reviewed-commit: could not run "git rev-parse HEAD" (${result.error?.message ?? result.stderr})`);
-    failed = true;
-    return;
-  }
+  if (result.error || result.status !== 0) return `could not run \"git rev-parse HEAD\" (${result.error?.message ?? result.stderr})`;
   const actual = result.stdout.trim();
-  if (actual.toLowerCase() !== expected.toLowerCase()) {
-    console.error("FAIL reviewed-commit: HEAD does not match the reviewed commit; refusing to install.");
-    console.error(`       reviewed (expected) : ${expected}`);
-    console.error(`       HEAD (actual)       : ${actual}`);
-    failed = true;
-  } else {
-    console.log(`PASS reviewed-commit: HEAD matches the reviewed commit ${actual}`);
-  }
+  if (actual.toLowerCase() !== expected.toLowerCase()) return `HEAD does not match reviewed commit (reviewed=${expected}, actual=${actual})`;
+  console.log(`PASS reviewed-commit: HEAD matches the reviewed commit ${actual}`);
+  return null;
 }
 
 function checkGitClean() {
   const result = spawnSync("git", ["status", "--porcelain"], { cwd: root, encoding: "utf8" });
-  if (result.error || result.status !== 0) {
-    console.error(`FAIL git-clean: could not run "git status --porcelain" (${result.error?.message ?? result.stderr})`);
-    failed = true;
-    return;
-  }
+  if (result.error || result.status !== 0) return `could not run \"git status --porcelain\" (${result.error?.message ?? result.stderr})`;
   const dirty = result.stdout.trim();
-  if (dirty) {
-    console.error("FAIL git-clean: working tree is NOT clean at HEAD; commit or stash before installing:");
-    for (const line of dirty.split("\n")) console.error(`    ${line}`);
-    failed = true;
-  } else {
-    console.log("PASS git-clean: working tree is clean at HEAD");
-  }
+  if (dirty) return `working tree is NOT clean at HEAD:\n${dirty.split("\n").map((line) => `    ${line}`).join("\n")}`;
+  console.log("PASS git-clean: working tree is clean at HEAD");
+  return null;
 }
 
-function checkManifest() {
+function assertSnapshotPath(snapshotDir) {
+  const absolute = resolve(snapshotDir);
+  const rel = relative(gitDir, absolute);
+  if (!rel || rel === ".." || rel.startsWith(`..${process.platform === "win32" ? "\\" : "/"}`) || existsSync(absolute)) {
+    throw new Error("snapshot directory must be a new, non-.git-root directory under .git");
+  }
+  return absolute;
+}
+
+function writeSnapshotFile(snapshotDir, name, bytes, expected) {
+  const dest = join(snapshotDir, name);
+  const fd = openSync(dest, "wx");
+  try {
+    writeFileSync(fd, bytes);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  const copied = readFileSync(dest);
+  if (sha256(copied) !== expected) throw new Error(`${name}: sealed snapshot bytes do not match the checked manifest hash`);
+}
+
+// Verifies each source read and, when snapshotDir is supplied, seals THAT exact
+// buffer under .git. install-bundle then re-hashes the snapshot buffer immediately
+// before atomicWrite, so the copied bytes equal the checked manifest bytes even if
+// tools/proposed changes after this function returns.
+export function verifyBundle({ reviewedSha, snapshotDir } = {}) {
+  let failed = false;
+  const reviewedFailure = checkReviewedCommit(reviewedSha);
+  if (reviewedFailure) { console.error(`FAIL reviewed-commit: ${reviewedFailure}`); failed = true; }
+  const cleanFailure = checkGitClean();
+  if (cleanFailure) { console.error(`FAIL git-clean: ${cleanFailure}`); failed = true; }
+
+  let sealedDir;
+  if (snapshotDir) {
+    try {
+      sealedDir = assertSnapshotPath(snapshotDir);
+      mkdirSync(sealedDir);
+    } catch (error) {
+      console.error(`FAIL source-snapshot: ${error.message}`);
+      failed = true;
+    }
+  }
+
   const entries = Object.entries(MANIFEST);
   console.log(`\nBundle checklist (${entries.length} files):`);
   for (const [name, expected] of entries) {
-    let actual;
     try {
-      actual = name === SELF_NAME ? selfHash() : sha256Of(join(proposedDir, name));
-    } catch (error) {
-      console.error(`  [FAIL] ${name}: unreadable (${error.message})`);
-      failed = true;
-      continue;
-    }
-    if (actual !== expected) {
-      console.error(`  [FAIL] ${name}`);
-      console.error(`         expected sha256 ${expected}`);
-      console.error(`         actual   sha256 ${actual}`);
-      failed = true;
-    } else {
+      const bytes = readFileSync(join(proposedDir, name));
+      const actual = name === SELF_NAME ? selfHash() : sha256(bytes);
+      if (actual !== expected) {
+        console.error(`  [FAIL] ${name}\n         expected sha256 ${expected}\n         actual   sha256 ${actual}`);
+        failed = true;
+        continue;
+      }
+      // SELF_NAME's manifest value deliberately hashes a canonicalised source,
+      // while the snapshot preserves its literal bytes for audit. It is never an
+      // installed target; every installed source uses the literal manifest hash.
+      if (sealedDir) writeSnapshotFile(sealedDir, name, bytes, name === SELF_NAME ? sha256(bytes) : expected);
       console.log(`  [OK]   ${name}  sha256=${actual}`);
+    } catch (error) {
+      console.error(`  [FAIL] ${name}: unreadable or unsealable (${error.message})`);
+      failed = true;
     }
   }
+
+  if (failed) {
+    if (sealedDir) rmSync(sealedDir, { recursive: true, force: true });
+    console.error("\nverify-bundle: FAILED — do NOT install this bundle; resolve the failures above first.");
+    return { ok: false };
+  }
+  if (sealedDir) console.log(`\nPASS source-snapshot: sealed checked source bytes at ${sealedDir}`);
+  console.log("\nverify-bundle: all checks passed. Safe to install — see tools/proposed/README.md for the transaction.");
+  return { ok: true, snapshotDir: sealedDir };
 }
 
-checkReviewedCommit();
-checkGitClean();
-checkManifest();
-
-if (failed) {
-  console.error("\nverify-bundle: FAILED — do NOT install this bundle; resolve the failures above first.");
-  process.exit(1);
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  if (!verifyBundle({ reviewedSha: process.argv[2] }).ok) process.exit(1);
 }
-console.log("\nverify-bundle: all checks passed. Safe to install — see tools/proposed/README.md for the copy steps.");

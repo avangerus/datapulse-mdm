@@ -11,9 +11,11 @@
 // Passwords are read from the local out-of-tree staging env and never printed. Suppliers, a review-band
 // duplicate and a quality issue are seeded through the REAL ingestion API (an admin bootstrap, exactly
 // like the e2e scenario) — never faked in the UI and never a pre-existing fixture reused as if created.
+// Quarantine is different: this script does not manufacture a failed event or redrive an opaque existing
+// one. Its critical operator checks therefore require a seeded or pre-existing quarantine fixture.
 
 import { createRequire } from "node:module";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID, createHash } from "node:crypto";
 import { ENV_FILE, parseEnvFile } from "./staging.mjs";
@@ -23,8 +25,9 @@ const { chromium } = createRequire(join(PLAYWRIGHT_HOME, "package.json"))("playw
 
 const APP = "http://localhost:8080";
 const env = parseEnvFile(ENV_FILE);
-if (!env["INGEST_USER_PASSWORD"] || env["INGEST_USER_PASSWORD"].trim() === "") {
-  console.error("UI-ACCEPTANCE: staging env is missing INGEST_USER_PASSWORD");
+if (!env["INGEST_USER_PASSWORD"] || env["INGEST_USER_PASSWORD"].trim() === ""
+    || !env["INTEGRATION_USER_PASSWORD"] || env["INTEGRATION_USER_PASSWORD"].trim() === "") {
+  console.error("UI-ACCEPTANCE: staging env is missing INGEST_USER_PASSWORD or INTEGRATION_USER_PASSWORD");
   process.exit(1);
 }
 
@@ -180,11 +183,11 @@ function check(name, passed, detail) {
 function fail(msg) { throw new Error(msg); }
 const visibleText = (page) => page.evaluate(() => document.body.innerText);
 
-async function fillKeycloakFormIfPresent(page) {
+async function fillKeycloakFormIfPresent(page, username = "ingest-user", password = env["INGEST_USER_PASSWORD"]) {
   const hasForm = await page.locator("#username").count();
   if (hasForm === 0) return false;
-  await page.locator("#username").fill("ingest-user");
-  await page.locator("#password").fill(env["INGEST_USER_PASSWORD"]); // never logged
+  await page.locator("#username").fill(username);
+  await page.locator("#password").fill(password); // never logged
   await page.locator("#kc-login, #kc-form-login button[type=submit], input[type=submit]").first().click();
   await page.waitForURL(/localhost:8080/, { timeout: 20000 });
   await page.waitForLoadState("networkidle");
@@ -412,6 +415,125 @@ async function run() {
     if ((await page.locator("table tbody tr").count()) !== 0) fail("scoped-очередь другого поставщика показала чужие дела о дубликатах");
     check("контекст сущности исключает чужие match cases", true, "у «Каскад» дублей нет — фильтр по записи корректен");
 
+    // P2-I5 operator journey: a real mdm:configure realm role exposes the quarantine contour,
+    // while the daily ingest identity above is redirected away from it. This is intentionally a
+    // separate browser context: Keycloak cookies and the access token must not be shared between
+    // the steward and operator identities.
+    await setHash("#/pipeline");
+    await waitHash("#/overview");
+    const restrictedPipeline = await visibleText(page);
+    if (/Карантин конвейера|События, ожидающие решения/.test(restrictedPipeline))
+      fail("обычный ingest-user получил доступ к операторскому карантину");
+    check("роль mdm:configure ограничивает карантин (ingest-user перенаправлен)", true, "redirect -> #/overview");
+
+    const operatorContext = await browser.newContext({ viewport: { width: 1366, height: 768 } });
+    const operatorPage = await operatorContext.newPage();
+    operatorPage.on("console", (m) => { if (m.type() === "error") consoleErrors.push(`operator: ${m.text()}`); });
+    operatorPage.on("pageerror", (e) => pageErrors.push(`operator: ${e.message}`));
+    operatorPage.on("requestfailed", (r) => {
+      const u = r.url();
+      if (u.startsWith(APP)) requestFailures.push(`operator: ${r.method()} ${u} ${r.failure()?.errorText ?? ""}`);
+    });
+    operatorPage.on("response", (r) => {
+      const u = r.url();
+      if (u.startsWith(APP) && r.status() >= 400) badResponses.push(`operator: ${r.status()} ${r.request().method()} ${u}`);
+    });
+    try {
+      await operatorPage.goto(APP, { waitUntil: "networkidle" });
+      await operatorPage.getByRole("button", { name: "Войти" }).click();
+      await operatorPage.waitForSelector("#username", { timeout: 20000 });
+      if (!(await fillKeycloakFormIfPresent(operatorPage, "integration-user", env["INTEGRATION_USER_PASSWORD"])))
+        fail("операторский Keycloak login form did not appear");
+      await operatorPage.getByRole("link", { name: "Операции", exact: true }).waitFor({ timeout: 15000 });
+      await operatorPage.getByRole("link", { name: "Операции", exact: true }).click();
+      await operatorPage.waitForURL(/#\/pipeline$/u, { timeout: 10000 });
+      await operatorPage.getByRole("heading", { name: "Карантин конвейера", exact: true }).waitFor({ timeout: 15000 });
+      const operatorOverflow = await operatorPage.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1);
+      if (operatorOverflow) fail("операторский экран имеет горизонтальный overflow на 1366×768");
+      const pipeline = await visibleText(operatorPage);
+      if (!/Исправьте причину/.test(pipeline)) fail("на операторской странице нет объяснения workflow redrive");
+      if (UUID_RE.test(pipeline)) fail(`в операторском списке виден UUID вне технических сведений: ${pipeline.match(UUID_RE)?.[0]}`);
+      const rowCount = await operatorPage.locator("table tbody tr").count();
+      if (rowCount === 0) {
+        fail("critical quarantine checks require a seeded or pre-existing quarantine fixture; карантин пуст");
+      }
+      if (!(await operatorPage.getByRole("columnheader", { name: "Возвраты", exact: true }).count()))
+        fail("в таблице карантина не показан счётчик повторных возвратов");
+      const firstRow = operatorPage.locator("table tbody tr").first();
+      const rowText = await firstRow.innerText();
+      if (!/Объект|Бизнес-объект недоступен/u.test(rowText))
+        fail("в карантине нет человекочитаемой ссылки на бизнес-объект или безопасного fallback");
+      if (!/Проверьте|Сначала восстановите|Тип отказа не распознан|Обработчик стабильно/.test(rowText))
+        fail("в карантине нет понятной диагностической подсказки для оператора");
+      const redriveButton = firstRow.getByRole("button", { name: /Исправлено — вернуть|Выбрано/ });
+      await redriveButton.waitFor({ timeout: 10000 });
+      await redriveButton.click();
+      const redriveHeading = operatorPage.getByRole("heading", { name: /^Возврат:/u });
+      await redriveHeading.waitFor({ timeout: 10000 });
+      await operatorPage.getByLabel("Что исправлено", { exact: true }).waitFor({ timeout: 10000 });
+      const focusedHeading = await operatorPage.evaluate(() => {
+        const active = document.activeElement;
+        return active?.tagName === "H2" && (active.textContent ?? "").startsWith("Возврат:");
+      });
+      if (!focusedHeading) fail("после выбора redrive фокус не переведён на заголовок формы");
+      await operatorPage.getByRole("button", { name: "Отмена", exact: true }).click();
+      await redriveHeading.waitFor({ state: "detached", timeout: 10000 });
+      if (!(await redriveButton.evaluate((button) => document.activeElement === button)))
+        fail("после отмены redrive фокус не возвращён на исходную кнопку «Исправлено — вернуть»");
+
+      // Pagination is non-destructive, but is asserted only when this real quarantine inventory has
+      // enough entries to expose the route's cursor control. The bootstrap above never fabricates rows.
+      const showMore = operatorPage.getByRole("button", { name: "Показать ещё", exact: true });
+      if (await showMore.count()) {
+        await showMore.click();
+        await operatorPage.waitForFunction((previousRowCount) => document.querySelectorAll("table tbody tr").length > previousRowCount, rowCount, { timeout: 10000 });
+        const pagedRowCount = await operatorPage.locator("table tbody tr").count();
+        if (pagedRowCount <= rowCount) fail("пагинация карантина не добавила следующую страницу");
+        check("пагинация карантина загружает следующую страницу", true, `${rowCount} -> ${pagedRowCount} строк`);
+      }
+
+      // Redrive is an audited, state-changing operator command. This script has only an opaque
+      // pre-existing fixture, so replaying it here would neither be safe nor prove idempotency.
+      // Idempotency requires a separately owned, controlled quarantine fixture.
+      check("операторский browser journey 1366×768: fixture-backed inventory и redrive workflow", true,
+        `${rowCount} quarantined row(s)`);
+    } finally {
+      await operatorContext.close();
+    }
+
+    // Repeat the role-gated landing at the wide release viewport. This is a cheap
+    // layout smoke on the same real identity and catches page-level overflow or a
+    // navigation regression that a single default Playwright viewport would hide.
+    const wideOperatorContext = await browser.newContext({ viewport: { width: 1920, height: 1080 } });
+    const wideOperatorPage = await wideOperatorContext.newPage();
+    wideOperatorPage.on("console", (m) => { if (m.type() === "error") consoleErrors.push(`operator-wide: ${m.text()}`); });
+    wideOperatorPage.on("pageerror", (e) => pageErrors.push(`operator-wide: ${e.message}`));
+    wideOperatorPage.on("requestfailed", (r) => {
+      const u = r.url();
+      if (u.startsWith(APP)) requestFailures.push(`operator-wide: ${r.method()} ${u} ${r.failure()?.errorText ?? ""}`);
+    });
+    wideOperatorPage.on("response", (r) => {
+      const u = r.url();
+      if (u.startsWith(APP) && r.status() >= 400) badResponses.push(`operator-wide: ${r.status()} ${r.request().method()} ${u}`);
+    });
+    try {
+      await wideOperatorPage.goto(APP, { waitUntil: "networkidle" });
+      await wideOperatorPage.getByRole("button", { name: "Войти" }).click();
+      await wideOperatorPage.waitForSelector("#username", { timeout: 20000 });
+      if (!(await fillKeycloakFormIfPresent(wideOperatorPage, "integration-user", env["INTEGRATION_USER_PASSWORD"])))
+        fail("wide operator Keycloak login form did not appear");
+      await wideOperatorPage.getByRole("link", { name: "Операции", exact: true }).click();
+      await wideOperatorPage.waitForURL(/#\/pipeline$/u, { timeout: 10000 });
+      await wideOperatorPage.getByRole("heading", { name: "Карантин конвейера", exact: true }).waitFor({ timeout: 15000 });
+      const wideOverflow = await wideOperatorPage.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1);
+      if (wideOverflow) fail("операторский экран имеет горизонтальный overflow на 1920×1080");
+      const wideText = await visibleText(wideOperatorPage);
+      if (UUID_RE.test(wideText)) fail(`на широком операторском экране виден UUID: ${wideText.match(UUID_RE)?.[0]}`);
+      check("операторский экран 1920×1080 без page overflow", true, "role-gated route и заголовок доступны");
+    } finally {
+      await wideOperatorContext.close();
+    }
+
     // 11. Clean session: no console/page errors, failed requests or unexpected 4xx/5xx.
     if (consoleErrors.length) fail(`console errors: ${consoleErrors.slice(0, 3).join(" | ")}`);
     if (pageErrors.length) fail(`page errors: ${pageErrors.slice(0, 3).join(" | ")}`);
@@ -437,7 +559,9 @@ async function run() {
     if (badResponses.length) process.stderr.write(`  bad responses: ${badResponses.slice(0, 5).join(" | ")}\n`);
     if (requestFailures.length) process.stderr.write(`  request failures: ${requestFailures.slice(0, 5).join(" | ")}\n`);
     try { process.stderr.write(`  visible text at failure:\n${(await visibleText(page)).slice(0, 900)}\n`); } catch { /* best effort */ }
-    try { await page.screenshot({ path: "ui-acceptance-failure.png" }); } catch { /* best effort */ }
+    try {
+      await page.screenshot({ path: join(tmpdir(), `datapulse-ui-acceptance-failure-${Date.now()}.png`) });
+    } catch { /* best effort */ }
     await browser.close();
     process.exit(1);
   }

@@ -113,4 +113,9 @@ public class PersistenceConfig {
     OpsReadPort opsReadPort(Persistence persistence) {
         return persistence.ops();
     }
+
+    @Bean
+    io.datapulse.persistence.api.PipelineOpsPort pipelineOpsPort(Persistence persistence) {
+        return persistence.pipelineOps();
+    }
 }

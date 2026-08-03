@@ -144,6 +144,9 @@ async function main() {
     reviewer: await passwordToken("reviewer-user", "REVIEWER_USER_PASSWORD", env),
     executor: await passwordToken("executor-user", "EXECUTOR_USER_PASSWORD", env),
     tenant2: await passwordToken("tenant2-user", "TENANT2_USER_PASSWORD", env),
+    // The platform-operator contour (mdm:configure) — the authority the pipeline quarantine
+    // inventory and redrive sit behind.
+    operator: await passwordToken("integration-user", "INTEGRATION_USER_PASSWORD", env),
     admin: await clientToken(IDENTITIES.deliveryAdminClientId, "DELIVERY_ADMIN_CLIENT_SECRET", env),
     consumerA: await clientToken(IDENTITIES.consumerAClientId, "CONSUMER_A_CLIENT_SECRET", env),
     consumerB: await clientToken(IDENTITIES.consumerBClientId, "CONSUMER_B_CLIENT_SECRET", env),
@@ -202,6 +205,34 @@ async function main() {
   });
   record("authz.reader-cannot-steward", "authz", "идентичность только с mdm:read читает, но не выполняет stewardship-команду",
     readerCanRead.status === 200 && r.status === 403, `чтение=${readerCanRead.status} команда=${r.status}`);
+
+  // Redrive is the one lever that returns abandoned work to the pipeline, so the separation between
+  // daily stewardship and administrative operation of the platform is asserted in BOTH directions:
+  // the steward is refused, and the operator is genuinely admitted. A blanket denial would prove
+  // nothing about scope separation.
+  const stewardQuarantine = await api("GET", "/pipeline/quarantine?limit=1", tokens.reviewer);
+  const operatorQuarantine = await api("GET", "/pipeline/quarantine?limit=1", tokens.operator);
+  record("authz.pipeline-quarantine-requires-configure", "authz",
+    "инвентарь карантина конвейера доступен mdm:configure и закрыт для stewardship-scope",
+    stewardQuarantine.status === 403 && operatorQuarantine.status === 200,
+    `steward=${stewardQuarantine.status} operator=${operatorQuarantine.status}`);
+
+  // Zero side effects on denial is asserted on the append-only tables themselves, not inferred from
+  // the status code: a 403 that still wrote a row would be a worse defect than a 200.
+  const someEvent = psqlValue("SELECT event_id FROM mdm_delivery.outbox_event LIMIT 1", { env });
+  const redriveCountsSql = "SELECT (SELECT count(*) FROM mdm_delivery.delivery_redrive)||'|'"
+    + "||(SELECT count(*) FROM mdm_delivery.delivery_attempt)||'|'"
+    + "||(SELECT count(*) FROM mdm_audit.audit_event)";
+  const beforeRedrive = psqlValue(redriveCountsSql, { env });
+  const deniedRedrive = await api("POST", `/pipeline/quarantine/${someEvent}/redrive`, tokens.reviewer, {
+    body: { consumer: "matching", reason: "неавторизованная попытка redrive" },
+    idempotencyKey: randomUUID(), correlationId: randomUUID(),
+  });
+  const afterRedrive = psqlValue(redriveCountsSql, { env });
+  record("authz.pipeline-redrive-requires-configure", "authz",
+    "stewardship-scope не выполняет redrive и не оставляет никаких следов",
+    deniedRedrive.status === 403 && beforeRedrive === afterRedrive,
+    `status=${deniedRedrive.status} redrives|attempts|audit: ${beforeRedrive} -> ${afterRedrive}`);
 
   // --- C. Tenant isolation ---------------------------------------------------------------------
   const foreignRead = await api("GET", `/entities/${targetType}/${realEntityId}`, tokens.tenant2);

@@ -28,7 +28,9 @@ Observability-оверлей (`deploy/compose.ops.yaml`, управляется 
 
 Инварианты пилота: management-порты ТОЛЬКО loopback; TLS терминируется вне DataPulse
 доверенным контуром; upgrade НЕ zero-downtime; внешние потребители получают данные только
-через опубликованный delivery-контракт, никогда — из БД напрямую.
+через опубликованный delivery-контракт, никогда — из БД напрямую. Для pipeline V0042
+upgrade действует no-overlap: старые worker останавливаются до миграций и redrive,
+новые token-claim worker запускаются после миграций (см. [incident-pipeline-quarantine.md](incident-pipeline-quarantine.md)).
 
 ## 2. Граница ответственности
 
@@ -62,7 +64,7 @@ Observability-оверлей (`deploy/compose.ops.yaml`, управляется 
 |---|---|---|
 | API/UI availability 99.0%/30д | `up{job="datapulse-app"}`, 5xx ratio | `DataPulseAppDown` |
 | Oldest actionable backlog p95 < 10 мин | `datapulse_pipeline_backlog_oldest_seconds` | `DataPulseBacklogAge*` (30м/2ч) |
-| Publication success ≥99% без скрытого dead-letter | `datapulse_publication_outcomes_total`, `datapulse_delivery_dead_letter_events` | `DataPulsePublicationDeadLetter` |
+| Ни одно событие конвейера не брошено незаметно | `datapulse_pipeline_quarantined_events`, `datapulse_delivery_dead_letter_events`, `datapulse_publication_outcomes_total` | `DataPulsePipelineQuarantine` / `DataPulsePublicationDeadLetter` |
 | Delivery freshness в targetFreshnessSeconds | `datapulse_delivery_freshness_stale` | `DataPulseDeliveryStale` |
 | RPO ≤ 1ч | `datapulse_backup_last_success_timestamp_seconds` | `DataPulseBackupStale` |
 
@@ -129,6 +131,7 @@ worker'а, недоступность зависимостей и деграда
 | Keycloak недоступен | [incident-keycloak-outage.md](incident-keycloak-outage.md) |
 | Worker heartbeat stale | [incident-worker-stale.md](incident-worker-stale.md) |
 | Рост backlog | [incident-backlog-growth.md](incident-backlog-growth.md) |
+| Событие конвейера в карантине / redrive | [incident-pipeline-quarantine.md](incident-pipeline-quarantine.md) |
 | Исчерпание пула БД | [incident-pool-exhaustion.md](incident-pool-exhaustion.md) |
 | Нехватка диска | [incident-disk-pressure.md](incident-disk-pressure.md) |
 | Delivery freshness / failed ACK | [incident-delivery-freshness.md](incident-delivery-freshness.md) |

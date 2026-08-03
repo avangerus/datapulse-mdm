@@ -180,6 +180,49 @@
         }
       }
     },
+    "/pipeline/quarantine": {
+      "get": {
+        "operationId": "listPipelineQuarantine",
+        "description": "Pipeline events that exhausted their bounded retry budget on a deterministic handler failure and are held in append-only terminal quarantine, so the rest of the pipeline keeps moving. Distinct from /delivery/quarantine, which is about masters withheld from delivery. Tenant-bound, administrative, side-effect-free.",
+        "security": [{ "oidc": ["mdm:configure"] }],
+        "parameters": [
+          { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 } },
+          { "name": "pageToken", "in": "query", "required": false, "schema": { "type": "string" }, "description": "Opaque keyset cursor returned by the previous page." }
+        ],
+        "responses": {
+          "200": { "description": "Quarantined pipeline events, newest first", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PipelineQuarantinePage" } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      }
+    },
+    "/pipeline/quarantine/{eventId}/redrive": {
+      "post": {
+        "operationId": "redrivePipelineEvent",
+        "description": "Returns one quarantined event to the pipeline for ONE named consumer after the cause has been fixed. Append-only: history is never deleted, prior attempts are never mutated, and a consumer that already delivered this event can never be re-run. Requires a reason and is audited.",
+        "security": [{ "oidc": ["mdm:configure"] }],
+        "parameters": [
+          { "name": "eventId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } },
+          { "$ref": "#/components/parameters/IdempotencyKey" },
+          { "$ref": "#/components/parameters/CorrelationId" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/RedrivePipelineEvent" } }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted exactly once for this idempotency key",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AcceptedCommand" } } }
+          },
+          "default": {
+            "description": "Problem",
+            "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+          }
+        }
+      }
+    },
     "/source-records": {
       "post": {
         "operationId": "appendSourceRecord",
@@ -1290,6 +1333,11 @@
       "AcknowledgeDeliverySnapshot": { "type": "object", "additionalProperties": false, "required": ["outcome"], "properties": { "outcome": { "type": "string", "enum": ["INSTALLED", "FAILED"] }, "errorCode": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Required when outcome is FAILED; must be absent when outcome is INSTALLED." }, "errorMessage": { "type": "string", "maxLength": 2000 } } },
       "DeliveryStatus": { "type": "object", "description": "state is one of NEVER_INSTALLED / FRESH / STALE / FAILED and always refers to the EFFECTIVE acknowledgement: the ack with the highest snapshot generation AMONG acknowledgements of DELIVERABLE, validated snapshots only (ties broken deterministically by acknowledged-at then a stable tie-breaker). An acknowledgement whose snapshot has no validation evidence — a hidden or quarantined legacy snapshot, or a historically-replayed one — never counts as an install and is excluded from this selection, so status never reports such a snapshot as current or installed. No acknowledgement at all is NEVER_INSTALLED; an effective FAILED ack is FAILED; an effective INSTALLED ack is FRESH/STALE, derived from that snapshot's own finalizedAt against targetFreshnessSeconds. A FAILED acknowledgement of a generation LOWER than an already-installed higher generation is history only and never moves the headline to FAILED; a later INSTALLED acknowledgement of the same-or-newer generation clears a prior FAILED. lastErrorCode/lastErrorMessage/lastErrorGeneration/lastErrorAt are present ONLY when the effective ack is FAILED, so state and the surfaced error always refer to the SAME effective generation. lastInstalledGeneration is the highest generation ever successfully INSTALLED and never regresses.", "required": ["subscriptionId", "consumerId", "entityType", "targetFreshnessSeconds", "state"], "properties": { "subscriptionId": { "$ref": "#/components/schemas/Uuid" }, "consumerId": { "$ref": "#/components/schemas/Uuid" }, "entityType": { "$ref": "#/components/schemas/Identifier" }, "targetFreshnessSeconds": { "type": "integer" }, "state": { "type": "string", "enum": ["NEVER_INSTALLED", "FRESH", "STALE", "FAILED"] }, "lastInstalledSnapshotId": { "$ref": "#/components/schemas/Uuid" }, "lastInstalledGeneration": { "type": "integer" }, "lastInstalledAt": { "type": "string", "format": "date-time" }, "snapshotFinalizedAt": { "type": "string", "format": "date-time" }, "ageSeconds": { "type": "integer" }, "lastAckAt": { "type": "string", "format": "date-time" }, "lastErrorCode": { "type": "string" }, "lastErrorMessage": { "type": "string" }, "lastErrorGeneration": { "type": "integer", "description": "The snapshot generation of the effective FAILED acknowledgement; present only when state is FAILED, so it always matches the generation the FAILED headline refers to." }, "lastErrorAt": { "type": "string", "format": "date-time" } } },
       "DeliveryQuarantineEntry": { "type": "object", "required": ["masterEntityId", "publicationDecisionId", "decidedBy", "decidedAt"], "properties": { "masterEntityId": { "$ref": "#/components/schemas/Uuid" }, "publicationDecisionId": { "$ref": "#/components/schemas/Uuid" }, "decidedBy": { "type": "string" }, "decidedAt": { "type": "string", "format": "date-time" } } },
+      "PipelineBusinessReferenceTarget": { "type": "object", "required": ["resourceType", "resourceId"], "properties": { "resourceType": { "$ref": "#/components/schemas/Identifier" }, "resourceId": { "$ref": "#/components/schemas/Uuid" }, "entityType": { "$ref": "#/components/schemas/Identifier" } } },
+      "PipelineBusinessReference": { "type": "object", "required": ["label"], "properties": { "label": { "type": "string", "minLength": 1, "maxLength": 256 }, "context": { "type": "string", "maxLength": 256 }, "target": { "$ref": "#/components/schemas/PipelineBusinessReferenceTarget" } } },
+      "PipelineQuarantineEntry": { "type": "object", "required": ["eventId", "consumer", "eventType", "aggregateType", "aggregateId", "occurredAt", "quarantinedAt", "attempts", "redriveCount"], "properties": { "eventId": { "$ref": "#/components/schemas/Uuid" }, "consumer": { "type": "string", "description": "The one pipeline consumer that abandoned this event; the others may have completed it normally." }, "eventType": { "type": "string" }, "aggregateType": { "type": "string" }, "aggregateId": { "$ref": "#/components/schemas/Uuid" }, "correlationId": { "$ref": "#/components/schemas/Uuid", "nullable": true }, "occurredAt": { "type": "string", "format": "date-time" }, "quarantinedAt": { "type": "string", "format": "date-time" }, "attempts": { "type": "integer", "description": "Attempt number at which the budget was spent." }, "lastErrorCode": { "type": "string", "nullable": true, "description": "Classified diagnostic, e.g. event:55000 for a cluster guard or unclassified:* when the classifier did not recognise the failure." }, "failureClass": { "type": "string", "enum": ["event", "infrastructure"], "nullable": true }, "redriveCount": { "type": "integer", "description": "How many times an operator has already returned this event to the pipeline." }, "businessReference": { "$ref": "#/components/schemas/PipelineBusinessReference", "description": "Presentation-safe business object reference. Present only to callers holding both mdm:configure and raw OAuth mdm:read; configure-only responses retain the technical quarantine shape." } } },
+      "PipelineQuarantinePage": { "type": "object", "required": ["items"], "properties": { "items": { "type": "array", "items": { "$ref": "#/components/schemas/PipelineQuarantineEntry" } }, "nextPageToken": { "type": "string", "nullable": true, "description": "Opaque keyset cursor for the next page." } } },
+      "RedrivePipelineEvent": { "type": "object", "required": ["consumer", "reason"], "properties": { "consumer": { "type": "string", "minLength": 1, "description": "Exactly one consumer is redriven; consumers that already completed the event are never re-run." }, "reason": { "type": "string", "minLength": 3, "maxLength": 2000, "description": "Why the cause is now fixed. Recorded in the immutable audit trail." } } },
       "Uuid": { "type": "string", "format": "uuid" },
       "Identifier": { "type": "string", "pattern": "^[a-z][a-z0-9-]{1,62}$" },
       "SourceFactPayload": {
