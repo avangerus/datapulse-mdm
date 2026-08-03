@@ -113,10 +113,11 @@ public class PipelineController {
         var tenant = requestContexts.tenantOf(jwt);
         // mdm:configure permits technical operational triage. Business identities are a separate
         // raw read capability, so a configure-only caller receives the established old shape.
+        var includeBusinessReference = requestContexts.hasScope(jwt, "mdm:read");
         var page = pipelineOps.listQuarantine(
-                tenant, jwt.getSubject(), limit, decodeCursor(pageToken), requestContexts.hasScope(jwt, "mdm:read"));
+                tenant, jwt.getSubject(), limit, decodeCursor(pageToken), includeBusinessReference);
         return new PipelineQuarantinePageResponse(
-                page.items().stream().map(PipelineController::toEntry).toList(),
+                page.items().stream().map(event -> toEntry(event, includeBusinessReference)).toList(),
                 encodeCursor(page.nextCursor()));
     }
 
@@ -164,7 +165,8 @@ public class PipelineController {
         }
     }
 
-    private static PipelineQuarantineEntryResponse toEntry(PipelineOpsPort.QuarantinedEvent event) {
+    private static PipelineQuarantineEntryResponse toEntry(
+            PipelineOpsPort.QuarantinedEvent event, boolean includeBusinessReference) {
         return new PipelineQuarantineEntryResponse(
                 event.eventId(),
                 event.consumer(),
@@ -178,7 +180,7 @@ public class PipelineController {
                 event.lastErrorCode(),
                 event.failureClass(),
                 event.redriveCount(),
-                toBusinessReference(event.businessReference()));
+                includeBusinessReference ? toBusinessReference(event.businessReference()) : null);
     }
 
     private static BusinessReferenceResponse toBusinessReference(PipelineOpsPort.BusinessReference reference) {

@@ -18,13 +18,17 @@
 //           quarantine, redrive, claim fencing, and the "delivered is absolutely terminal" invariant.
 //
 // Usage: node tools/delivery-v0040-upgrade.mjs
-import { readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
 
-const ROOT = resolve(import.meta.dirname, "..");
+const CANDIDATE_ROOT = resolve(import.meta.dirname, "..");
+// The proposed copy lives one directory deeper than its installed counterpart.
+// Resolve both layouts so the child can be executed directly during bundle review
+// as well as after a human installs it at tools/delivery-v0040-upgrade.mjs.
+const ROOT = existsSync(join(CANDIDATE_ROOT, "versions.json")) ? CANDIDATE_ROOT : resolve(CANDIDATE_ROOT, "..");
 const MIG = join(ROOT, "database", "migrations");
 const versions = JSON.parse(readFileSync(join(ROOT, "versions.json"), "utf8"));
 const IMG = `postgres:${versions.postgres}-alpine${versions.alpine}`;
@@ -36,7 +40,9 @@ const ALL = readdirSync(MIG).filter((f) => /^V\d{4}__.*\.sql$/.test(f)).sort();
 // V0041 cannot silently join the pre-upgrade set the way V0040 joined ops-v0039-upgrade.mjs's.
 const BEFORE_V0040 = ALL.filter((f) => Number(f.slice(1, 5)) < 40);
 const V0040 = ALL.find((f) => Number(f.slice(1, 5)) === 40);
+const V0041 = ALL.find((f) => Number(f.slice(1, 5)) === 41);
 const AFTER_V0040 = ALL.filter((f) => Number(f.slice(1, 5)) > 40);
+const AFTER_V0041 = ALL.filter((f) => Number(f.slice(1, 5)) > 41);
 
 // The full gate never trusts an exit code alone for a mandatory child stage. This
 // receipt binds the real V0040 oracle bytes and the exact live-check set to the
@@ -55,6 +61,8 @@ const MANDATORY_CHECK_NAMES = [
   "clean install: both state views run with the invoker's rights (tenant scoping is not bypassed)",
   "upgrade: V0040 changes no existing row",
   "upgrade: the schema surface grows by exactly the additive column, table and views",
+  "upgrade: V0041 adds the delivered-attempt partial index before V0042",
+  "upgrade: V0041 hot paths use anti-joins before V0042 replaces the claim body",
   "upgrade: a long-failing historical event is NOT retroactively quarantined",
   "upgrade: the historical event is still counted as outstanding work",
   "upgrade: an already-delivered consumer stays delivered",
@@ -77,6 +85,7 @@ const MANDATORY_CHECK_NAMES = [
   "the budget restarts after a redrive, so an unfixed cause simply returns to quarantine",
   "the two views still agree as sets once redriven and re-quarantined triples exist",
   "a stale pre-redrive claim cannot append a post-redrive attempt",
+  "the legacy acknowledgement overload cannot bypass a post-redrive generation fence",
   "a fixed cause drives the event to delivered",
   "a delivered consumer can never be redriven through the command",
   "a delivered consumer can never be redriven by a direct insert either",
@@ -169,7 +178,7 @@ function psql(cn, sql, { expectFail = false } = {}) {
 
 // Returns the error text instead of throwing, so a scenario can assert WHICH error fired.
 function psqlError(cn, sql) {
-  const r = sh(["docker", "exec", "-i", cn, "psql", "-q", "-v", "ON_ERROR_STOP=1", "-tA", "-U", "postgres", "-d", "datapulse"], { input: sql });
+  const r = sh(["docker", "exec", "-i", cn, "psql", "-q", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=verbose", "-tA", "-U", "postgres", "-d", "datapulse"], { input: sql });
   return { failed: r.status !== 0, text: ((r.stdout ?? "") + (r.stderr ?? "")).trim() };
 }
 
@@ -200,8 +209,30 @@ function startDb() {
 function surface(cn) {
   return psql(cn, `SELECT
       (SELECT coalesce(string_agg(table_schema||'.'||table_name||':'||table_type, ',' ORDER BY table_schema, table_name), '') FROM information_schema.tables WHERE table_schema LIKE 'mdm_%')
-      ||'#'|| (SELECT coalesce(string_agg(table_schema||'.'||table_name||'.'||column_name, ',' ORDER BY table_schema, table_name, ordinal_position), '') FROM information_schema.columns WHERE table_schema LIKE 'mdm_%')
+      ||'#'|| (SELECT coalesce(string_agg(c.table_schema||'.'||c.table_name||'.'||c.column_name, ',' ORDER BY c.table_schema, c.table_name, c.ordinal_position), '')
+                 FROM information_schema.columns c
+                WHERE c.table_schema LIKE 'mdm_%'
+                  AND EXISTS (SELECT 1 FROM information_schema.tables t
+                                WHERE t.table_schema = c.table_schema AND t.table_name = c.table_name
+                                  AND t.table_type = 'BASE TABLE'))
       ||'#'|| (SELECT coalesce(string_agg(schemaname||'.'||tablename||'.'||policyname, ',' ORDER BY schemaname, tablename, policyname), '') FROM pg_policies WHERE schemaname LIKE 'mdm_%');`);
+}
+
+function surfaceParts(value) {
+  const [tables = "", columns = "", policies = ""] = value.split("#");
+  return {
+    tables: new Set(tables ? tables.split(",") : []),
+    columns: new Set(columns ? columns.split(",") : []),
+    policies: new Set(policies ? policies.split(",") : []),
+  };
+}
+
+function exactSurfaceDelta(before, after, expected) {
+  return ["tables", "columns", "policies"].every((kind) => {
+    const added = [...after[kind]].filter((value) => !before[kind].has(value)).sort();
+    const removed = [...before[kind]].filter((value) => !after[kind].has(value)).sort();
+    return removed.length === 0 && JSON.stringify(added) === JSON.stringify([...expected[kind]].sort());
+  });
 }
 
 function rows(cn) {
@@ -223,6 +254,43 @@ const legacyAttempt = (eventId, consumer, attempt, status) =>
 const asWorker = (sql) => `SET datapulse.tenant_id='${TENANT}'; SET datapulse.actor_id='pipeline-worker'; ${sql}`;
 const recordFailure = (eventId, consumer, cls) =>
   `SELECT mdm_api.record_delivery_attempt('${TENANT}'::uuid,'${eventId}'::uuid,'${consumer}','retryable-failure','probe',${cls === null ? "NULL" : `'${cls}'`});`;
+const claimFor = (cn, eventId, eventType, consumer) =>
+  psql(cn, asWorker(`WITH claimed AS MATERIALIZED (
+      SELECT * FROM mdm_api.claim_pipeline_events_with_token('${consumer}',ARRAY['${eventType}']::text[],1000)
+    ), target AS (
+      SELECT claim_id FROM claimed WHERE event_id='${eventId}'
+    ), removed AS (
+      DELETE FROM mdm_delivery.pipeline_claim
+       WHERE tenant_id='${TENANT}'::uuid AND consumer='${consumer}' AND event_id <> '${eventId}'::uuid
+      RETURNING claim_id
+    )
+    SELECT claim_id FROM target;`));
+const recordTokenAttempt = (cn, eventId, eventType, consumer, status, errorCode, failureClass) => {
+  const claimId = claimFor(cn, eventId, eventType, consumer);
+  if (!claimId) {
+    const diagnostic = psql(cn, `SELECT coalesce((SELECT state FROM mdm_delivery.pipeline_event_state WHERE event_id='${eventId}' AND consumer='${consumer}'),'no-state')||'/'||
+      (SELECT count(*) FROM mdm_delivery.pipeline_claim WHERE event_id='${eventId}' AND consumer='${consumer}')||'/'||
+      (SELECT coalesce(max(after_attempt),0) FROM mdm_delivery.delivery_redrive WHERE event_id='${eventId}' AND consumer='${consumer}')||'/'||
+      (SELECT event_type FROM mdm_delivery.outbox_event WHERE event_id='${eventId}')||'/'||
+      (SELECT count(*) FROM mdm_delivery.consumer_event_policy WHERE consumer='${consumer}' AND event_type='${eventType}')||'/'||
+      (SELECT count(*) FROM mdm_api.claim_pipeline_events('${consumer}',ARRAY['${eventType}']::text[],1));`);
+    throw new Error(`token claim missing for ${eventId}/${consumer} (${diagnostic})`);
+  }
+  const errorSql = errorCode === null ? "NULL" : `'${errorCode}'`;
+  const classSql = failureClass === null ? "NULL" : `'${failureClass}'`;
+  return psql(cn, asWorker(`SELECT mdm_api.record_delivery_attempt('${TENANT}'::uuid,'${eventId}'::uuid,'${consumer}','${status}',${errorSql},${classSql},'${claimId}'::uuid);`));
+};
+const recordTokenFailure = (cn, eventId, eventType, consumer, failureClass) =>
+  // The production retry schedule is intentionally exponential. Fast-forward only
+  // this disposable oracle's attempt timestamps so the token fence, rather than a
+  // 60-second wall-clock sleep, is what the live probe exercises.
+  (recordTokenAttempt(cn, eventId, eventType, consumer, "retryable-failure", "probe", failureClass),
+   psql(cn, asWorker(`SET session_replication_role=replica;
+     UPDATE mdm_delivery.delivery_attempt
+        SET attempted_at=clock_timestamp()-interval '1 hour'
+      WHERE tenant_id='${TENANT}'::uuid AND event_id='${eventId}'::uuid AND consumer='${consumer}'
+        AND status='retryable-failure';
+     SET session_replication_role=DEFAULT;`)));
 
 // ---------------------------------------------------------------------------------------------
 async function run() {
@@ -269,12 +337,14 @@ async function run() {
         has_function_privilege('app_worker','mdm_api.record_delivery_attempt(uuid,uuid,text,text,text,text)','EXECUTE')::text||'/'||
         has_function_privilege('app_runtime','mdm_api.record_delivery_attempt(uuid,uuid,text,text,text,text,uuid)','EXECUTE')::text||'/'||
         has_function_privilege('app_worker','mdm_api.record_delivery_attempt(uuid,uuid,text,text,text,text,uuid)','EXECUTE')::text||'/'||
+        has_function_privilege('app_runtime','mdm_api.record_delivery_attempt_internal(uuid,uuid,text,text,text,text,boolean)','EXECUTE')::text||'/'||
+        has_function_privilege('app_worker','mdm_api.record_delivery_attempt_internal(uuid,uuid,text,text,text,text,boolean)','EXECUTE')::text||'/'||
         has_function_privilege('app_runtime','mdm_api.claim_pipeline_events_with_token(text,text[],integer)','EXECUTE')::text||'/'||
         has_function_privilege('app_worker','mdm_api.claim_pipeline_events_with_token(text,text[],integer)','EXECUTE')::text||'/'||
         has_function_privilege('app_runtime','mdm_api.redrive_pipeline_event(uuid,text,uuid,uuid,uuid,uuid,text,text,text)','EXECUTE')::text||'/'||
         has_function_privilege('public','mdm_api.redrive_pipeline_event(uuid,text,uuid,uuid,uuid,uuid,text,text,text)','EXECUTE')::text;`);
     ok("clean install: worker write paths stay worker-only; redrive is runtime-only, never PUBLIC",
-      grants === "false/true/false/true/false/true/true/false", `runtime/worker/token-runtime/token-worker/claim-runtime/claim-worker/redrive-runtime/redrive-public=${grants}`);
+      grants === "false/true/false/true/false/false/false/true/true/false", `runtime/worker/token-runtime/token-worker/internal-runtime/internal-worker/claim-runtime/claim-worker/redrive-runtime/redrive-public=${grants}`);
 
     const volatility = psql(cleanCn, "SELECT string_agg(proname||'='||provolatile::text, ',' ORDER BY proname) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='mdm_api' AND proname IN ('ops_pipeline_backlog','ops_delivery_summary','ops_pipeline_quarantine');");
     ok("clean install: every observability aggregate still declares read-only intent",
@@ -301,23 +371,34 @@ async function run() {
       ${legacyAttempt(legacyDone, "matching", 1, "delivered")}
       SET session_replication_role=DEFAULT;`);
 
-    const surfaceBefore = surface(upgCn);
+    const surfaceBefore = surfaceParts(surface(upgCn));
     const rowsBefore = rows(upgCn);
     apply(upgCn, V0040);
-    const surfaceAfter = surface(upgCn);
+    const surfaceAfter = surfaceParts(surface(upgCn));
     const rowsAfter = rows(upgCn);
 
     ok("upgrade: V0040 changes no existing row", rowsBefore === rowsAfter,
       rowsBefore === rowsAfter ? "row fingerprint identical" : "ROWS CHANGED");
 
-    const added = surfaceAfter.length - surfaceBefore.length;
-    const surfaceGrewCorrectly = surfaceAfter.includes("mdm_delivery.delivery_redrive")
-      && surfaceAfter.includes("mdm_delivery.pipeline_event_state")
-      && surfaceAfter.includes("mdm_delivery.pipeline_quarantine")
-      && surfaceAfter.includes("delivery_attempt.failure_class")
-      && !surfaceBefore.includes("delivery_attempt.failure_class");
+    const expectedSurfaceDelta = {
+      tables: ["mdm_delivery.delivery_redrive:BASE TABLE", "mdm_delivery.pipeline_event_state:VIEW", "mdm_delivery.pipeline_quarantine:VIEW"],
+      columns: [
+        "mdm_delivery.delivery_attempt.failure_class",
+        "mdm_delivery.delivery_redrive.id",
+        "mdm_delivery.delivery_redrive.tenant_id",
+        "mdm_delivery.delivery_redrive.event_id",
+        "mdm_delivery.delivery_redrive.consumer",
+        "mdm_delivery.delivery_redrive.after_attempt",
+        "mdm_delivery.delivery_redrive.requested_by",
+        "mdm_delivery.delivery_redrive.requested_role",
+        "mdm_delivery.delivery_redrive.reason",
+        "mdm_delivery.delivery_redrive.requested_at",
+      ],
+      policies: ["mdm_delivery.delivery_redrive.tenant_isolation"],
+    };
+    const surfaceGrewCorrectly = exactSurfaceDelta(surfaceBefore, surfaceAfter, expectedSurfaceDelta);
     ok("upgrade: the schema surface grows by exactly the additive column, table and views",
-      surfaceGrewCorrectly && added > 0, `added ${added} chars of surface`);
+      surfaceGrewCorrectly, `exact delta tables=${expectedSurfaceDelta.tables.length}, columns=${expectedSurfaceDelta.columns.length}, policies=${expectedSurfaceDelta.policies.length}`);
 
     // The whole point of a bounded budget is that it starts NOW. An event that had been failing for
     // ever before the upgrade must not be buried retroactively by nine historical rows.
@@ -339,9 +420,31 @@ async function run() {
     ok("upgrade: legacy NULL classifications do not spend the new event budget",
       legacyAfter.split("/")[0] !== "quarantined" && legacyAfter.split("/")[1] === "1", `state/event-failures=${legacyAfter}`);
 
-    // The populated upgrade proves V0040's no-row-change contract. V0041/V0042 are then applied
-    // explicitly before the live phase so their own claim and ops semantics are exercised too.
-    for (const f of AFTER_V0040) apply(upgCn, f);
+    if (!V0041) throw new Error("V0041 migration not found");
+    // V0041 is deliberately checked at its own intermediate point. Applying V0041 and V0042
+    // as one opaque tail would let V0042 replace the claim body before the index-friendly
+    // implementation and its partial index were observed.
+    apply(upgCn, V0041);
+    const v41Index = psql(upgCn, `SELECT indexrelid::regclass::text||'/'||indisvalid::text||'/'||(indpred IS NOT NULL)::text
+      FROM pg_index WHERE indexrelid='mdm_delivery.idx_delivery_attempt_delivered'::regclass;`);
+    ok("upgrade: V0041 adds the delivered-attempt partial index before V0042",
+      v41Index === "mdm_delivery.idx_delivery_attempt_delivered/true/true", v41Index);
+    const v41BodyFlags = psql(upgCn, `SELECT string_agg(proname||'/'||
+        (prosrc LIKE '%NOT EXISTS%')::text||'/'||
+        (prosrc LIKE '%delivery_attempt%')::text||'/'||
+        (prosrc LIKE '%consumer_event_policy%')::text||'/'||
+        (prosrc LIKE '%pipeline_quarantine%')::text, ',' ORDER BY proname)
+      FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+     WHERE n.nspname='mdm_api' AND proname IN ('claim_pipeline_events','ops_pipeline_backlog','ops_pipeline_quarantine');`);
+    const v41BodyChecks = v41BodyFlags.split(",").filter(Boolean);
+    const v41HotPaths = v41BodyChecks.length === 3
+      && v41BodyChecks.every((flags) => flags.split("/").slice(1, 3).every((value) => value === "true"))
+      && v41BodyChecks.some((flags) => flags.endsWith("/true"));
+    ok("upgrade: V0041 hot paths use anti-joins before V0042 replaces the claim body",
+      v41HotPaths, `functions=${v41BodyChecks.length}, antiJoinBodies=${v41BodyChecks.filter((flags) => flags.split("/")[1] === "true").length}`);
+    // The populated upgrade proves V0040's no-row-change contract. V0042 is then applied
+    // explicitly before the live phase so its claim-token semantics are exercised too.
+    for (const f of AFTER_V0041) apply(upgCn, f);
 
     process.stdout.write("[phase2] populated V0039 -> V0042 verified\n\n");
 
@@ -360,9 +463,9 @@ async function run() {
     const quarantineAudit = Number(psql(upgCn, `SELECT count(*) FROM mdm_audit.audit_event WHERE action='pipeline-event.quarantined' AND details->>'eventId'='${fresh}';`));
     ok("quarantine is audited as a system act", quarantineAudit === 1, `audit rows=${quarantineAudit}`);
 
-    const inventory = psql(upgCn, `SELECT count(*)||'/'||coalesce(max(last_error_code),'-') FROM mdm_delivery.pipeline_quarantine WHERE event_id='${fresh}';`);
+    const inventory = psql(upgCn, `SELECT count(*)||'/'||coalesce(max(last_error_code),'-')||'/'||coalesce(max(failure_class),'-') FROM mdm_delivery.pipeline_quarantine WHERE event_id='${fresh}';`);
     ok("the quarantined event appears in the operator inventory with its diagnostic",
-      inventory.startsWith("1/"), `inventory=${inventory}`);
+      inventory === "1/probe/event", `inventory=${inventory} (expected exactly 1/probe/event)`);
 
     const excludedFromBacklog = Number(psql(upgCn, `SELECT count(*) FROM mdm_delivery.pipeline_event_state WHERE event_id='${fresh}' AND consumer='matching' AND state IN ('pending','waiting');`));
     ok("a quarantined event stops holding the backlog open", excludedFromBacklog === 0, `still-actionable rows=${excludedFromBacklog}`);
@@ -380,9 +483,9 @@ async function run() {
     const transient = randomUUID();
     psql(upgCn, `SET session_replication_role=replica; ${outboxRow(transient, "source-record.received.v1", 1)} SET session_replication_role=DEFAULT;`);
     for (let i = 0; i < budget + 4; i += 1) psql(upgCn, asWorker(recordFailure(transient, "matching", "infrastructure")));
-    const transientState = psql(upgCn, `SELECT state FROM mdm_delivery.pipeline_event_state WHERE event_id='${transient}' AND consumer='matching';`);
+    const transientState = psql(upgCn, `SELECT state||'/'||failures||'/'||event_failures FROM mdm_delivery.pipeline_event_state WHERE event_id='${transient}' AND consumer='matching';`);
     ok("an infrastructure failure never spends the event budget",
-      transientState !== "quarantined", `after ${budget + 4} infrastructure failures state=${transientState}`);
+      transientState === `waiting/${budget + 4}/0`, `after ${budget + 4} infrastructure failures state/failures/event-failures=${transientState}`);
 
     // A large number of infrastructure failures must remain retryable. There is deliberately no
     // class-blind safety ceiling: burying a healthy event because the database was unavailable is
@@ -390,10 +493,10 @@ async function run() {
     const infrastructureLong = randomUUID();
     psql(upgCn, `SET session_replication_role=replica; ${outboxRow(infrastructureLong, "source-record.received.v1", 1)} SET session_replication_role=DEFAULT;`);
     for (let i = 0; i < 220; i += 1) psql(upgCn, asWorker(recordFailure(infrastructureLong, "matching", "infrastructure")));
-    const infrastructureLongState = psql(upgCn, `SELECT state||'/'||failures FROM mdm_delivery.pipeline_event_state WHERE event_id='${infrastructureLong}' AND consumer='matching';`);
+    const infrastructureLongState = psql(upgCn, `SELECT state||'/'||failures||'/'||event_failures FROM mdm_delivery.pipeline_event_state WHERE event_id='${infrastructureLong}' AND consumer='matching';`);
     ok("infrastructure failures remain retryable beyond the event budget",
-      infrastructureLongState.split("/")[0] !== "quarantined" && Number(infrastructureLongState.split("/")[1]) >= 220,
-      `state/failures=${infrastructureLongState}`);
+      infrastructureLongState === "waiting/220/0",
+      `state/failures/event-failures=${infrastructureLongState}`);
 
     // V0042 distinguishes itself from the preceding claim bodies with a real lease fence: the
     // committed token claim is not immediately returned to a second worker.
@@ -462,7 +565,7 @@ async function run() {
 
     // The budget genuinely restarts after a redrive: the same event can be abandoned again, which
     // is what makes "redrive without fixing the cause" self-limiting rather than dangerous.
-    for (let i = 0; i < budget; i += 1) psql(upgCn, asWorker(recordFailure(fresh, "matching", "event")));
+    for (let i = 0; i < budget; i += 1) recordTokenFailure(upgCn, fresh, "source-record.received.v1", "matching", "event");
     const requarantined = psql(upgCn, `SELECT state FROM mdm_delivery.pipeline_event_state WHERE event_id='${fresh}' AND consumer='matching';`);
     ok("the budget restarts after a redrive, so an unfixed cause simply returns to quarantine",
       requarantined === "quarantined", `state=${requarantined}`);
@@ -480,9 +583,15 @@ async function run() {
     const staleEvent = randomUUID();
     psql(upgCn, `SET session_replication_role=replica; ${outboxRow(staleEvent, "source-record.received.v1", 200000)} SET session_replication_role=DEFAULT;`);
     for (let i = 0; i < budget; i += 1) psql(upgCn, asWorker(recordFailure(staleEvent, "matching", "event")));
+    // Preserve a real pre-redrive lease row while the event is quarantined. The
+    // production claim function cannot claim a quarantined event, so this is the
+    // database-level equivalent of a worker that received the event just before
+    // the operator's redrive transaction committed.
+    const staleClaimId = randomUUID();
+    psql(upgCn, asWorker(`INSERT INTO mdm_delivery.pipeline_claim(claim_id,tenant_id,event_id,consumer,generation,claimed_at)
+      VALUES ('${staleClaimId}'::uuid,'${TENANT}'::uuid,'${staleEvent}'::uuid,'matching',0,clock_timestamp());`));
     psql(upgCn, asOperator(redriveCall(staleEvent)));
-    const staleClaimId = psql(upgCn, asWorker(`SELECT claim_id FROM mdm_api.claim_pipeline_events_with_token('matching',ARRAY['source-record.received.v1']::text[],1) WHERE event_id='${staleEvent}';`));
-    for (let i = 0; i < budget; i += 1) psql(upgCn, asWorker(recordFailure(staleEvent, "matching", "event")));
+    for (let i = 0; i < budget; i += 1) recordTokenFailure(upgCn, staleEvent, "source-record.received.v1", "matching", "event");
     psql(upgCn, asOperator(redriveCall(staleEvent)));
     const attemptsBeforeStaleAck = psql(upgCn, `SELECT count(*) FROM mdm_delivery.delivery_attempt WHERE event_id='${staleEvent}' AND consumer='matching';`);
     psql(upgCn, asWorker(`SELECT mdm_api.record_delivery_attempt('${TENANT}'::uuid,'${staleEvent}'::uuid,'matching','delivered',NULL,NULL,'${staleClaimId}'::uuid);`));
@@ -490,11 +599,18 @@ async function run() {
     ok("a stale pre-redrive claim cannot append a post-redrive attempt",
       staleClaimId !== "" && staleAfterAck.split("/")[0] === attemptsBeforeStaleAck && staleAfterAck.endsWith("/pending"),
       `claim/attempts-before/after-state=${staleClaimId}/${attemptsBeforeStaleAck}/${staleAfterAck}`);
+    const legacyStaleAck = psqlError(upgCn,
+      asWorker(`SELECT mdm_api.record_delivery_attempt('${TENANT}'::uuid,'${staleEvent}'::uuid,'matching','delivered',NULL,NULL);`));
+    const attemptsAfterLegacyStaleAck = psql(upgCn, `SELECT count(*) FROM mdm_delivery.delivery_attempt WHERE event_id='${staleEvent}' AND consumer='matching';`);
+    ok("the legacy acknowledgement overload cannot bypass a post-redrive generation fence",
+      legacyStaleAck.failed && /claim token required after redrive/i.test(legacyStaleAck.text)
+        && attemptsAfterLegacyStaleAck === attemptsBeforeStaleAck,
+      `failed=${legacyStaleAck.failed},attempts-before/after=${attemptsBeforeStaleAck}/${attemptsAfterLegacyStaleAck}`);
 
     // The gauge that drives DataPulsePublicationDeadLetter must be able to return to zero, or the
     // alert can never clear and nobody reads it.
     psql(upgCn, asOperator(redriveCall(fresh)));
-    psql(upgCn, asWorker(`SELECT mdm_api.record_delivery_attempt('${TENANT}'::uuid,'${fresh}'::uuid,'matching','delivered',NULL,NULL);`));
+    recordTokenAttempt(upgCn, fresh, "source-record.received.v1", "matching", "delivered", null, null);
     const finalState = psql(upgCn, `SELECT state FROM mdm_delivery.pipeline_event_state WHERE event_id='${fresh}' AND consumer='matching';`);
     ok("a fixed cause drives the event to delivered", finalState === "delivered", `state=${finalState}`);
 
@@ -518,7 +634,9 @@ async function run() {
       directInsert.failed && /already delivered/i.test(directInsert.text), directInsert.text.split("\n")[0]?.slice(0, 140));
 
     const immutable = psqlError(upgCn, `UPDATE mdm_delivery.delivery_redrive SET reason='подделка';`);
-    ok("the redrive watermark itself is append-only", immutable.failed, immutable.text.split("\n")[0]?.slice(0, 120));
+    ok("the redrive watermark itself is append-only",
+      immutable.failed && immutable.text.includes("55000") && /append-only/i.test(immutable.text),
+      immutable.text.split("\n")[0]?.slice(0, 120));
 
     process.stdout.write("[phase3] live retry/quarantine/redrive semantics verified\n\n");
   } finally {
