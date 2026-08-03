@@ -57,7 +57,7 @@ const RUNNER_PATH = join(root, "tools", "full-gate-runner.mjs");
 // runner itself is intentionally changed and re-reviewed. quality-gate re-derives
 // the runner's actual sha256 and asserts it equals THIS pin; verify-bundle's
 // MANIFEST independently records the same runner sha for the pre-install check.
-const RUNNER_SHA256 = "068f4f8813abdf2e3c3954281ae2d2659f1857967087c88fa4eaeb47765c4081";
+const RUNNER_SHA256 = "971b6210148d83e9905b2ba4262fdbc196d05122cc14f207f6ccf6e0a06a994e";
 
 const startedAt = Date.now();
 const LOCK_PATH = join(tmpdir(), "datapulse-full-gate.lock");
