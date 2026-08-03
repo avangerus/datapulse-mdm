@@ -655,7 +655,7 @@ function stageFrontend() {
     "-w", "/workspace",
     `node:${versions.node}-alpine${versions.alpine}`,
     "sh", "-lc",
-    "export npm_config_registry=https://registry.npmjs.org npm_config_fetch_retries=5 npm_config_fetch_retry_factor=2 npm_config_fetch_retry_mintimeout=1000 npm_config_fetch_retry_maxtimeout=60000 && npm ci --ignore-scripts && audit_ok=0; for _ in 1 2 3 4 5; do if npm audit --audit-level=high; then audit_ok=1; break; fi; sleep 5; done; if [ \"$audit_ok\" != \"1\" ]; then exit 1; fi; npm run gate",
+    "export npm_config_registry=https://registry.npmjs.org npm_config_fetch_retries=5 npm_config_fetch_retry_factor=2 npm_config_fetch_retry_mintimeout=1000 npm_config_fetch_retry_maxtimeout=60000; npm ci --ignore-scripts || exit 1; audit_ok=0; for _ in 1 2 3 4 5; do if npm audit --audit-level=high; then audit_ok=1; break; fi; sleep 5; done; if [ \"$audit_ok\" != \"1\" ]; then exit 1; fi; npm run gate",
   ]);
 }
 
