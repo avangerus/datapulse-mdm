@@ -12,9 +12,9 @@ claim/ACK fence, bounded business reference, операторский экран
 delivery gate. Финальный fail-closed npm gate из proposed bundle установлен через
 owner-authorized transaction и зафиксирован в active trust root (`40ff452`). Статус этого
 checkpoint — **READY FOR OWNER ACCEPTANCE**, не
-ACCEPT/DONE и не релиз 1.0: canonical full-gate дошёл до backend `BUILD SUCCESSFUL`, но frontend
-остановился на недоступном official npm audit endpoint; живой staging/browser и свежий NFR gate
-не завершены.
+ACCEPT/DONE и не релиз 1.0: установленный bundle теперь прошёл canonical full-gate с runtime
+receipt (`ALL QUALITY GATES PASSED`, run `d1f8eaab-2c59-47c7-bf63-245041425eff`, 644 c), но
+живой staging/browser, свежий NFR gate и CI enforcement остаются незавершёнными.
 
 - Текущий этап: `P3-I2` — Source onboarding & mapping vertical slice, **DONE (CSV-вертикаль)**: реальный
   путь интеграционного специалиста CSV→«Поставщик» через ingestion/matching/golden конвейер (см. раздел
@@ -3297,18 +3297,19 @@ matching/golden. Это новый архитектурный класс, обн
 - На текущих байтах disposable proposed V0040 oracle повторён: **39/39 PASS**. После owner-authorized
   install active `tools/quality-gate.mjs`: **28/28 PASS** (post-install structural gate).
   Proposed verifier подтвердил **13/13 SHA** на clean reviewed HEAD `c0ba759`; active install
-  зафиксирован commit `40ff452`. Canonical full-gate: backend `BUILD SUCCESSFUL`; frontend
-  `npm ci`/typecheck/build диагностически прошли через mirror, но официальный `npm audit` endpoint
-  не ответил после пяти retry и поэтому canonical acceptance token не выдан.
+  зафиксирован commit `40ff452`. Canonical full-gate на установленном bundle завершён зелёным:
+  **ALL QUALITY GATES PASSED (644 c)**, run `d1f8eaab-2c59-47c7-bf63-245041425eff`; backend
+  `BUILD SUCCESSFUL`, официальный `npm ci`/`npm audit`, database/probes и 18-шаговый E2E прошли,
+  mandatory runtime receipts проверены trust-root.
   `node --check`, OpenAPI/checksum JSON, `render-contracts.mjs` и `git diff --check` — PASS.
 
 Независимые delta-вердикты: Codd — **ACCEPT** по data/concurrency/RLS delta; Norman и Hoare —
-**CONDITIONAL** из-за отсутствия live browser, свежего canonical full-gate receipt, CI enforcement
-новых negative probes и NFR evidence. Live UI acceptance не заявляется.
+**CONDITIONAL** из-за отсутствия live browser, CI enforcement новых negative probes и свежего NFR
+evidence. Canonical full-gate receipt теперь есть; Live UI acceptance по-прежнему не заявляется.
 
 **Итог checkpoint: READY FOR OWNER ACCEPTANCE, не ACCEPT/DONE и не release 1.0.** Следующие
-шаги: повторить canonical full-gate при доступном official npm audit, затем провести live
-staging/browser/NFR acceptance и отдельно решить frozen CI residual. NAS push не выполнялся.
+шаги: провести live staging/browser/NFR acceptance и отдельно решить frozen CI residual. NAS push
+не выполнялся.
 
 ## Правило завершения итерации
 
