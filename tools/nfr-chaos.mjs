@@ -401,13 +401,15 @@ async function main() {
     // healthy ("disabled") — asserting otherwise would call a documented product decision a defect.
     // The fault an operator must actually be paged for is a worker that is SUPPOSED to be running
     // and cannot do its job. That is injected by revoking the worker role's execute privilege on
-    // the claim function: ticks keep being attempted and keep failing, which is exactly the
-    // "ticks-failing" state the health indicator exists to detect. Reversible with a GRANT.
+    // the worker-only claim entrypoint: ticks keep being attempted and keep failing, which is
+    // exactly the "ticks-failing" state the health indicator exists to detect. Reversible with a
+    // GRANT. V0042 moved the live pool to the token-fenced entrypoint; revoking the legacy wrapper
+    // would leave the application healthy and make this scenario test nothing.
     scenario.note = "отключение конвейера конфигурацией (PIPELINE_ENABLED=false) продукт намеренно "
       + "считает решением оператора (health «disabled», UP), а не отказом; поэтому инъекция здесь "
       + "иная — воркер остаётся включённым и теряет право выполнять свою работу";
 
-    const revoke = psql("REVOKE EXECUTE ON FUNCTION mdm_api.claim_pipeline_events(text, text[], integer) FROM app_worker;", { env, allowFail: true });
+    const revoke = psql("REVOKE EXECUTE ON FUNCTION mdm_api.claim_pipeline_events_with_token(text, text[], integer) FROM app_worker;", { env, allowFail: true });
     record(scenario, "fault-injected", revoke.status === 0, `REVOKE -> ${revoke.status} ${revoke.err.slice(0, 80)}`);
     await sleep(5000);
 
@@ -435,7 +437,7 @@ async function main() {
     try { await waitAlert("DataPulseWorkerUnhealthy", "firing", 240_000); fired = true; } catch { fired = false; }
     record(scenario, "alert-fires", fired, fired ? "DataPulseWorkerUnhealthy FIRING" : "алерт не зажёгся за 180s");
 
-    const restore = psql("GRANT EXECUTE ON FUNCTION mdm_api.claim_pipeline_events(text, text[], integer) TO app_worker;", { env, allowFail: true });
+    const restore = psql("GRANT EXECUTE ON FUNCTION mdm_api.claim_pipeline_events_with_token(text, text[], integer) TO app_worker;", { env, allowFail: true });
     record(scenario, "worker-restored", restore.status === 0, `GRANT -> ${restore.status} ${restore.err.slice(0, 80)}`);
     const drain = await waitBacklogZero(RESOURCE_BUDGETS.maxBacklogDrainSeconds);
     record(scenario, "converges-without-manual-repair", drain >= 0, drain >= 0 ? `backlog сошёлся за ${drain}s` : "backlog не сошёлся");
@@ -773,6 +775,8 @@ async function main() {
       + " JOIN mdm_data.source_record sr ON sr.tenant_id=o.tenant_id AND sr.id=o.aggregate_id"
       + ` WHERE sr.external_id LIKE '${poison.shared}-%' AND a.status='dead-lettered'`,
       { env }).out.split("\n").map((s) => s.trim()).filter(Boolean));
+    const quarantineBeforeRedrive = Number(psqlValue(
+      "SELECT coalesce(sum(quarantined_events),0) FROM mdm_api.ops_pipeline_quarantine()", { env }));
     const target = (await api("GET", "/pipeline/quarantine?limit=200", tokens.operator)).body?.items ?? [];
     const runQuarantined = target.filter((e) => e.consumer === "matching" && runEventIds.has(e.eventId));
     const victim = runQuarantined[0];
@@ -890,12 +894,14 @@ async function main() {
       record(scenario, "exactly-one-business-result-per-record", exactlyOne === loadedForKey && loadedForKey > 0,
         `ровно одно членство у ${exactlyOne} из ${loadedForKey} записей`);
 
-      // Back to the corpus's own baseline — not to zero. The 1262 hand-written dead-letters that
-      // predate this correction are history, and a redrive of THIS run's events must not touch them.
+      // Back to the corpus's own baseline plus unrelated poison events. The inventory can contain
+      // dead-letters from earlier scenarios and from an older run; a redrive of THIS run's events
+      // must remove exactly its own rows and leave every other quarantine entry untouched.
       const stillQuarantined = Number(psqlValue(
         "SELECT coalesce(sum(quarantined_events),0) FROM mdm_api.ops_pipeline_quarantine()", { env }));
-      record(scenario, "quarantine-clears-after-redrive", stillQuarantined === poison.baseAll,
-        `в карантине осталось ${stillQuarantined}, базовая линия корпуса ${poison.baseAll}`);
+      const expectedQuarantine = quarantineBeforeRedrive - runQuarantined.length;
+      record(scenario, "quarantine-clears-after-redrive", stillQuarantined === expectedQuarantine,
+        `в карантине осталось ${stillQuarantined}, ожидаемо ${expectedQuarantine} после redrive ${runQuarantined.length} событий`);
 
       // The redrive is audited, and the history it re-opened was never rewritten.
       const audited = Number(psqlValue(
@@ -908,7 +914,10 @@ async function main() {
 
       const inv = invariantsClean();
       record(scenario, "invariants-intact", inv.ok, inv.ok ? "verify-invariants чист" : inv.detail);
-      scenario.detail = { eventId: victim.eventId, denials, redriveRows, exactlyOne, loadedForKey, audited };
+      scenario.detail = {
+        eventId: victim.eventId, denials, redriveRows, exactlyOne, loadedForKey, audited,
+        quarantineBeforeRedrive, expectedQuarantine, stillQuarantined,
+      };
     }
   }
 
