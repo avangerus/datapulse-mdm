@@ -20,8 +20,8 @@ const SELF_NAME = "verify-bundle.mjs";
 // was finalised. Regenerate all entries whenever any proposed bundle file
 // changes. SELF_NAME is hashed after canonicalising only its own manifest value.
 export const MANIFEST = {
-  "full-gate.mjs": "9bded8f5848d3abc684cdd216aacdd832de7a82570af7e17b7d71887c8174c09",
-  "full-gate-runner.mjs": "01347f59ed1332fe5666a3994bf46c7b6f67b5fb4414e9be05820210fb6fea55",
+  "full-gate.mjs": "e1897b9230fe13993fa75dbcee5dce40bb8ba8c3cb419b08666eab4ba767c31d",
+  "full-gate-runner.mjs": "068f4f8813abdf2e3c3954281ae2d2659f1857967087c88fa4eaeb47765c4081",
   "quality-gate.mjs": "1ef7cd6e0ea49f18e27fe4be61eacac9a747068f0941bc607a69b425d3d72b5b",
   "delivery-v0030-upgrade.mjs": "d0e327f9f7b9fddabc52447fedf281b23b607f40a42ba3e7137bd52c5a6ef490",
   "delivery-v0034-upgrade.mjs": "a73fe05ec02493b2343df9b8934923dc53702924aedb268df87fa615ba8ece87",
@@ -32,7 +32,7 @@ export const MANIFEST = {
   "README.md": "fd08b1856c17f2e28683eabcc7bf43d3cd4720efccff4d41fa7d99d9abd2ce19",
   "e2e-phase1.mjs": "fcb07d95e5212999cf36371e1fcf088a9b302985a3a25554357d42c6beab90e9",
   "install-bundle.mjs": "abe939a3940fd42cf34979572fdcedb0506ccb02458200ee4b07bded7c698089",
-  [SELF_NAME]: "8a2d500c4652cbda432e5162b0678b03ceaf86b98175cccb01e3ff6bec220776",
+  [SELF_NAME]: "8ddb2257cea7daba3ff90ea1592301b2bb997ee40bb703a964282b1eb010f252",
 };
 
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
