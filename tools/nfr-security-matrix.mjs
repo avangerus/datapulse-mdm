@@ -89,8 +89,11 @@ function mintForeignToken(claims) {
 const DB_HOST = "database";
 
 function dbAs(role, sql, { credentialVar = null } = {}) {
-  const variable = credentialVar
-    ?? (role === "app_worker" ? "APP_WORKER_DB_PASSWORD" : role === "app_admin" ? "APP_ADMIN_DB_PASSWORD" : "APP_DB_PASSWORD");
+  const credentialVars = new Map([
+    ["app_worker", "APP_WORKER_DB_PASSWORD"],
+    ["app_admin", "APP_ADMIN_DB_PASSWORD"],
+  ]);
+  const variable = credentialVar ?? credentialVars.get(role) ?? "APP_DB_PASSWORD";
   const r = compose(env, ["exec", "-T", "-e", `PGPASSWORD=${env[variable]}`,
     "database", "psql", "-tAX", "-h", DB_HOST, "-U", role, "-d", "datapulse", "-c", sql], { capture: true });
   return { status: r.status, out: (r.stdout ?? "").trim(), err: (r.stderr ?? "").trim() };
