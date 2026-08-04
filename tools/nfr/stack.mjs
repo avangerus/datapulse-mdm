@@ -478,8 +478,12 @@ export function decodeJwt(token) {
 // HTTP
 // ---------------------------------------------------------------------------------------------
 export async function api(method, path, token, { body = null, idempotencyKey = null, correlationId = null, headers = {}, expect = null } = {}) {
+  // Long-running certification workloads use a provider so an access token can be refreshed
+  // before its IdP lifetime expires. Existing callers pass a plain string and keep identical
+  // semantics; resolving here keeps token lifecycle out of every individual request loop.
+  const resolvedToken = typeof token === "function" ? await token() : token;
   const h = { Accept: "application/json", ...headers };
-  if (token) h.Authorization = `Bearer ${token}`;
+  if (resolvedToken) h.Authorization = `Bearer ${resolvedToken}`;
   if (body !== null) h["Content-Type"] = "application/json";
   if (idempotencyKey) h["Idempotency-Key"] = idempotencyKey;
   if (correlationId) h["X-Correlation-Id"] = correlationId;
