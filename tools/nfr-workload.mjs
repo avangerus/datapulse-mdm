@@ -41,6 +41,34 @@ const RUN_NONCE = randomUUID().slice(0, 8);
 
 function stamp(message) { process.stdout.write(`[workload] ${message}\n`); }
 
+// The certification realm follows the production-like 1800s access-token lifetime, while the
+// soak itself is warmup + 1800s. A string token held for the whole run would therefore turn the
+// final minute into a fake 401 workload and create new HTTP metric series for status=401. Keep one
+// refresh in flight when several clients cross the expiry boundary together; every API call still
+// travels through the real Keycloak token endpoint and the real bearer-auth path.
+function refreshingToken(factory) {
+  let current = null;
+  let refresh = null;
+  const usable = (token) => {
+    try {
+      const payload = JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString("utf8"));
+      return Number.isFinite(payload.exp) && Date.now() / 1000 < payload.exp - 60;
+    } catch {
+      return false;
+    }
+  };
+  return async () => {
+    if (current && usable(current)) return current;
+    if (!refresh) {
+      refresh = Promise.resolve(factory()).then((token) => {
+        current = token;
+        return token;
+      }).finally(() => { refresh = null; });
+    }
+    return refresh;
+  };
+}
+
 // ---------------------------------------------------------------------------------------------
 // Discovery: the workload runs against whatever corpus is actually present, so it can never
 // silently "work" on an empty database.
@@ -109,7 +137,8 @@ async function publishSome(tokens, entityType, count) {
 }
 
 async function ensureDelivery(tokens, entityType) {
-  const claims = JSON.parse(Buffer.from(tokens.consumerA.split(".")[1], "base64url").toString("utf8"));
+  const consumerToken = await tokens.consumerA();
+  const claims = JSON.parse(Buffer.from(consumerToken.split(".")[1], "base64url").toString("utf8"));
   const list = await api("GET", "/delivery/consumers", tokens.admin);
   let consumerId = (list.body ?? []).find((c) => c.iss === claims.iss && c.sub === claims.sub)?.consumerId;
   if (!consumerId) {
@@ -367,11 +396,11 @@ async function main() {
   stamp(`режим ${MODE}: прогрев ${WORKLOAD.warmupSeconds}s, измеряемая фаза ${seconds}s`);
 
   const tokens = {
-    ingest: await passwordToken("ingest-user", "INGEST_USER_PASSWORD", env),
-    reviewer: await passwordToken("reviewer-user", "REVIEWER_USER_PASSWORD", env),
-    executor: await passwordToken("executor-user", "EXECUTOR_USER_PASSWORD", env),
-    admin: await clientToken(IDENTITIES.deliveryAdminClientId, "DELIVERY_ADMIN_CLIENT_SECRET", env),
-    consumerA: await clientToken(IDENTITIES.consumerAClientId, "CONSUMER_A_CLIENT_SECRET", env),
+    ingest: refreshingToken(() => passwordToken("ingest-user", "INGEST_USER_PASSWORD", env)),
+    reviewer: refreshingToken(() => passwordToken("reviewer-user", "REVIEWER_USER_PASSWORD", env)),
+    executor: refreshingToken(() => passwordToken("executor-user", "EXECUTOR_USER_PASSWORD", env)),
+    admin: refreshingToken(() => clientToken(IDENTITIES.deliveryAdminClientId, "DELIVERY_ADMIN_CLIENT_SECRET", env)),
+    consumerA: refreshingToken(() => clientToken(IDENTITIES.consumerAClientId, "CONSUMER_A_CLIENT_SECRET", env)),
   };
 
   const models = await catalogue(tokens.reviewer);
