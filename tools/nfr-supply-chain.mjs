@@ -204,6 +204,32 @@ function classifySeverity(advisory) {
   return "UNCLASSIFIED";
 }
 
+// Windows' system curl and Node's undici resolver can choose different addresses for the same
+// round-robin OSV hostname. The system HTTP stack reaches the service from this environment while
+// the Node-selected address can time out. Keep the fallback narrowly scoped to Windows and return
+// the same small Response-like surface the caller already uses; the query, endpoint and verdict
+// semantics remain unchanged.
+function windowsCurlFallback(url, options = {}) {
+  if (process.platform !== "win32") return null;
+  const args = ["-sS", "--max-time", "30", "-X", options.method ?? "GET"];
+  for (const [name, value] of Object.entries(options.headers ?? {})) args.push("-H", `${name}: ${value}`);
+  if (options.body !== undefined) args.push("--data-raw", options.body);
+  args.push("-w", "\n%{http_code}", url);
+  const result = spawnSync("curl.exe", args, {
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  if (result.status !== 0) throw new Error((result.stderr || "curl failed").trim().slice(-240));
+  const marker = result.stdout.lastIndexOf("\n");
+  const status = Number(result.stdout.slice(marker + 1).trim());
+  const body = result.stdout.slice(0, marker);
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => JSON.parse(body),
+  };
+}
+
 // Bounded retry around the advisory service. A transient blip must not be reported as an
 // unclassified advisory (that would make the gate flaky against a third party), and a persistent
 // failure must still be reported as exactly that — so the retries are few, and exhausting them is
@@ -216,7 +242,13 @@ async function fetchWithRetry(url, options = {}, attempts = 3) {
       if (res.ok) return res;
       last = new Error(`HTTP ${res.status}`);
     } catch (error) {
-      last = error;
+      try {
+        const fallback = windowsCurlFallback(url, options);
+        if (fallback?.ok) return fallback;
+        last = fallback ? new Error(`HTTP ${fallback.status}`) : error;
+      } catch (fallbackError) {
+        last = fallbackError;
+      }
     }
     if (attempt < attempts) await new Promise((resolve) => setTimeout(resolve, 1000 * attempt));
   }
