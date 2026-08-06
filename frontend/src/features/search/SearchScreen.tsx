@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { Route } from "../../platform/router";
 import { navigate } from "../../platform/router";
 import { invoke } from "../../platform/http";
@@ -7,7 +7,7 @@ import { readContext } from "../../platform/session";
 import type { EntityPage, GoldenRecordSummary } from "../../shared/api-types";
 import { useApiQuery } from "../../shared/use-api";
 import { label } from "../../shared/i18n";
-import { useEntityPresentation } from "../../shared/model-presentation";
+import { useEntityPresentation, useModelCatalog } from "../../shared/model-presentation";
 import { Badge, EmptyState, Field, Panel, QueryView, TechnicalDetails, statusTone } from "../../shared/ui/primitives";
 import { EntityTypeSelect, LifecycleStateSelect } from "../../shared/ui/selectors";
 import { formatDateTime, formatPercent } from "../../shared/format";
@@ -22,6 +22,28 @@ type Filters = Readonly<{
 }>;
 
 const DEFAULT_FILTERS: Filters = { entityType: "", q: "", lifecycleState: "", onlyLowQuality: false };
+const ENTITY_TYPE_STORAGE_KEY = "datapulse.search.entityType";
+
+function readSavedEntityType(): string {
+  try {
+    return window.sessionStorage.getItem(ENTITY_TYPE_STORAGE_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function saveEntityType(entityType: string): void {
+  try {
+    if (entityType === "") window.sessionStorage.removeItem(ENTITY_TYPE_STORAGE_KEY);
+    else window.sessionStorage.setItem(ENTITY_TYPE_STORAGE_KEY, entityType);
+  } catch {
+    // Storage may be disabled by browser policy; the in-memory selection still works.
+  }
+}
+
+function initialFilters(): Filters {
+  return { ...DEFAULT_FILTERS, entityType: readSavedEntityType() };
+}
 
 // The value of one declared list column for a row, taken from the S1 allowlist projection.
 function summaryValue(item: GoldenRecordSummary, attribute: string): string {
@@ -35,13 +57,28 @@ function summaryValue(item: GoldenRecordSummary, attribute: string): string {
 // their cell values come from the server-side allowlist projection (summaryValues). System columns
 // (sources, quality, status, updated) stay system-owned. Entity UUIDs live in «Технические сведения».
 export function SearchScreen(_props: SearchScreenProps) {
-  const [filters, setFilters] = useState<Filters>(DEFAULT_FILTERS);
-  const [applied, setApplied] = useState<Filters>(DEFAULT_FILTERS);
+  const [filters, setFilters] = useState<Filters>(initialFilters);
+  const [applied, setApplied] = useState<Filters>(initialFilters);
   const [pageToken, setPageToken] = useState<string | undefined>(undefined);
   const [items, setItems] = useState<readonly GoldenRecordSummary[]>([]);
   const [nextPageToken, setNextPageToken] = useState<string | undefined>(undefined);
 
   const presentation = useEntityPresentation(applied.entityType);
+  const catalog = useModelCatalog();
+
+  // A model may be withdrawn between visits. Clear a stale session value before it can turn into
+  // an opaque 404, while keeping the normal reload path on the user's last valid working context.
+  useEffect(() => {
+    if (!catalog.ready || filters.entityType === "") return;
+    const stillAvailable = catalog.items.some(
+      (model) => model.modelId === filters.entityType || model.entityType === filters.entityType,
+    );
+    if (stillAvailable) return;
+    saveEntityType("");
+    setFilters((prev) => ({ ...prev, entityType: "" }));
+    setApplied((prev) => ({ ...prev, entityType: "" }));
+    setPageToken(undefined);
+  }, [catalog.ready, catalog.items, filters.entityType]);
 
   const { state } = useApiQuery(() => {
     if (applied.entityType === "") return Promise.resolve<EntityPage>({ items: [] });
@@ -76,6 +113,7 @@ export function SearchScreen(_props: SearchScreenProps) {
   }, [state]);
 
   function setEntityType(value: string) {
+    saveEntityType(value);
     setFilters((prev) => ({ ...prev, entityType: value }));
     setApplied((prev) => ({ ...prev, entityType: value }));
     setPageToken(undefined);
