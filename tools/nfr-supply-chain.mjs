@@ -38,6 +38,7 @@ const findings = [];
 // Registry requests are external and occasionally lose one tarball on the first attempt. Keep
 // the certification fail-closed, but let npm retry transient transport failures before the check
 // records an inventory/audit failure. The lockfile, image and integrity verification remain npm's.
+const NPM_ENV = "export NODE_OPTIONS=--no-network-family-autoselection;";
 const NPM_CI = "npm ci --ignore-scripts --fetch-retries=5 --fetch-retry-factor=2 --fetch-retry-mintimeout=5000 --fetch-retry-maxtimeout=60000";
 const NPM_CACHE_VOLUME = "datapulse-supply-npm-cache";
 
@@ -138,7 +139,7 @@ function npmInventory() {
   const install = spawnSync("docker", [
     "run", "--rm", "-v", `${ROOT}:/workspace`, "-v", `${NPM_CACHE_VOLUME}:/root/.npm`, "-w", "/workspace/frontend",
     `node:${versions.node}-alpine${versions.alpine}`,
-    "sh", "-lc", `${NPM_CI} >/dev/null && node /workspace/tools/nfr/npm-inventory.mjs /workspace/frontend`,
+    "sh", "-lc", `${NPM_ENV} ${NPM_CI} >/dev/null && node /workspace/tools/nfr/npm-inventory.mjs /workspace/frontend`,
   ], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
   let components = [];
   try {
@@ -178,17 +179,17 @@ function npmAudit() {
   const result = spawnSync("docker", [
     "run", "--rm", "-v", `${ROOT}:/workspace`, "-v", `${NPM_CACHE_VOLUME}:/root/.npm`, "-w", "/workspace/frontend",
     `node:${versions.node}-alpine${versions.alpine}`,
-    "sh", "-lc", `${NPM_CI} >/dev/null && npm audit --json || true`,
+    "sh", "-lc", `${NPM_ENV} ${NPM_CI} >/dev/null && npm audit --json || true`,
   ], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
   let report = null;
   try { report = JSON.parse((result.stdout ?? "").slice((result.stdout ?? "").indexOf("{"))); } catch { report = null; }
-  if (!report) {
-    const detail = `не удалось разобрать вывод npm audit (${npmProcessDetail(result)})`;
+  const sev = report?.metadata?.vulnerabilities;
+  if (!report || !sev || typeof sev !== "object") {
+    const detail = `${report ? "npm audit не вернул report metadata" : "не удалось разобрать вывод npm audit"} (${npmProcessDetail(result)})`;
     check("npm-audit", false, detail);
     finding("high", "vulnerability", `npm audit не дал разбираемого результата (${npmProcessDetail(result)})`);
     return null;
   }
-  const sev = report.metadata?.vulnerabilities ?? {};
   const blocking = (sev.critical ?? 0) + (sev.high ?? 0);
   check("npm-audit", blocking === 0, `critical=${sev.critical ?? 0} high=${sev.high ?? 0} moderate=${sev.moderate ?? 0} low=${sev.low ?? 0}`);
   if (blocking > 0) {
