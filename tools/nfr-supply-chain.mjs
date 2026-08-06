@@ -35,6 +35,11 @@ const OFFLINE = process.argv.includes("--offline");
 const versions = pinnedVersions();
 const checks = [];
 const findings = [];
+// Registry requests are external and occasionally lose one tarball on the first attempt. Keep
+// the certification fail-closed, but let npm retry transient transport failures before the check
+// records an inventory/audit failure. The lockfile, image and integrity verification remain npm's.
+const NPM_CI = "npm ci --ignore-scripts --fetch-retries=5 --fetch-retry-factor=2 --fetch-retry-mintimeout=5000 --fetch-retry-maxtimeout=60000";
+const NPM_CACHE_VOLUME = "datapulse-supply-npm-cache";
 
 function log(message) { process.stdout.write(`[supply-chain] ${message}\n`); }
 // `blocking: false` marks a check whose subject is ALREADY owned by a later, named iteration. It is
@@ -48,6 +53,13 @@ function check(name, passed, detail, { blocking = true } = {}) {
 }
 function finding(severity, area, detail, extra = {}) {
   findings.push({ severity, area, detail, ...extra });
+}
+function npmProcessDetail(result) {
+  const lines = String(result.stderr ?? "").trim().split(/\r?\n/).filter(Boolean);
+  const useful = lines.filter((line) => /npm error|ETIMEDOUT|EAI_AGAIN|network/i.test(line));
+  const stderr = (useful.length ? useful.slice(-2) : lines.slice(-2)).join(" | ");
+  const status = result.error?.message ?? (result.status == null ? "неизвестный статус" : `код ${result.status}`);
+  return stderr ? `${status}: ${stderr.slice(0, 300)}` : status;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -124,9 +136,9 @@ function javaInventory() {
 function npmInventory() {
   log("installing the frontend lockfile in the pinned node container and inventorying it...");
   const install = spawnSync("docker", [
-    "run", "--rm", "-v", `${ROOT}:/workspace`, "-w", "/workspace/frontend",
+    "run", "--rm", "-v", `${ROOT}:/workspace`, "-v", `${NPM_CACHE_VOLUME}:/root/.npm`, "-w", "/workspace/frontend",
     `node:${versions.node}-alpine${versions.alpine}`,
-    "sh", "-lc", "npm ci --ignore-scripts >/dev/null 2>&1 && node /workspace/tools/nfr/npm-inventory.mjs /workspace/frontend",
+    "sh", "-lc", `${NPM_CI} >/dev/null && node /workspace/tools/nfr/npm-inventory.mjs /workspace/frontend`,
   ], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
   let components = [];
   try {
@@ -142,7 +154,9 @@ function npmInventory() {
   } catch {
     components = [];
   }
-  check("npm-inventory", components.length > 0, `${components.length} установленных пакетов`);
+  check("npm-inventory", components.length > 0, components.length > 0
+    ? `${components.length} установленных пакетов`
+    : `0 установленных пакетов (${npmProcessDetail(install)})`);
   if (!components.length) finding("high", "inventory", "не удалось построить инвентарь npm-зависимостей — SBOM неполон");
   const unknown = components.filter((c) => c.licenses.length === 0);
   check("npm-licenses", unknown.length === 0, unknown.length === 0
@@ -162,15 +176,16 @@ function npmAudit() {
   }
   log("running npm audit against the committed lockfile...");
   const result = spawnSync("docker", [
-    "run", "--rm", "-v", `${ROOT}:/workspace`, "-w", "/workspace/frontend",
+    "run", "--rm", "-v", `${ROOT}:/workspace`, "-v", `${NPM_CACHE_VOLUME}:/root/.npm`, "-w", "/workspace/frontend",
     `node:${versions.node}-alpine${versions.alpine}`,
-    "sh", "-lc", "npm ci --ignore-scripts >/dev/null 2>&1 && npm audit --json || true",
+    "sh", "-lc", `${NPM_CI} >/dev/null && npm audit --json || true`,
   ], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
   let report = null;
   try { report = JSON.parse((result.stdout ?? "").slice((result.stdout ?? "").indexOf("{"))); } catch { report = null; }
   if (!report) {
-    check("npm-audit", false, "не удалось разобрать вывод npm audit");
-    finding("high", "vulnerability", "npm audit не дал разбираемого результата");
+    const detail = `не удалось разобрать вывод npm audit (${npmProcessDetail(result)})`;
+    check("npm-audit", false, detail);
+    finding("high", "vulnerability", `npm audit не дал разбираемого результата (${npmProcessDetail(result)})`);
     return null;
   }
   const sev = report.metadata?.vulnerabilities ?? {};
