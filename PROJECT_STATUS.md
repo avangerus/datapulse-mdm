@@ -6,15 +6,14 @@
 
 ## Текущая координата
 
-**Актуальный checkpoint: 2026-08-03.** Поверх исторического P2-I5 baseline подготовлен
-кандидат hardening для pipeline quarantine/redrive: миграции V0040–V0042, generation-aware
-claim/ACK fence, bounded business reference, операторский экран карантина и proposed
-delivery gate. Финальный fail-closed npm gate из proposed bundle установлен через
-owner-authorized transaction и зафиксирован в active trust root (`40ff452`). Статус этого
-checkpoint — **READY FOR OWNER ACCEPTANCE**, не
-ACCEPT/DONE и не релиз 1.0: установленный bundle теперь прошёл canonical full-gate с runtime
-receipt (`ALL QUALITY GATES PASSED`, run `d1f8eaab-2c59-47c7-bf63-245041425eff`, 644 c), но
-живой staging/browser, свежий NFR gate и CI enforcement остаются незавершёнными.
+**Актуальный checkpoint: 2026-08-06.** На кодовом HEAD `09052dd` (после него зафиксирован
+документированный status checkpoint) технический exit gate P2-I5
+закрыт: measured release-NFR aggregate дал **ALL PASS (7/7, 1840 c)**, текущий
+production-like staging API — **7/7**, UI acceptance — **21/21**, а browser envelope после
+исправления UAT-1 — **18/18**. Это **release-candidate-ready техническое состояние**, но не
+owner acceptance, не финальный `v1.0` tag и не production rollout: P3-I4 (freeze/tag,
+SBOM handoff, pinned/signed images и upgrade rehearsal), frozen CI residuals и owner go/no-go
+ещё не закрыты.
 
 - Текущий этап: `P3-I2` — Source onboarding & mapping vertical slice, **DONE (CSV-вертикаль)**: реальный
   путь интеграционного специалиста CSV→«Поставщик» через ingestion/matching/golden конвейер (см. раздел
@@ -47,9 +46,10 @@ receipt (`ALL QUALITY GATES PASSED`, run `d1f8eaab-2c59-47c7-bf63-245041425eff`,
   ALL PASS (1920 c). Staging реально апгрейжен по runbook (V0039 + новый образ +
   ops-оверлей), delivery-регрессия 23/23. Порядок далее: `P2-I5` NFR/Security → UAT →
   `P3-I4` Release Candidate → `P3-I5` Production rollout (без перенумерации).
-- **Текущая координата: `P2-I5` — Release NFR & Security certification (IN PROGRESS;
-  текущий pipeline-hardening checkpoint — READY FOR OWNER ACCEPTANCE, начата 2026-07-24
-  поверх `e925fc0`).**
+- **Текущая координата: `P2-I5` — Release NFR & Security certification (TECHNICAL EXIT
+  PASS; owner acceptance pending).** Pipeline hardening V0040–V0042, measured NFR/security,
+  current staging and browser envelope доказаны; переход к `P3-I4` требует owner-only release
+  contract decisions.
 - `P2-I1` — PARTIAL/DEFERRED: Synology Git Server даёт только bare git (нет PR/required CI).
 - Завершённая итерация: `P3-I3` — Consumer Delivery V1; **S1 = ACCEPT / DONE (baseline
   `2ce7450`)**, **S2 = ACCEPT / DONE (baseline `1173f9a`)**, **S3a = ACCEPT / DONE (baseline
@@ -100,11 +100,11 @@ Exit gate: ...
 | `P2-I3` | Product UX и onboarding | Русское рабочее место MDM: Обзор, навигация, выбор вместо UUID, объяснения, browser acceptance | PARTIAL |
 | `P2-I3-CLOSEOUT` | Metadata-driven multi-domain workplace + coherent demo | Три типа мастер-данных в двух доменах проходят реальные пользовательские пути без supplier-specific UI, сырых кодов и backend-угадывания presentation semantics; Codd/Norman/Hoare без blocker'ов | ACCEPT / DONE (`c9f66d1`) |
 | `P2-I4` | Operations readiness | Метрики, логи, алерты, backup/restore и проверенные runbooks | ACCEPT / DONE (`fe04124`; bundle installed `e925fc0`; installed full-gate PASS 582 c) |
-| `P2-I5` | NFR и security | Load/soak, concurrency, tenant penetration, dependency/license checks | IN PROGRESS (pipeline candidate READY FOR OWNER ACCEPTANCE) |
+| `P2-I5` | NFR и security | Load/soak, concurrency, tenant penetration, dependency/license checks | TECHNICAL EXIT PASS; OWNER ACCEPTANCE PENDING (2026-08-06) |
 | `P3-I1` | Supplier Stewardship vertical slice | Рабочий контур ответственного за данные (Обзор, Мастер-данные, Проверка дублей, Заявки, Качество) на реальных API; два раунда независимого UX-аудита пройдены (R1, R2); Публикации и онбординг источников вынесены в P3-I2 | ACCEPT |
 | `P3-I2` | Source onboarding & mapping vertical slice | Контур интеграционного специалиста: источник → CSV → объект → сопоставление → dry run → активация → реальная загрузка через конвейер → мастер-записи; V0018 Control Plane, роль mdm:configure | DONE (CSV) |
 | `P3-I3` | Consumer delivery V1 | Внешний потребитель безопасно обновляет свою локальную реплику периодическим immutable snapshot только явно опубликованного current state | ACCEPT / DONE (`a3c3344`; mandatory bundle installed `ec6f143`; installed full-gate PASS 483s) |
-| `P3-I4` | Release Candidate | Freeze, tag `v0.1.0-rc.1`, SBOM, pinned/signed images, upgrade rehearsal; prerequisites: `P2-I4`, `P2-I5` | PLANNED |
+| `P3-I4` | Release Candidate | Freeze, tag `v0.1.0-rc.1`, SBOM, pinned/signed images, upgrade rehearsal; prerequisites: `P2-I4`, `P2-I5` | READY TO START AFTER OWNER GO/NO-GO |
 | `P3-I5` | Production rollout | Backup, миграция, canary, go/no-go и проверенный rollback | PLANNED |
 | `P4-I1` | Post-release stabilization | 24–72 часа наблюдения, triage и подтверждённые SLO | PLANNED |
 
@@ -3310,6 +3310,95 @@ evidence. Canonical full-gate receipt теперь есть; Live UI acceptance 
 **Итог checkpoint: READY FOR OWNER ACCEPTANCE, не ACCEPT/DONE и не release 1.0.** Следующие
 шаги: провести live staging/browser/NFR acceptance и отдельно решить frozen CI residual. NAS push
 не выполнялся.
+
+## 17. Current release evidence (2026-08-06)
+
+Этот раздел **заменяет выводы исторического P2-I5 прогона в §§10–16**: старый Critical про
+отсутствие quarantine/redrive оставлен там как история обнаружения, но V0040–V0042 и текущие
+измерения его закрывают.
+
+**Кодовый HEAD:** `09052dd441d5e76e517e051a09ae7479923d7a41`; текущий repository HEAD
+содержит этот документированный release checkpoint.
+
+### 17.1 Обязательные доказательства
+
+| Проверка | Результат | Evidence |
+|---|---:|---|
+| Structural policy gate | **28/28 PASS** | `node tools/quality-gate.mjs` на текущем HEAD |
+| Production-like staging API | **7/7 PASS** | `node tools/staging-acceptance.mjs` |
+| Production-like staging UI | **21/21 PASS** | `node tools/staging-ui-acceptance.mjs` |
+| Release-NFR aggregate | **7/7 PASS, 1840 c** | `release-nfr-gate-2026-08-06T13-05-16-476Z.json` |
+| Browser envelope после UAT-1 | **18/18 PASS** | `browser-envelope-2026-08-06T13-24-43-202Z.json` |
+| Soak на measured cadence | **63 062 запросов, 35.03 rps, 0 infra errors** | `workload-soak-2026-08-04T09-54-49-939Z.json` |
+
+Aggregate выполнен на commit `6736c95` (последующий commit `09052dd` меняет только UI
+персистентность рабочего контекста и устойчивость staging acceptance; backend, database,
+security/concurrency/load/chaos-код не менялся). После этого изменения browser envelope был
+пересобран и выполнен на текущем HEAD `09052dd`: выбранный тип переживает reload.
+
+Состав aggregate:
+
+- `supply-chain`: **14/17 PASS**, 71 npm-пакет, 86 Java runtime-компонентов, CycloneDX SBOM
+  на 173 компонента, npm audit — critical/high/moderate/low `0/0/0/0`; critical/high findings
+  нет. Три WARN явно перенесены в P3-I4/owner register.
+- `fixture-verify`: **10/10 PASS**, 72 модели, 12 доменов, 33 154 мастера, backlog 0,
+  216 295 audit rows.
+- `security-matrix`: **35/35 PASS**, включая issuer/signature/tenant/RLS fail-closed,
+  SoD, DB-role separation, limits, no-secret/no-tenant telemetry и нулевые side effects.
+- `concurrency`: **21/21 PASS**; идемпотентность, конфликт разных тел, manual override,
+  snapshot build и single-resolution duplicate доказаны на реальных параллельных запросах.
+- `workload-load`: **21 048 запросов, 35.08 rps, 0 infra errors**; все классы операций в
+  p95/p99 budgets.
+- `browser-envelope`: текущий прогон **18/18 PASS**; 72 модели в 12 доменах, серверная
+  пагинация без дублей, поиск, reload-контекст, console/API errors отсутствуют. Одна
+  техническая finding остаётся: DOM растёт с 832 до 5271 узлов за пять догрузок, но лимит
+  15 000 не нарушен.
+- `chaos`: **73/73 PASS** в 10 сценариях; pool/DB/partition/IdP/worker/poison/infrastructure
+  faults и authorized redrive сходятся, алерты fire→clear, бизнес-дубликатов нет.
+
+### 17.2 Что закрыто в текущем коде
+
+- Pipeline quarantine/redrive V0040–V0042: token claim/ACK fence, generation-aware redrive,
+  bounded business reference, tenant-bound operator inventory, audit и fail-closed legacy ACK.
+- Мастер-данные: выбранный `entityType` сохраняется в `sessionStorage`, валидируется против
+  актуального каталога и очищается при снятой доступности модели. Это закрывает техническую
+  часть UAT-1 про reload.
+- Staging UI acceptance больше не выбирает случайную старую строку по неуникальному слову
+  «Вектор»: seeded запись выбирается по точному имени первой колонки, поэтому acceptance
+  воспроизводим на persistent staging.
+- Supply-chain harness не принимает JSON-ошибку npm audit за чистый отчёт: требуется настоящий
+  `metadata.vulnerabilities`; npm-контейнер использует контролируемые retries и IPv4-only
+  network-family mode для Docker/WSL среды.
+
+### 17.3 Остаток до Release Candidate / 1.0
+
+Следующие пункты намеренно **не объявлены выполненными агентом**:
+
+- `P3-I4`: owner-approved freeze, tag `v0.1.0-rc.1`, подписанный/пиннутый по digest image
+  set, SBOM handoff/signature и upgrade rehearsal. Supply-chain уже видит 11 image declarations
+  без digest — это WARN, а не скрытый PASS.
+- Активный frozen CI/workflow не исполняет весь новый V0040–V0042/NFR/staging/mutation graph;
+  proposed secret-pattern replacement закрывает JSON-form gap, но не устанавливалась в active
+  trust root в этой итерации. Frozen gate/artifact не изменялся без отдельного owner authorization.
+- Три текущие попытки `node tools/full-gate.mjs` на commit `6736c95` дошли до policy **28/28**
+  и backend `BUILD SUCCESSFUL`, но остановились на frontend npm из-за Docker/WSL Node
+  network-family/registry transport (`npm audit` endpoint или tarball timeout). Frozen runner
+  не получил новый `NODE_OPTIONS`, поэтому текущий canonical `ALL QUALITY GATES PASSED` receipt
+  после этих source changes не заявляется; воспроизводимый product/NFR evidence приведён выше.
+- OSV нашёл один deferred **MODERATE** `GHSA-5gvw-p9qm-jgwh` для
+  `tools.jackson.core:jackson-databind:3.1.4`; путь с требуемой комбинацией аннотаций в коде не
+  найден, но окончательное принятие residual — решение владельца.
+- Browser envelope остаётся техническим измерением, не независимым UX verdict: in-app browser
+  review в этой сессии недоступен. UAT-1 по reload закрыт кодом; окончательная IA большого
+  native combobox и virtualisation остаются product decisions.
+- NAS push, production rollout, signing и финальный `1.0` tag не выполнялись.
+
+Worktree намеренно dirty только пользовательскими файлами `M .codex/config.toml`, `?? design/`
+и `?? site/`; эти изменения сохранены и в release commit не включались.
+
+**Итог:** DataPulse находится в состоянии **release-candidate-ready по техническим evidence**.
+Для честного 1.0 требуется owner go/no-go по перечисленным P3-I4/frozen/remaining-risk пунктам;
+агент не подменяет это решение зелёным самоотчётом.
 
 ## Правило завершения итерации
 
