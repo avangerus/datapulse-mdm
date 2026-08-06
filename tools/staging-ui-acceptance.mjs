@@ -226,7 +226,7 @@ async function selectSupplierType(page) {
   fail("не удалось выбрать тип «Поставщики» в мультидоменном селекторе");
 }
 
-async function searchAndOpen(page, term) {
+async function searchAndOpen(page, term, expectedName = term) {
   await page.getByRole("link", { name: "Мастер-данные", exact: true }).click();
   await page.waitForLoadState("networkidle");
   await selectSupplierType(page);
@@ -234,10 +234,16 @@ async function searchAndOpen(page, term) {
   await searchBox.fill(term);
   await page.getByRole("button", { name: "Найти", exact: true }).click();
   await page.waitForLoadState("networkidle");
-  const row = page.locator("table tbody tr").first();
-  await row.waitFor({ timeout: 15000 });
-  await row.click();
-  await page.waitForURL(/#\/entities\/[^/]+\/[0-9a-f-]+/u, { timeout: 10000 });
+  const rows = page.locator("table tbody tr");
+  await rows.first().waitFor({ timeout: 15000 });
+  for (let index = 0; index < await rows.count(); index += 1) {
+    const row = rows.nth(index);
+    if ((await row.locator("td").first().innerText()).trim() !== expectedName) continue;
+    await row.click();
+    await page.waitForURL(/#\/entities\/[^/]+\/[0-9a-f-]+/u, { timeout: 10000 });
+    return;
+  }
+  fail(`не найдена seeded запись «${expectedName}» после поиска «${term}»`);
 }
 
 async function run() {
@@ -283,7 +289,7 @@ async function run() {
     check("в навигации нет тупиковых разделов (Публикации/Источники убраны, отложены в P3-I2)", true, "чистая IA стюарда");
 
     // 4 + 5. Open the master-records list, search an existing supplier, open the card by click (no UUID).
-    await searchAndOpen(page, "Вектор");
+    await searchAndOpen(page, "Вектор", vektor.name);
     await page.getByText(new RegExp(vektor.name), { exact: false }).first().waitFor({ timeout: 15000 });
     check("список поставщиков, поиск и открытие карточки кликом (без ручного UUID)", true, `запись «${vektor.name}»`);
 
@@ -310,7 +316,7 @@ async function run() {
     check("просмотр исходных записей", true, "видна система-источник");
 
     // 8. Quality issue: open the malformed supplier and its Качество tab.
-    await searchAndOpen(page, "Каскад");
+    await searchAndOpen(page, "Каскад", kaskad.name);
     await page.getByText(new RegExp(kaskad.name), { exact: false }).first().waitFor({ timeout: 15000 });
     await page.getByRole("button", { name: "Качество", exact: true }).click();
     await page.getByText(/^(?:Tax id: 10 digits|ИНН: 10 цифр)$/u, { exact: true }).locator(":scope:visible").first().waitFor({ timeout: 15000 });
@@ -354,7 +360,7 @@ async function run() {
     check("сравнение дублей на естественном языке + результат объединения (без feature id/пути/UUID)", true, "«Почему дубли» + «Если объединить»");
 
     // 10. Create a change request via the ordinary human form (no JSON Patch in the primary UI).
-    await searchAndOpen(page, "Вектор");
+    await searchAndOpen(page, "Вектор", vektor.name);
     await page.getByRole("button", { name: "Создать заявку", exact: true }).click();
     const cr = page.locator(".dp-panel").filter({ hasText: "Новая заявка на изменение" });
     // Field-control check: «Что меняем» must be a <select> (business attribute names, not a free path),
@@ -457,7 +463,7 @@ async function run() {
     check("прямой #/publications недоступен (redirect на Обзор, без тупика)", true, "redirect -> #/overview");
 
     // R2-6..8,12. Open a record's Дубли tab -> scoped queue with a visible filter chip naming the record; no UUID.
-    await searchAndOpen(page, "Вектор");
+    await searchAndOpen(page, "Вектор", vektor.name);
     await page.getByRole("button", { name: "Дубли", exact: true }).click();
     await page.getByRole("button", { name: "Показать дубли этой записи", exact: true }).click();
     await page.waitForURL(/entityId=/u, { timeout: 10000 });
@@ -483,7 +489,7 @@ async function run() {
 
     // R2-9. A DIFFERENT record's scope excludes foreign cases: «Каскад» shares no blocking key with the
     // Вектор pair, so its scoped queue must be empty — proving filtering is by entity, not cosmetic.
-    await searchAndOpen(page, "Каскад");
+    await searchAndOpen(page, "Каскад", kaskad.name);
     await page.getByRole("button", { name: "Дубли", exact: true }).click();
     await page.getByRole("button", { name: "Показать дубли этой записи", exact: true }).click();
     await page.waitForURL(/entityId=/u, { timeout: 10000 });
