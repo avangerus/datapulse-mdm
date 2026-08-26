@@ -1,4 +1,4 @@
-FROM node:24.18.0-alpine3.23 AS build
+FROM node:26.7.0-alpine3.23 AS build
 WORKDIR /workspace
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci --ignore-scripts
