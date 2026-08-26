@@ -5,7 +5,7 @@ plugins {
 dependencies {
   api(project(":backend:kernel"))
   implementation("com.fasterxml.jackson.core:jackson-databind:2.19.2")
-  runtimeOnly("com.github.mwiede:jsch:0.2.22")
+  runtimeOnly("com.github.mwiede:jsch:2.28.7")
   runtimeOnly("io.minio:minio:8.5.17")
   // SMB/CIFS pull transport (SMBJ); loaded reflectively, so the JPMS descriptor stays stable.
   runtimeOnly("com.hierynomus:smbj:0.14.0")

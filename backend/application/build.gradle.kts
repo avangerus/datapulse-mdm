@@ -29,7 +29,7 @@ dependencies {
   // bump of one runtime driver, not a framework upgrade.
   runtimeOnly("org.postgresql:postgresql:42.7.12")
   runtimeOnly("com.microsoft.sqlserver:mssql-jdbc:12.8.1.jre11")
-  runtimeOnly("com.github.mwiede:jsch:0.2.22")
+  runtimeOnly("com.github.mwiede:jsch:2.28.7")
   runtimeOnly("io.minio:minio:8.5.17")
   runtimeOnly("com.hierynomus:smbj:0.14.0")
   testImplementation("org.springframework.boot:spring-boot-starter-test")
