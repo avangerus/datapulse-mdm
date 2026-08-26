@@ -9,7 +9,7 @@ ARG VITE_OIDC_REALM_URL=""
 ENV VITE_OIDC_REALM_URL=$VITE_OIDC_REALM_URL
 RUN npm run gate
 
-FROM nginxinc/nginx-unprivileged:1.29.3-alpine AS runtime
+FROM nginxinc/nginx-unprivileged:1.31.3-alpine AS runtime
 COPY --from=build --chown=101:101 /workspace/dist /usr/share/nginx/html
 # The Content-Security-Policy must name the deployment's own identity-provider origin, otherwise a
 # correctly configured UI still fails its token exchange — after a successful login, with only a
