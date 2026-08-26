@@ -19,6 +19,9 @@ release evidence are tracked in [PROJECT_STATUS.md](PROJECT_STATUS.md).
 - `docs/` — product, architecture, delivery, and development documentation.
 - `runbooks/` — operational procedures.
 
+Architecture: [HLD](docs/architecture/HLD.md), [LLD](docs/architecture/LLD.md),
+[ADR register](docs/architecture/adr/README.md).
+
 ## Requirements
 
 - Java 25

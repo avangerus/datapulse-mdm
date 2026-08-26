@@ -42,6 +42,7 @@
 | ADR-0029 | AI-ready — версионируемый объяснимый слой: профили, авто-маппинг, векторный recall, семантические теги; merge/reject и мутации всегда принимает человек или детерминированный порог со ссылкой на policy. | proposed | `CONNECTOR-AND-AI-STRATEGY.md` §6, `05-VECTOR-MATCHING.md` |
 | ADR-0030 | Community AI-дефолт локальный/в-JVM и не отправляет данные наружу; удалённый LLM — только явное включение заказчиком с redaction и уведомлением о месте обработки. | proposed | `CONNECTOR-AND-AI-STRATEGY.md` §6 |
 | ADR-0031 | Лицензия Community 1.0 — Apache-2.0 (рекомендация) vs AGPL-3.0; owner-контур релиза: freeze, SBOM, digest-pin, подпись, NAS/CI — только с авторизацией владельца. | proposed | `adr/P3-LICENSE-AND-RELEASE-CONTOUR.md` |
+| ADR-0032 | Публичный GitHub-контур включает только проверенные default-артефакты; unpublished `design/site`, внутренние адреса, локальные пути и secrets исключаются, а capability-статусы разделяются на implemented/conditional/proposed. | accepted | `ADR-0032-PUBLIC-REPOSITORY-BOUNDARY.md`, `HLD.md`, `LLD.md` |
 
 ## Детали ключевых ADR
 

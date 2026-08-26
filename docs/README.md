@@ -37,7 +37,9 @@ D0  БИЗНЕС-РЕЗУЛЬТАТ — зачем всё это
 
 | # | Документ | Содержание |
 |---|---|---|
-| D2.0 | ✅ [`architecture/00-OVERVIEW.md`](architecture/00-OVERVIEW.md) | Контекст, модули, сквозной поток, карта схем БД |
+| D2.0 | ✅ [`architecture/00-OVERVIEW.md`](architecture/00-OVERVIEW.md) | Целевая контекстная архитектура, модули, сквозной поток, карта схем БД |
+| D2.0a | ✅ [`architecture/HLD.md`](architecture/HLD.md) | Фактические границы публичного snapshot, контекст, deployment, trust boundaries и статус capability |
+| D2.0b | ✅ [`architecture/LLD.md`](architecture/LLD.md) | Реализационная карта модулей, runtime wiring, command/pipeline/connector/delivery flows и invariants |
 | D2.1 | ✅ [`architecture/01-MASTERING-POLICY.md`](architecture/01-MASTERING-POLICY.md) | Политика как версионируемая композиция, ссылка решение→политика |
 | D2.2 | ✅ [`architecture/02-DOMAIN-MODEL-TYPES.md`](architecture/02-DOMAIN-MODEL-TYPES.md) | Типы v2, семантические теги, профилирование, конструктор |
 | D2.3 | ✅ [`architecture/03-CONNECTOR-FRAMEWORK.md`](architecture/03-CONNECTOR-FRAMEWORK.md) | Каркас коннекторов, дельта по содержимому + манифест среза (T21), секреты, квоты |
@@ -48,7 +50,7 @@ D0  БИЗНЕС-РЕЗУЛЬТАТ — зачем всё это
 | D2.8 | ✅ [`architecture/08-NFR-SCALE.md`](architecture/08-NFR-SCALE.md) | Бюджет RAM, целевые показатели, ступенчатая сертификация 200k→500k→1M |
 | D2.9 | ✅ [`architecture/09-TENSION-REGISTER.md`](architecture/09-TENSION-REGISTER.md) | **Реестр T1–T36** + открытые решения владельца. Исполнитель: нашёл новое напряжение — сюда, через ревью |
 | D2.10 | 🔲 `architecture/10-SECURITY-MODEL.md` — модель угроз одним документом: границы доверия, RLS fail-closed, SoD, идемпотентность, порядок блокировок, секреты. Сейчас рассредоточено (CLAUDE.md §7, verify-invariants.sql, миграции). **До OSS-запуска** (security-аудиторы сообщества) |
-| D2.11 | 🔲 `architecture/adr/` — пополняемый ADR-реестр: ретроспективные ключевые решения Core (checksum single authority, bounded GC, порядок блокировок V0027…) + новые по мере принятия. Начать при W1, пополнять постоянно |
+| D2.11 | ✅ [`architecture/adr/`](architecture/adr/) — ADR-реестр ретроспективных и новых решений; текущая граница публичного репозитория зафиксирована в ADR-0032 | ADR-0001…ADR-0032, статусы `accepted`/`proposed` и привязка к фактам репозитория |
 
 ## D3 — Контракты (машинные источники истины; правки — только через протокол)
 
