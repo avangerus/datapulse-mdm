@@ -1,4 +1,4 @@
-FROM gradle:9.2.1-jdk25-alpine AS build
+FROM gradle:9.7.1-jdk25-alpine AS build
 WORKDIR /workspace
 COPY --chown=gradle:gradle . .
 RUN chown gradle:gradle /workspace
