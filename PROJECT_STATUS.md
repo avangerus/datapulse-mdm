@@ -1,25 +1,53 @@
 # DataPulse: status and release roadmap
 
+> Архив доказательств и истории итераций. Живой статус — `docs/STATUS-BOARD.md`.
+
 Этот файл отвечает на три вопроса: где проект находится сейчас, как называется
 текущая итерация и что должно произойти до релиза. Обновляется при завершении
 каждой итерации.
 
 ## Текущая координата
 
-**Актуальный checkpoint: 2026-08-06.** На кодовом HEAD `09052dd` (после него зафиксирован
-документированный status checkpoint) технический exit gate P2-I5
-закрыт: measured release-NFR aggregate дал **ALL PASS (7/7, 1840 c)**, текущий
-production-like staging API — **7/7**, UI acceptance — **21/21**, а browser envelope после
-исправления UAT-1 — **18/18**. Это **release-candidate-ready техническое состояние**, но не
-owner acceptance, не финальный `v1.0` tag и не production rollout: P3-I4 (freeze/tag,
-SBOM handoff, pinned/signed images и upgrade rehearsal), frozen CI residuals и owner go/no-go
-ещё не закрыты.
+**Актуальный checkpoint: 2026-08-06.** Рабочее дерево основано на code HEAD `2be273d` и
+содержит текущий release-candidate delta. Canonical standard full-gate на итоговых bytes
+прошёл: run `12389c8f-1483-42a7-9b19-5a45ce439704`, **ALL QUALITY GATES PASSED (541s)**,
+44/44 миграции, 28/28 policy gates, обязательные runtime receipts и E2E. Это сильное
+техническое состояние кандидата, но не финальный `v1.0` release: worktree dirty, изменения
+ещё не закоммичены, release-mode не проходит защищённый capacity pin, а freeze/tag, SBOM,
+подписанные digest-pinned images, upgrade rehearsal и owner go/no-go требуют отдельного
+решения владельца.
+
+**Актуальная release-candidate delta (2026-08-06, поверх этого checkpoint):** Consumer Delivery
+получил отдельную delivery-admin консоль: tenant-scoped inventory
+consumers/subscriptions, effective projection revision, freshness/error status и quarantine.
+Inventory читается из нового `GET /api/v1/delivery/admin/subscriptions`; live probes дали
+`service-admin=200`, `human-admin=200`, 6 subscriptions и 9 моделей. Новая projection начинается
+с явного deny-all; поля добавляются только оператором из опубликованной модели. Browser не
+получает `mdm:consume`, не скачивает snapshot и не отправляет `INSTALLED`: install/manifest/hash/
+atomic replace/ACK остаются у проверенного reference consumer. Structured
+`object/collection/reference` значения в stewardship UI честно остаются атомарными/read-only,
+поскольку published model contract не содержит вложенной схемы/reference semantics. REST
+boundary для 1.0 остаётся external canonical-facts push через существующий ingestion API;
+managed REST pull, secrets, polling и arbitrary transforms не заявляются.
+
+V0043/V0044 добавили server-authoritative contract revision, exact idempotent replay после model
+rollover и fail-loud INT_MAX exhaustion policy; checksums: `94058801…` и `fa9af8d0…`. Codd
+провёл независимую DB/security приёмку: **PASS**, включая replay, concurrency, ACL/RLS, null
+semantics, populated upgrade и rollback-on-audit-failure. Frontend typecheck/build, delivery-admin
+UI acceptance **PASS** (legacy-card readiness check включён), общий browser acceptance
+**22/22 PASS**, backend build и structural policy gates **28/28 PASS**. Независимый gate review
+подтверждает standard PASS, но оставляет
+release **REJECT**: frozen/protected capacity/ops/restore bytes изменены локально, canonical
+release-mode падает на pin `expected 32fc16a9…`, `got d81ea957…`; новые V0044/admin probe bytes
+не входят в установленный mandatory bundle/CI. Repin, frozen-bundle installation, commit/tag,
+signing, NAS push и production go/no-go здесь не выполняются без явной owner authorization.
 
 - Текущий этап: `P3-I2` — Source onboarding & mapping vertical slice, **DONE (CSV-вертикаль)**: реальный
   путь интеграционного специалиста CSV→«Поставщик» через ingestion/matching/golden конвейер (см. раздел
   P3-I2). Ранее: `P3-I1` — Supplier Stewardship Vertical Slice, **ACCEPT** после двух раундов независимого
-  UX-аудита (R1/R2; см. P3-I1, P3-I1-R1, P3-I1-R2). Публикации и глубокие расширения онбординга (REST,
-  секреты, реестр партий) — плановый scope следующих итераций, не открытые дефекты.
+  UX-аудита (R1/R2; см. P3-I1, P3-I1-R1, P3-I1-R2). Delivery-admin UI теперь реализован в текущей
+  release-candidate delta; глубокие расширения онбординга (managed REST pull, секреты, реестр партий)
+  остаются плановым scope после Core 1.0, а не скрытой production-функцией.
 - Зафиксированный baseline: `fd2529c` — reviewed poka-yoke bundle активирован; поверх него P2-I2
   добавил воспроизводимый локальный staging, P2-I3 — русскоязычное рабочее место MDM, а P3-I1 —
   первый настоящий пользовательский контур для data steward (Обзор, Мастер-данные, Проверка дублей,
@@ -113,9 +141,8 @@ Exit gate: ...
 Цель была: сделать удалённую ветку, а не локальную рабочую копию, окончательным
 источником истины (protected `master`, PR, required CI, CODEOWNERS-gating).
 
-Фактический remote — Synology Git Server по
-`[internal Git remote omitted]`, используемый ТОЛЬКО как
-bare Git Server. Он **не** предоставляет pull requests, branch protection UI или required
+Фактический remote — внутренний Synology Git Server; точный адрес намеренно не публикуется.
+Он использовался ТОЛЬКО как bare Git Server. Он **не** предоставляет pull requests, branch protection UI или required
 status checks, поэтому части exit gate, зависящие от PR/CI на стороне сервера, невыполнимы
 на текущей инфраструктуре.
 

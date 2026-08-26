@@ -51,6 +51,17 @@
         }
       }
     },
+    "/delivery/admin/subscriptions": {
+      "get": {
+        "operationId": "listDeliveryAdminSubscriptions",
+        "description": "Recoverable tenant-scoped inventory for the delivery-admin console, including the effective projection allowlist. Consumer identities and snapshots remain governed by their separate capabilities.",
+        "security": [{ "oidc": ["mdm:delivery-admin"] }],
+        "responses": {
+          "200": { "description": "Delivery-admin subscription inventory", "content": { "application/json": { "schema": { "type": "array", "items": { "$ref": "#/components/schemas/DeliveryAdminSubscription" } } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      }
+    },
     "/delivery/subscriptions/{subscriptionId}/projection": {
       "post": {
         "operationId": "setDeliveryProjection",
@@ -59,6 +70,42 @@
         "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SetDeliveryProjection" } } } },
         "responses": {
           "202": { "description": "Accepted", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AcceptedCommand" } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      }
+    },
+    "/delivery/subscriptions/{subscriptionId}/channel": {
+      "get": {
+        "operationId": "getDeliverySubscriptionChannel",
+        "description": "The operator-configured managed push channel of one subscription (JDBC replica or SFTP/S3 file export) plus the latest push attempts. Readable by the tenant-bound delivery-admin for any subscription in its tenant, or by the owning consumer for its own subscription. Side-effect-free.",
+        "security": [{ "oidc": ["mdm:delivery-admin"] }, { "oidc": ["mdm:consume"] }],
+        "parameters": [{ "name": "subscriptionId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } }],
+        "responses": {
+          "200": { "description": "Delivery channel", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/DeliveryChannel" } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      },
+      "post": {
+        "operationId": "saveDeliverySubscriptionChannel",
+        "description": "Configure the managed push channel of one subscription. Secrets are never sent: transport_config stores only secret references resolved by the worker from the environment. The same Idempotency-Key with the same body converges; a reused key with a different body conflicts.",
+        "security": [{ "oidc": ["mdm:delivery-admin"] }],
+        "parameters": [{ "name": "subscriptionId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } }, { "$ref": "#/components/parameters/IdempotencyKey" }, { "$ref": "#/components/parameters/CorrelationId" }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SaveDeliveryChannel" } } } },
+        "responses": {
+          "202": { "description": "Channel saved", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AcceptedCommand" } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      }
+    },
+    "/delivery/subscriptions/{subscriptionId}/push": {
+      "post": {
+        "operationId": "enqueueDeliverySubscriptionPush",
+        "description": "Manually enqueue (or redrive) a managed push of the latest validated READY snapshot through the subscription's channel. The database rejects a subscription without an active channel or a ready snapshot. Idempotent on the request key.",
+        "security": [{ "oidc": ["mdm:delivery-admin"] }],
+        "parameters": [{ "name": "subscriptionId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } }, { "$ref": "#/components/parameters/IdempotencyKey" }, { "$ref": "#/components/parameters/CorrelationId" }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WithdrawMaster" } } } },
+        "responses": {
+          "202": { "description": "Push enqueued", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AcceptedCommand" } } } },
           "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
         }
       }
@@ -981,10 +1028,181 @@
         }
       }
     },
+    "/mastering-policies": {
+      "post": {
+        "operationId": "createMasteringPolicyDraft",
+        "security": [{ "oidc": ["mdm:model"] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/IdempotencyKey" },
+          { "$ref": "#/components/parameters/CorrelationId" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["domain", "entityType", "componentVersions", "reason"],
+            "properties": {
+              "domain": { "type": "string", "minLength": 1, "maxLength": 120 },
+              "entityType": { "type": "string", "minLength": 1, "maxLength": 120 },
+              "componentVersions": { "type": "object" },
+              "reason": { "type": "string", "minLength": 3, "maxLength": 2000 }
+            }
+          } } }
+        },
+        "responses": {
+          "202": { "description": "Accepted", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AcceptedCommand" } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      },
+      "get": {
+        "operationId": "listMasteringPolicies",
+        "security": [{ "oidc": ["mdm:read"] }],
+        "parameters": [
+          { "name": "domain", "in": "query", "required": true, "schema": { "type": "string" } },
+          { "name": "entityType", "in": "query", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "Policy versions for the domain+type", "content": { "application/json": { "schema": { "type": "object" } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      }
+    },
+    "/mastering-policies/{policyId}": {
+      "get": {
+        "operationId": "getMasteringPolicy",
+        "security": [{ "oidc": ["mdm:read"] }],
+        "parameters": [
+          { "name": "policyId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } }
+        ],
+        "responses": {
+          "200": { "description": "Policy version", "content": { "application/json": { "schema": { "type": "object" } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      }
+    },
+    "/mastering-policies/{policyId}/publish": {
+      "post": {
+        "operationId": "publishMasteringPolicy",
+        "security": [{ "oidc": ["mdm:model"] }],
+        "parameters": [
+          { "name": "policyId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } },
+          { "$ref": "#/components/parameters/IdempotencyKey" },
+          { "$ref": "#/components/parameters/CorrelationId" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["reason"],
+            "properties": { "reason": { "type": "string", "minLength": 3, "maxLength": 2000 } }
+          } } }
+        },
+        "responses": {
+          "202": { "description": "Accepted", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AcceptedCommand" } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      }
+    },
+    "/mastering-policies/{policyId}/reapply": {
+      "post": {
+        "operationId": "reapplyMasteringPolicy",
+        "security": [{ "oidc": ["mdm:model"] }],
+        "parameters": [
+          { "name": "policyId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } },
+          { "$ref": "#/components/parameters/IdempotencyKey" },
+          { "$ref": "#/components/parameters/CorrelationId" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["reason"],
+            "properties": { "reason": { "type": "string", "minLength": 3, "maxLength": 2000 } }
+          } } }
+        },
+        "responses": {
+          "202": { "description": "Accepted", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AcceptedCommand" } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      }
+    },
+    "/mastering-policies/{policyId}/diff": {
+      "get": {
+        "operationId": "diffMasteringPolicies",
+        "security": [{ "oidc": ["mdm:read"] }],
+        "parameters": [
+          { "name": "policyId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } },
+          { "name": "otherId", "in": "query", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } }
+        ],
+        "responses": {
+          "200": { "description": "Component diff between two policy versions", "content": { "application/json": { "schema": { "type": "object" } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      }
+    },
+    "/model-templates": {
+      "get": {
+        "operationId": "listModelTemplates",
+        "security": [{ "oidc": ["mdm:model"] }],
+        "responses": {
+          "200": {
+            "description": "Reference-book model templates shipped with the product (codelist, classifier)",
+            "content": { "application/json": { "schema": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["id", "label", "definition"],
+                "properties": {
+                  "id": { "type": "string" },
+                  "label": { "type": "string" },
+                  "definition": { "type": "object" }
+                }
+              }
+            } } }
+          },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      }
+    },
+    "/structures/ambiguities": {
+      "get": {
+        "operationId": "listReferenceAmbiguities",
+        "security": [{ "oidc": ["mdm:steward"] }],
+        "responses": {
+          "200": {
+            "description": "Open reference ambiguities (T31) awaiting steward resolution",
+            "content": { "application/json": { "schema": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["id", "referencingEntityType", "referencingMasterEntityId", "attributeName",
+                             "recordedMasterEntityId", "survivorMasterEntityId", "explanation", "createdAt"],
+                "properties": {
+                  "id": { "$ref": "#/components/schemas/Uuid" },
+                  "referencingEntityType": { "type": "string" },
+                  "referencingMasterEntityId": { "$ref": "#/components/schemas/Uuid" },
+                  "attributeName": { "type": "string" },
+                  "recordedMasterEntityId": { "$ref": "#/components/schemas/Uuid" },
+                  "survivorMasterEntityId": { "$ref": "#/components/schemas/Uuid" },
+                  "explanation": { "type": "string" },
+                  "createdAt": { "type": "string", "format": "date-time" }
+                }
+              }
+            } } }
+          },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      }
+    },
     "/models": {
       "get": {
         "operationId": "listModels",
-        "security": [{ "oidc": ["mdm:read"] }],
+        "security": [{ "oidc": ["mdm:read"] }, { "oidc": ["mdm:delivery-admin"] }],
         "parameters": [
           { "$ref": "#/components/parameters/PageSize" },
           { "$ref": "#/components/parameters/PageToken" }
@@ -1076,7 +1294,7 @@
     "/models/{modelId}/versions": {
       "get": {
         "operationId": "listModelVersions",
-        "security": [{ "oidc": ["mdm:read"] }],
+        "security": [{ "oidc": ["mdm:read"] }, { "oidc": ["mdm:delivery-admin"] }],
         "parameters": [
           { "name": "modelId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Identifier" } },
           { "$ref": "#/components/parameters/PageSize" },
@@ -1097,7 +1315,7 @@
     "/models/{modelId}": {
       "get": {
         "operationId": "getModel",
-        "security": [{ "oidc": ["mdm:read"] }],
+        "security": [{ "oidc": ["mdm:read"] }, { "oidc": ["mdm:delivery-admin"] }],
         "parameters": [
           { "name": "modelId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Identifier" } }
         ],
@@ -1132,7 +1350,7 @@
             "properties": {
               "name": { "type": "string", "minLength": 1, "maxLength": 200 },
               "description": { "type": "string", "maxLength": 2000 },
-              "connectionType": { "type": "string", "enum": ["csv-file", "rest-api"] },
+              "connectionType": { "type": "string", "enum": ["csv-file", "rest-api", "jdbc-pull", "file-sftp", "file-s3", "file-smb"] },
               "reason": { "type": "string", "minLength": 3, "maxLength": 2000 }
             }
           } } }
@@ -1152,6 +1370,220 @@
         ],
         "responses": {
           "200": { "description": "Source system", "content": { "application/json": { "schema": { "type": "object" } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      }
+    },
+    "/source-systems/{sourceSystemId}/transport": {
+      "post": {
+        "operationId": "saveSourceTransport",
+        "security": [{ "oidc": ["mdm:configure"] }],
+        "parameters": [
+          { "name": "sourceSystemId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } },
+          { "$ref": "#/components/parameters/IdempotencyKey" },
+          { "$ref": "#/components/parameters/CorrelationId" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["transportConfig", "reason"],
+            "properties": {
+              "transportConfig": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["username", "secretRef"],
+                "properties": {
+                  "jdbcUrl": { "type": "string", "minLength": 1 },
+                  "username": { "type": "string", "minLength": 1 },
+                  "secretRef": { "type": "string", "minLength": 1 },
+                  "query": { "type": "string", "minLength": 1 },
+                  "host": { "type": "string", "minLength": 1 },
+                  "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                  "share": { "type": "string", "minLength": 1 },
+                  "remotePath": { "type": "string", "minLength": 1 },
+                  "format": { "type": "string", "enum": ["csv", "tsv", "xlsx", "json", "ndjson"] },
+                  "endpoint": { "type": "string", "minLength": 1 },
+                  "region": { "type": "string", "minLength": 1 },
+                  "bucket": { "type": "string", "minLength": 1 },
+                  "objectKey": { "type": "string", "minLength": 1 },
+                  "accessKey": { "type": "string", "minLength": 1 },
+                  "sheetName": { "type": "string", "minLength": 1 },
+                  "delimiter": { "type": "string", "minLength": 1 },
+                  "hasHeader": { "type": "boolean" }
+                }
+              },
+              "scheduleSeconds": { "type": "integer", "minimum": 1, "maximum": 604800 },
+              "freshnessExpectedSeconds": { "type": "integer", "minimum": 1, "maximum": 604800 },
+              "reason": { "type": "string", "minLength": 3, "maxLength": 2000 }
+            }
+          } } }
+        },
+        "responses": {
+          "202": { "description": "Accepted", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AcceptedCommand" } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      }
+    },
+    "/source-systems/{sourceSystemId}/objects/{sourceObjectId}/runs": {
+      "get": {
+        "operationId": "listConnectorRuns",
+        "security": [{ "oidc": ["mdm:configure"] }],
+        "parameters": [
+          { "name": "sourceSystemId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } },
+          { "name": "sourceObjectId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } }
+        ],
+        "responses": {
+          "200": { "description": "Connector run history", "content": { "application/json": { "schema": { "type": "object" } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      },
+      "post": {
+        "operationId": "enqueueConnectorRun",
+        "security": [{ "oidc": ["mdm:configure"] }],
+        "parameters": [
+          { "name": "sourceSystemId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } },
+          { "name": "sourceObjectId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } },
+          { "$ref": "#/components/parameters/IdempotencyKey" },
+          { "$ref": "#/components/parameters/CorrelationId" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["reason"],
+            "properties": {
+              "reason": { "type": "string", "minLength": 3, "maxLength": 2000 }
+            }
+          } } }
+        },
+        "responses": {
+          "202": { "description": "Accepted", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AcceptedCommand" } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      }
+    },
+    "/source-systems/{sourceSystemId}/objects/{sourceObjectId}/absences": {
+      "get": {
+        "operationId": "listConnectorAbsences",
+        "security": [{ "oidc": ["mdm:configure"] }],
+        "parameters": [
+          { "name": "sourceSystemId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } },
+          { "name": "sourceObjectId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } }
+        ],
+        "responses": {
+          "200": { "description": "Full-snapshot absence issues (latest per external id)", "content": { "application/json": { "schema": { "type": "object" } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      }
+    },
+    "/source-systems/{sourceSystemId}/objects/{sourceObjectId}/preview": {
+      "post": {
+        "operationId": "previewConnectorSourceObject",
+        "security": [{ "oidc": ["mdm:configure"] }],
+        "parameters": [
+          { "name": "sourceSystemId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } },
+          { "name": "sourceObjectId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } },
+          { "$ref": "#/components/parameters/IdempotencyKey" },
+          { "$ref": "#/components/parameters/CorrelationId" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["reason"],
+            "properties": {
+              "maxRows": { "type": "integer", "minimum": 1, "maximum": 100 },
+              "reason": { "type": "string", "minLength": 3, "maxLength": 2000 }
+            }
+          } } }
+        },
+        "responses": {
+          "200": { "description": "Read-only dry-run preview of the mapped source rows", "content": { "application/json": { "schema": { "type": "object" } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      }
+    },
+    "/source-systems/{sourceSystemId}/objects/{sourceObjectId}/profile": {
+      "get": {
+        "operationId": "getConnectorProfile",
+        "security": [{ "oidc": ["mdm:configure"] }],
+        "parameters": [
+          { "name": "sourceSystemId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } },
+          { "name": "sourceObjectId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } }
+        ],
+        "responses": {
+          "200": { "description": "Latest versioned column profile", "content": { "application/json": { "schema": { "type": "object" } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      },
+      "post": {
+        "operationId": "saveConnectorProfile",
+        "security": [{ "oidc": ["mdm:configure"] }],
+        "parameters": [
+          { "name": "sourceSystemId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } },
+          { "name": "sourceObjectId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } },
+          { "$ref": "#/components/parameters/IdempotencyKey" },
+          { "$ref": "#/components/parameters/CorrelationId" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["reason"],
+            "properties": {
+              "maxRows": { "type": "integer", "minimum": 1, "maximum": 1000 },
+              "includeRawSamples": { "type": "boolean" },
+              "reason": { "type": "string", "minLength": 3, "maxLength": 2000 }
+            }
+          } } }
+        },
+        "responses": {
+          "200": { "description": "New profile version with drift", "content": { "application/json": { "schema": { "type": "object" } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      }
+    },
+    "/source-systems/{sourceSystemId}/objects/{sourceObjectId}/manifests": {
+      "get": {
+        "operationId": "listConnectorSliceManifests",
+        "security": [{ "oidc": ["mdm:configure"] }],
+        "parameters": [
+          { "name": "sourceSystemId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } },
+          { "name": "sourceObjectId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } },
+          { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 } }
+        ],
+        "responses": {
+          "200": { "description": "Full-snapshot presence manifests", "content": { "application/json": { "schema": { "type": "object" } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      }
+    },
+    "/source-systems/{sourceSystemId}/objects/{sourceObjectId}/suggest-model": {
+      "post": {
+        "operationId": "suggestConnectorModel",
+        "security": [{ "oidc": ["mdm:configure"] }],
+        "parameters": [
+          { "name": "sourceSystemId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } },
+          { "name": "sourceObjectId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } },
+          { "$ref": "#/components/parameters/IdempotencyKey" },
+          { "$ref": "#/components/parameters/CorrelationId" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["reason"],
+            "properties": { "reason": { "type": "string", "minLength": 3, "maxLength": 2000 } }
+          } } }
+        },
+        "responses": {
+          "200": { "description": "Draft datapulse.io/v2 model definition suggested from the profile", "content": { "application/json": { "schema": { "type": "object" } } } },
           "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
         }
       }
@@ -1195,6 +1627,44 @@
         }
       }
     },
+    "/source-systems/{sourceSystemId}/objects/discover": {
+      "get": {
+        "operationId": "discoverSourceObjectColumns",
+        "security": [{ "oidc": ["mdm:configure"] }],
+        "parameters": [
+          { "name": "sourceSystemId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } }
+        ],
+        "responses": {
+          "200": { "description": "Detected source columns", "content": { "application/json": { "schema": { "type": "object" } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      },
+      "post": {
+        "operationId": "discoverSourceObjectColumnsWithConfig",
+        "security": [{ "oidc": ["mdm:configure"] }],
+        "parameters": [
+          { "name": "sourceSystemId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } },
+          { "$ref": "#/components/parameters/IdempotencyKey" },
+          { "$ref": "#/components/parameters/CorrelationId" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["transportConfig", "reason"],
+            "properties": {
+              "transportConfig": { "type": "object" },
+              "reason": { "type": "string", "minLength": 3, "maxLength": 2000 }
+            }
+          } } }
+        },
+        "responses": {
+          "200": { "description": "Detected source columns from the supplied transport config (nothing is saved)", "content": { "application/json": { "schema": { "type": "object" } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      }
+    },
     "/mappings": {
       "get": {
         "operationId": "listMappings",
@@ -1227,6 +1697,20 @@
         },
         "responses": {
           "202": { "description": "Accepted", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AcceptedCommand" } } } },
+          "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      }
+    },
+    "/mappings/suggest": {
+      "get": {
+        "operationId": "suggestMapping",
+        "security": [{ "oidc": ["mdm:configure"] }],
+        "parameters": [
+          { "name": "sourceObjectId", "in": "query", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } },
+          { "name": "targetEntityType", "in": "query", "required": true, "schema": { "$ref": "#/components/schemas/Identifier" } }
+        ],
+        "responses": {
+          "200": { "description": "Mapping suggestions", "content": { "application/json": { "schema": { "type": "object" } } } },
           "default": { "description": "Problem", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
         }
       }
@@ -1322,16 +1806,20 @@
       "FieldPointer": { "type": "string", "description": "A canonical one-segment JSON Pointer = '/' + a model attribute id (e.g. /legalName). Hyphen and internal camelCase are allowed; a leading uppercase, underscore, and nested pointers are rejected identically in HTTP, the database, and OpenAPI. Nested pointers are not allowed in V1.", "pattern": "^/[a-z][a-zA-Z0-9-]{1,62}$", "maxLength": 64 },
       "FieldAllowlist": { "type": "array", "description": "Attributes projected into the consumer snapshot. Required. An empty array is an explicit deny-all (the envelope is present, data is {}). Every entry must be a one-segment JSON Pointer that exists in the latest published model; unlisted attributes (including confidential ones) are never emitted.", "items": { "$ref": "#/components/schemas/FieldPointer" }, "uniqueItems": true },
       "RegisterDeliverySubscription": { "type": "object", "additionalProperties": false, "required": ["entityType", "fieldAllowlist"], "properties": { "entityType": { "$ref": "#/components/schemas/Identifier" }, "targetFreshnessSeconds": { "type": "integer", "minimum": 1 }, "fieldAllowlist": { "$ref": "#/components/schemas/FieldAllowlist" } } },
-      "SetDeliveryProjection": { "type": "object", "additionalProperties": false, "required": ["fieldAllowlist"], "properties": { "fieldAllowlist": { "$ref": "#/components/schemas/FieldAllowlist" }, "contractRevision": { "type": "integer", "minimum": 1 } } },
+      "SetDeliveryProjection": { "type": "object", "additionalProperties": false, "required": ["fieldAllowlist"], "properties": { "fieldAllowlist": { "$ref": "#/components/schemas/FieldAllowlist" }, "contractRevision": { "type": "integer", "minimum": 1, "deprecated": true, "description": "Legacy client field accepted for wire compatibility and idempotency replay only. The server assigns the next immutable contract revision; this value is ignored for numbering." } } },
       "WithdrawMaster": { "type": "object", "additionalProperties": false, "required": ["reason"], "properties": { "reason": { "type": "string", "minLength": 3, "maxLength": 2000 } } },
       "ApproveMasterWithdrawal": { "type": "object", "additionalProperties": false, "required": ["approverRole", "reason"], "properties": { "approverRole": { "type": "string", "minLength": 1, "maxLength": 128 }, "reason": { "type": "string", "minLength": 3, "maxLength": 2000 } } },
       "DeliveryConsumer": { "type": "object", "required": ["consumerId", "iss", "sub", "displayName", "active"], "properties": { "consumerId": { "$ref": "#/components/schemas/Uuid" }, "iss": { "type": "string" }, "sub": { "type": "string" }, "displayName": { "type": "string" }, "active": { "type": "boolean" } } },
       "DeliverySubscription": { "type": "object", "required": ["subscriptionId", "consumerId", "entityType", "active"], "properties": { "subscriptionId": { "$ref": "#/components/schemas/Uuid" }, "consumerId": { "$ref": "#/components/schemas/Uuid" }, "entityType": { "$ref": "#/components/schemas/Identifier" }, "active": { "type": "boolean" }, "targetFreshnessSeconds": { "type": "integer" }, "projectionRevision": { "type": "integer" }, "contractRevision": { "type": "integer" } } },
+      "DeliveryAdminSubscription": { "type": "object", "required": ["subscriptionId", "consumerId", "entityType", "active", "targetFreshnessSeconds", "projectionRevision", "contractRevision", "projectionState", "fieldAllowlist"], "properties": { "subscriptionId": { "$ref": "#/components/schemas/Uuid" }, "consumerId": { "$ref": "#/components/schemas/Uuid" }, "entityType": { "$ref": "#/components/schemas/Identifier" }, "active": { "type": "boolean" }, "targetFreshnessSeconds": { "type": "integer" }, "projectionRevision": { "oneOf": [{ "type": "integer" }, { "type": "null" }], "description": "The latest projection revision; null for MISSING because no revision exists." }, "contractRevision": { "oneOf": [{ "type": "integer" }, { "type": "null" }], "description": "The latest server-assigned contract revision; null for MISSING because no revision exists." }, "projectionState": { "type": "string", "enum": ["VALID", "QUARANTINED", "MISSING"], "description": "VALID means immutable model-validation evidence exists. QUARANTINED means the latest projection is not deliverable; MISSING means no projection row exists." }, "fieldAllowlist": { "oneOf": [{ "$ref": "#/components/schemas/FieldAllowlist" }, { "type": "null" }], "description": "The latest stored allowlist. Null is preserved for QUARANTINED or MISSING projections and must not be interpreted as an explicit deny-all. An empty array is the valid explicit deny-all projection." } } },
       "DeliverySnapshotPart": { "type": "object", "required": ["partNumber", "itemCount", "byteCount", "sha256"], "properties": { "partNumber": { "type": "integer" }, "itemCount": { "type": "integer" }, "byteCount": { "type": "integer" }, "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" } } },
       "DeliverySnapshotItem": { "type": "object", "additionalProperties": false, "description": "One line of a snapshot NDJSON part. Every field is present on every line; unknown fields never appear. 'data' contains only the projected (allowlisted) attributes and is {} for a deny-all projection.", "required": ["entityId", "goldenVersion", "schemaVersion", "publishedAt", "projectionRevision", "contractRevision", "data"], "properties": { "entityId": { "$ref": "#/components/schemas/Uuid" }, "goldenVersion": { "type": "integer" }, "schemaVersion": { "type": "integer" }, "publishedAt": { "type": "string", "format": "date-time" }, "projectionRevision": { "type": "integer" }, "contractRevision": { "type": "integer" }, "data": { "type": "object", "additionalProperties": true } } },
       "DeliverySnapshotManifest": { "type": "object", "description": "A consumer only ever observes a READY snapshot. Every field below is present on a READY manifest. retainedAtLeastUntil is the public retention guarantee: this snapshot's payload is guaranteed downloadable at least until that instant (pinned at finalization and never shortened retroactively). A consumer should not START an install unless a sufficient window remains; after that instant the payload MAY be reclaimed and a manifest fetch by its owner then answers 410 Gone.", "required": ["snapshotId", "subscriptionId", "state", "generation", "cutAt", "itemCount", "partCount", "byteCount", "streamSha256", "projectionRevision", "contractRevision", "entityType", "mediaType", "finalizedAt", "retainedAtLeastUntil", "parts"], "properties": { "snapshotId": { "$ref": "#/components/schemas/Uuid" }, "subscriptionId": { "$ref": "#/components/schemas/Uuid" }, "state": { "type": "string", "enum": ["READY"] }, "generation": { "type": "integer" }, "cutAt": { "type": "string", "format": "date-time" }, "itemCount": { "type": "integer" }, "partCount": { "type": "integer" }, "byteCount": { "type": "integer" }, "streamSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" }, "projectionRevision": { "type": "integer" }, "contractRevision": { "type": "integer" }, "entityType": { "$ref": "#/components/schemas/Identifier" }, "mediaType": { "type": "string" }, "finalizedAt": { "type": "string", "format": "date-time" }, "retainedAtLeastUntil": { "type": "string", "format": "date-time", "description": "The published retention guarantee: the snapshot payload is retained at least until this instant." }, "parts": { "type": "array", "items": { "$ref": "#/components/schemas/DeliverySnapshotPart" } } } },
       "AcknowledgeDeliverySnapshot": { "type": "object", "additionalProperties": false, "required": ["outcome"], "properties": { "outcome": { "type": "string", "enum": ["INSTALLED", "FAILED"] }, "errorCode": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Required when outcome is FAILED; must be absent when outcome is INSTALLED." }, "errorMessage": { "type": "string", "maxLength": 2000 } } },
       "DeliveryStatus": { "type": "object", "description": "state is one of NEVER_INSTALLED / FRESH / STALE / FAILED and always refers to the EFFECTIVE acknowledgement: the ack with the highest snapshot generation AMONG acknowledgements of DELIVERABLE, validated snapshots only (ties broken deterministically by acknowledged-at then a stable tie-breaker). An acknowledgement whose snapshot has no validation evidence — a hidden or quarantined legacy snapshot, or a historically-replayed one — never counts as an install and is excluded from this selection, so status never reports such a snapshot as current or installed. No acknowledgement at all is NEVER_INSTALLED; an effective FAILED ack is FAILED; an effective INSTALLED ack is FRESH/STALE, derived from that snapshot's own finalizedAt against targetFreshnessSeconds. A FAILED acknowledgement of a generation LOWER than an already-installed higher generation is history only and never moves the headline to FAILED; a later INSTALLED acknowledgement of the same-or-newer generation clears a prior FAILED. lastErrorCode/lastErrorMessage/lastErrorGeneration/lastErrorAt are present ONLY when the effective ack is FAILED, so state and the surfaced error always refer to the SAME effective generation. lastInstalledGeneration is the highest generation ever successfully INSTALLED and never regresses.", "required": ["subscriptionId", "consumerId", "entityType", "targetFreshnessSeconds", "state"], "properties": { "subscriptionId": { "$ref": "#/components/schemas/Uuid" }, "consumerId": { "$ref": "#/components/schemas/Uuid" }, "entityType": { "$ref": "#/components/schemas/Identifier" }, "targetFreshnessSeconds": { "type": "integer" }, "state": { "type": "string", "enum": ["NEVER_INSTALLED", "FRESH", "STALE", "FAILED"] }, "lastInstalledSnapshotId": { "$ref": "#/components/schemas/Uuid" }, "lastInstalledGeneration": { "type": "integer" }, "lastInstalledAt": { "type": "string", "format": "date-time" }, "snapshotFinalizedAt": { "type": "string", "format": "date-time" }, "ageSeconds": { "type": "integer" }, "lastAckAt": { "type": "string", "format": "date-time" }, "lastErrorCode": { "type": "string" }, "lastErrorMessage": { "type": "string" }, "lastErrorGeneration": { "type": "integer", "description": "The snapshot generation of the effective FAILED acknowledgement; present only when state is FAILED, so it always matches the generation the FAILED headline refers to." }, "lastErrorAt": { "type": "string", "format": "date-time" } } },
+      "SaveDeliveryChannel": { "type": "object", "additionalProperties": false, "required": ["channelType", "transportConfig", "reason"], "properties": { "channelType": { "type": "string", "enum": ["jdbc-write", "file-sftp", "file-s3"] }, "transportConfig": { "type": "object", "additionalProperties": true, "description": "Channel-specific target and secret references: jdbcUrl/username/secretRef/targetTable for jdbc-write; host/port/username/secretRef/remotePath for file-sftp; endpoint/region/bucket/objectKey/accessKey/secretRef for file-s3. Secret values are never accepted here." }, "format": { "type": "string", "enum": ["csv", "ndjson", "xlsx"], "description": "File export format; defaults to ndjson for file channels and must be absent for jdbc-write." }, "reason": { "type": "string", "minLength": 3, "maxLength": 2000 } } },
+      "DeliveryChannel": { "type": "object", "required": ["channelId", "channelType", "transportConfig", "active", "lastAttempts"], "properties": { "channelId": { "$ref": "#/components/schemas/Uuid" }, "channelType": { "type": "string", "enum": ["jdbc-write", "file-sftp", "file-s3"] }, "transportConfig": { "type": "object", "additionalProperties": true, "description": "Channel target with secret references only; values are never returned." }, "format": { "type": "string", "enum": ["csv", "ndjson", "xlsx"] }, "active": { "type": "boolean" }, "lastGeneration": { "type": "integer" }, "lastStatus": { "type": "string", "enum": ["running", "succeeded", "failed"] }, "lastErrorCode": { "type": "string" }, "lastErrorMessage": { "type": "string" }, "lastPushedAt": { "type": "string", "format": "date-time" }, "lastAttempts": { "type": "array", "items": { "$ref": "#/components/schemas/DeliveryPushAttempt" } } } },
+      "DeliveryPushAttempt": { "type": "object", "required": ["attemptId", "snapshotId", "generation", "status", "pushedAt"], "properties": { "attemptId": { "$ref": "#/components/schemas/Uuid" }, "snapshotId": { "$ref": "#/components/schemas/Uuid" }, "generation": { "type": "integer" }, "status": { "type": "string", "enum": ["succeeded", "failed"] }, "errorCode": { "type": "string" }, "errorMessage": { "type": "string" }, "bytesWritten": { "type": "integer" }, "pushedAt": { "type": "string", "format": "date-time" } } },
       "DeliveryQuarantineEntry": { "type": "object", "required": ["masterEntityId", "publicationDecisionId", "decidedBy", "decidedAt"], "properties": { "masterEntityId": { "$ref": "#/components/schemas/Uuid" }, "publicationDecisionId": { "$ref": "#/components/schemas/Uuid" }, "decidedBy": { "type": "string" }, "decidedAt": { "type": "string", "format": "date-time" } } },
       "PipelineBusinessReferenceTarget": { "type": "object", "required": ["resourceType", "resourceId"], "properties": { "resourceType": { "$ref": "#/components/schemas/Identifier" }, "resourceId": { "$ref": "#/components/schemas/Uuid" }, "entityType": { "$ref": "#/components/schemas/Identifier" } } },
       "PipelineBusinessReference": { "type": "object", "required": ["label"], "properties": { "label": { "type": "string", "minLength": 1, "maxLength": 256 }, "context": { "type": "string", "maxLength": 256 }, "target": { "$ref": "#/components/schemas/PipelineBusinessReferenceTarget" } } },

@@ -88,6 +88,45 @@ final class MatchingEngineTest {
     }
 
     @Test
+    void semanticSimilarityRaisesTypoToReview() {
+        var model = EntityModel.parse(Map.of(
+                "apiVersion", "datapulse.io/v1",
+                "domain", "procurement",
+                "entityType", "supplier",
+                "version", 1,
+                "attributes", List.of(
+                        Map.of("name", "legalName", "type", "string", "required", true, "classification", "internal"),
+                        Map.of("name", "taxId", "type", "string", "required", true, "classification", "confidential")
+                ),
+                "matching", Map.of(
+                        "blockingKeys", List.of(List.of("taxId")),
+                        "features", List.of(
+                                Map.of("id", "taxIdExact", "version", 1, "kind", "exact", "weight", 100),
+                                Map.of("id", "legalNameSimilarity", "version", 1, "kind", "similarity", "weight", 25),
+                                Map.of("id", "legalNameSemantic", "version", 1, "kind", "semantic-similarity", "weight", 150)
+                        ),
+                        "decision", Map.of("autoMatchAt", 100, "reviewAt", 65, "conflictFeatures", List.of("taxIdExact"))
+                ),
+                "survivorship", Map.of("legalName", Map.of("id", "legalNamePriority", "version", 1, "kind", "sourcePriority")),
+                "approvalPolicies", Map.of("supplierReview", Map.of("requiredRoles", List.of("data_steward"), "minApprovals", 1)),
+                "lifecycle", Map.of(
+                        "initialState", "draft",
+                        "states", List.of("draft", "published"),
+                        "transitions", List.of(Map.of(
+                                "event", "publish", "from", "draft", "to", "published",
+                                "guards", List.of("qualityPassed"), "approvalPolicy", "supplierReview"
+                        ))
+                )
+        ));
+        var decision = MatchingEngine.match(
+                model,
+                candidate(Map.of("legalName", "альфа трейд")),
+                candidate(Map.of("legalName", "алфа трейд"))
+        );
+        assertInstanceOf(MatchDecision.ReviewRequired.class, decision);
+    }
+
+    @Test
     void explanationsCarryEveryConfiguredFeature() {
         var decision = MatchingEngine.match(
                 supplierModel(),

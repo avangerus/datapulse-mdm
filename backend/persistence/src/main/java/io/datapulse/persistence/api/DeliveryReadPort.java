@@ -3,6 +3,7 @@ package io.datapulse.persistence.api;
 import io.datapulse.kernel.TenantId;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -19,6 +20,9 @@ public interface DeliveryReadPort {
     List<ConsumerView> listConsumers(TenantId tenantId);
 
     List<SubscriptionView> subscriptionsForConsumer(TenantId tenantId, UUID consumerId);
+
+    /** Tenant-scoped delivery-admin inventory, including the effective projection allowlist. */
+    List<AdminSubscriptionView> listAdminSubscriptions(TenantId tenantId);
 
     Optional<SubscriptionView> subscriptionForConsumer(TenantId tenantId, UUID consumerId, UUID subscriptionId);
 
@@ -45,6 +49,17 @@ public interface DeliveryReadPort {
      * subscription in its own tenant directly. Side-effect-free (a plain SELECT).
      */
     Optional<DeliveryStatusView> deliveryStatus(TenantId tenantId, UUID subscriptionId);
+
+    /**
+     * The operator-configured push channel of one subscription (nullable in status responses).
+     * Tenant-scoped; side-effect-free.
+     */
+    Optional<ChannelView> deliveryChannel(TenantId tenantId, UUID subscriptionId);
+
+    /**
+     * Latest push attempts of one subscription (append-only journal), most recent first.
+     */
+    List<PushAttemptView> pushAttempts(TenantId tenantId, UUID subscriptionId, int limit);
 
     /**
      * Masters quarantined from delivery (an unauthorized/legacy WITHDRAW is their true latest
@@ -76,6 +91,19 @@ public interface DeliveryReadPort {
             int targetFreshnessSeconds,
             int projectionRevision,
             int contractRevision
+    ) {
+    }
+
+    record AdminSubscriptionView(
+            UUID subscriptionId,
+            UUID consumerId,
+            String entityType,
+            boolean active,
+            int targetFreshnessSeconds,
+            Integer projectionRevision,
+            Integer contractRevision,
+            String projectionState,
+            List<String> fieldAllowlist
     ) {
     }
 
@@ -133,6 +161,32 @@ public interface DeliveryReadPort {
             String lastErrorMessage,
             Long lastErrorGeneration,
             Instant lastErrorAt
+    ) {
+    }
+
+    record ChannelView(
+            UUID channelId,
+            String channelType,
+            Map<String, Object> transportConfig,
+            String format,
+            boolean active,
+            Long lastGeneration,
+            String lastStatus,
+            String lastErrorCode,
+            String lastErrorMessage,
+            Instant lastPushedAt
+    ) {
+    }
+
+    record PushAttemptView(
+            UUID attemptId,
+            UUID snapshotId,
+            long generation,
+            String status,
+            String errorCode,
+            String errorMessage,
+            Long bytesWritten,
+            Instant pushedAt
     ) {
     }
 

@@ -14,10 +14,12 @@ dependencies {
   implementation(project(":backend:delivery"))
   implementation(project(":backend:persistence"))
   implementation(project(":backend:integrations"))
+  implementation(project(":backend:connectors"))
   implementation("org.springframework.boot:spring-boot-starter-actuator")
   // P2-I4: materialises the already-exposed /actuator/prometheus endpoint (version from the BOM).
   implementation("io.micrometer:micrometer-registry-prometheus")
   implementation("org.springframework.boot:spring-boot-starter-web")
+  implementation("com.fasterxml.jackson.core:jackson-databind")
   implementation("org.springframework.boot:spring-boot-starter-validation")
   implementation("org.springframework.boot:spring-boot-starter-security")
   implementation("org.springframework.boot:spring-boot-starter-oauth2-resource-server")
@@ -26,6 +28,10 @@ dependencies {
   // authentication downgrade affecting 42.7.4 up to (excluding) 42.7.12. This is a patch-level
   // bump of one runtime driver, not a framework upgrade.
   runtimeOnly("org.postgresql:postgresql:42.7.12")
+  runtimeOnly("com.microsoft.sqlserver:mssql-jdbc:12.8.1.jre11")
+  runtimeOnly("com.github.mwiede:jsch:0.2.22")
+  runtimeOnly("io.minio:minio:8.5.17")
+  runtimeOnly("com.hierynomus:smbj:0.14.0")
   testImplementation("org.springframework.boot:spring-boot-starter-test")
   testImplementation("org.springframework.boot:spring-boot-starter-webmvc-test")
   testImplementation("org.springframework.security:spring-security-test")

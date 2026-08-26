@@ -94,7 +94,7 @@ function GoldenRecordScreenBody(props: BodyProps) {
 
   return (
     <div>
-      <div className="dp-actions" style={{ marginTop: 0, marginBottom: 12 }}>
+      <div className="dp-actions dp-mt-0 dp-mb-s">
         <button className="dp-button secondary" type="button" onClick={() => navigate("/entities")}>
           ← К списку
         </button>
@@ -132,7 +132,7 @@ function GoldenRecordScreenBody(props: BodyProps) {
                       </div>
                     </div>
                   </div>
-                  <div className="dp-actions" style={{ marginTop: 0 }}>
+                  <div className="dp-actions dp-mt-0">
                     <button className="dp-button" type="button" onClick={() => setTab("requests")}>
                       Создать заявку
                     </button>
@@ -220,7 +220,7 @@ function GoldenRecordScreenBody(props: BodyProps) {
 
               {tab === "history" ? (
                 <>
-                  <div className="dp-actions" style={{ marginTop: 0, marginBottom: 12 }}>
+                  <div className="dp-actions dp-mt-0 dp-mb-s">
                     <button
                       className="dp-button secondary"
                       type="button"

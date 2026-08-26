@@ -1,0 +1,7 @@
+# Throwaway override used ONLY by tools/connector-ui-acceptance.mjs to give the staging application
+# the acceptance secret for the disposable JDBC source. It is never part of the default staging
+# compose set; the secret value comes from JDBC_SRC_PASSWORD in the acceptance environment.
+services:
+  application:
+    environment:
+      DATAPULSE_CONNECTOR_SECRET_JDBC_SRC: ${JDBC_SRC_PASSWORD:?JDBC_SRC_PASSWORD is required}

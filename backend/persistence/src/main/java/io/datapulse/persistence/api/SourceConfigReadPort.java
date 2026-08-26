@@ -27,6 +27,23 @@ public interface SourceConfigReadPort {
 
     Optional<MappingVersionView> activeMappingVersion(TenantId tenantId, UUID sourceObjectId, String targetEntityType);
 
+    /**
+     * Append-only connector-run log for one source object (JDBC pull). Rows are ordered newest
+     * first so the UI can show the latest run without paging.
+     */
+    List<ConnectorRunView> listConnectorRuns(TenantId tenantId, UUID sourceObjectId);
+
+    /**
+     * Absence issues produced by the full-snapshot policy for one source object. Returns the
+     * LATEST issue per external id (ordered by external id) so the operator sees one open
+     * issue per record; the append-only journal keeps the full history.
+     */
+    List<ConnectorAbsenceView> listConnectorAbsences(TenantId tenantId, UUID sourceObjectId);
+
+    Optional<ConnectorProfileView> latestProfile(TenantId tenantId, UUID sourceObjectId);
+
+    List<SliceManifestView> listSliceManifests(TenantId tenantId, UUID sourceObjectId, int limit);
+
     record SourceSystemView(
             UUID id,
             String code,
@@ -35,7 +52,14 @@ public interface SourceConfigReadPort {
             String connectionType,
             String status,
             Instant createdAt,
-            String createdBy
+            String createdBy,
+            Object transportConfig,
+            Integer scheduleSeconds,
+            Integer freshnessExpectedSeconds,
+            Instant lastRunAt,
+            String lastRunStatus,
+            String lastRunError,
+            UUID lastRunBatchId
     ) {
     }
 
@@ -45,6 +69,46 @@ public interface SourceConfigReadPort {
             String code,
             String name,
             Object columns,
+            Instant createdAt
+    ) {
+    }
+
+    record ConnectorRunView(
+            UUID id,
+            UUID sourceObjectId,
+            String eventType,
+            UUID batchId,
+            String errorCode,
+            String errorMessage,
+            Instant occurredAt,
+            String actor,
+            String reason
+    ) {
+    }
+
+    record ConnectorAbsenceView(
+            UUID id,
+            String externalId,
+            UUID runId,
+            String status,
+            String message,
+            Instant createdAt
+    ) {
+    }
+
+    record ConnectorProfileView(
+            UUID id,
+            long version,
+            Object profile,
+            Object drift,
+            Instant createdAt
+    ) {
+    }
+
+    record SliceManifestView(
+            UUID id,
+            UUID runId,
+            Object externalIds,
             Instant createdAt
     ) {
     }

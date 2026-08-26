@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyCollection;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -102,7 +103,7 @@ final class GoldenHandlerTest {
                 new WorkerReadPort.MemberRow(sourceRecordId, sourceRecordVersionId, "erp",
                         Instant.parse("2026-07-09T00:00:00Z"), originalPayload, normalizedPayload)
         ));
-        when(worker.latestSourceVersion(tenantId, sourceRecordId)).thenReturn(Optional.of(sourceVersionRow));
+        when(worker.latestSourceVersions(any(), anyCollection())).thenReturn(Map.of(sourceRecordId, sourceVersionRow));
         when(models.publishedModel(tenantId, "supplier")).thenReturn(Optional.of(model()));
         when(overrides.activeOverrides(tenantId, masterEntityId)).thenReturn(List.of());
         when(worker.latestGoldenVersion(tenantId, masterEntityId)).thenReturn(Optional.of(1L));
@@ -120,7 +121,9 @@ final class GoldenHandlerTest {
 
         @SuppressWarnings("unchecked")
         var calculatedPayload = (Map<String, Object>) calculateCommand.payload().get("payload");
-        assertEquals("ООО Альфа", calculatedPayload.get("legalName"));
+        // Negative probe: the raw source value must NOT reach the golden payload — only the
+        // canonical normalized value does (audit A2 remediation).
+        assertEquals("альфа", calculatedPayload.get("legalName"));
     }
 
     @Test
@@ -159,7 +162,7 @@ final class GoldenHandlerTest {
                 new WorkerReadPort.MemberRow(sourceRecordId, sourceRecordVersionId, "erp",
                         Instant.parse("2026-07-09T00:00:00Z"), originalPayload, normalizedPayload)
         ));
-        when(worker.latestSourceVersion(tenantId, sourceRecordId)).thenReturn(Optional.of(sourceVersionRow));
+        when(worker.latestSourceVersions(any(), anyCollection())).thenReturn(Map.of(sourceRecordId, sourceVersionRow));
         when(models.publishedModel(tenantId, "supplier")).thenReturn(Optional.of(model()));
         when(overrides.activeOverrides(tenantId, masterEntityId)).thenReturn(List.of());
         when(worker.latestGoldenVersion(tenantId, masterEntityId)).thenReturn(Optional.of(1L));

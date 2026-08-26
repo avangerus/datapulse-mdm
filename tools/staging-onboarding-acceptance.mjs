@@ -19,8 +19,10 @@ import { ENV_FILE, parseEnvFile } from "./staging.mjs";
 const PLAYWRIGHT_HOME = process.env.PLAYWRIGHT_HOME || join(homedir(), ".datapulse", "ui-acceptance");
 const { chromium } = createRequire(join(PLAYWRIGHT_HOME, "package.json"))("playwright");
 
-const APP = "http://localhost:8080";
-const KEYCLOAK = "http://localhost:8081/realms/datapulse/protocol/openid-connect/token";
+const APP_PORT = process.env.STAGING_WEB_PORT || "8080";
+const KEYCLOAK_PORT = process.env.STAGING_KEYCLOAK_PORT || "8081";
+const APP = `http://localhost:${APP_PORT}`;
+const KEYCLOAK = `http://localhost:${KEYCLOAK_PORT}/realms/datapulse/protocol/openid-connect/token`;
 const env = parseEnvFile(ENV_FILE);
 for (const name of ["INTEGRATION_USER_PASSWORD", "INGEST_USER_PASSWORD", "TENANT2_USER_PASSWORD"]) {
   if (!env[name] || env[name].trim() === "") { console.error(`onboarding-acceptance: staging env missing ${name}`); process.exit(1); }
@@ -95,7 +97,7 @@ async function login(page, username, passwordVar) {
   await page.locator("#username").fill(username);
   await page.locator("#password").fill(env[passwordVar]);
   await page.locator("#kc-login, input[type=submit]").first().click();
-  await page.waitForURL(/localhost:8080/, { timeout: 20000 });
+  await page.waitForURL(new RegExp(`localhost:${APP_PORT}/`), { timeout: 20000 });
   await page.waitForLoadState("networkidle");
   await page.locator(".dp-user-name").waitFor({ timeout: 15000 });
 }

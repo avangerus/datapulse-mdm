@@ -1,3 +1,13 @@
+# Operating system files
+.DS_Store
+.AppleDouble
+.LSOverride
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# IDE and editor state
 .gradle/
 **/build/
 node_modules/
@@ -10,6 +20,73 @@ dist/
 .idea/
 .vscode/
 .mimocode/
+
+*.iml
+*.ipr
+*.iws
+.classpath
+.project
+.settings/
+.factorypath
+.sts4-cache/
+*.swp
+*.swo
+
+# Java and Gradle build output
+target/
+out/
+*.class
+*.war
+*.ear
+
+# Node and frontend tool caches
+.npm/
+.pnpm-store/
+.yarn/
+.yarn-cache/
+.cache/
+.parcel-cache/
+.vite/
+.turbo/
+.next/
+.nuxt/
+.svelte-kit/
+.eslintcache
+
+# Test reports and browser-test artifacts
+coverage/
+.nyc_output/
+test-results/
+playwright-report/
+blob-report/
+allure-results/
+allure-report/
+
+# Temporary and runtime files
+tmp/
+temp/
+*.tmp
+*.temp
+*.pid
+*.pid.lock
+*.seed
+
+# Local secrets and developer-tool state
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+.claude/settings.local.json
+.claude/scheduled_tasks.lock
+.qwen/
+.agents/
+
+# Local-only prototypes and unpublished landing-page work.
+# Publish these separately only after an explicit owner review.
+design/
+site/
 
 # P2-I2 staging / P2-I5 certification: every locally rendered Keycloak realm carries generated
 # credentials. The pattern is deliberately a PREFIX match, not one exact directory: the previous

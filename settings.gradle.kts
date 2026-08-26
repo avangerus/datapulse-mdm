@@ -10,6 +10,6 @@ include(
   "backend:delivery",
   "backend:persistence",
   "backend:integrations",
+  "backend:connectors",
   "backend:application"
 )
-

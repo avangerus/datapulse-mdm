@@ -86,11 +86,10 @@ export function OverridesPanel(props: OverridesPanelProps) {
     }
   }
 
-  const canRelease = releaseReason.trim().length >= 3;
   const selectedType = props.attributeType(attribute);
   const selectedStructured = isStructured(selectedType);
   const canSet = attribute.trim().length > 0 && !selectedStructured && overrideReason.trim().length >= 3;
-
+  const canRelease = releaseReason.trim().length >= 3;
   return (
     <Panel title="Ручные фиксации значений">
       <QueryView state={query.state}>
@@ -163,7 +162,7 @@ export function OverridesPanel(props: OverridesPanelProps) {
           </Field>
           <Field label="Значение">
             {selectedStructured ? (
-              <p className="dp-field-hint">Составное значение пока нельзя зафиксировать вручную. Редактор будет добавлен после 1.0.</p>
+              <p className="dp-field-hint">Составное значение фиксируется атомарно согласованным интеграционным потоком. Вложенная схема модели не опубликована для безопасного редактирования.</p>
             ) : (
               <SchemaField
                 type={inferFieldType(props.payload[attribute])}

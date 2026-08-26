@@ -1,6 +1,12 @@
 spring:
   application:
     name: datapulse-mdm
+  task:
+    scheduling:
+      # Three independent @Scheduled ticks (pipeline, connector scheduler, delivery push)
+      # must never serialize on the default single-threaded scheduler (audit A4 remediation).
+      pool:
+        size: 3
   jackson:
     deserialization:
       # Preserve exact JSON numbers on the ingestion boundary: floating-point tokens deserialize to
@@ -86,6 +92,18 @@ datapulse:
     batch-size: ${PIPELINE_BATCH_SIZE:25}
     max-cluster-size: ${PIPELINE_MAX_CLUSTER_SIZE:25}
     source-priority: ${SOURCE_PRIORITY:}
+  connectors:
+    enabled: ${CONNECTORS_ENABLED:true}
+    poll-interval-ms: ${CONNECTORS_POLL_INTERVAL_MS:30000}
+  matching:
+    semantic-recall:
+      # W5: ANN recall requires the proposed pgvector stack (T24). Off by default; the W5
+      # acceptance enables it on its own compose overlay.
+      enabled: ${SEMANTIC_RECALL_ENABLED:false}
+      model-id: dp-ngram-v1
+      model-version: 1
+      dimensions: 384
+      sha256: ded5a1b24c2e3d4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f90
   publication:
     webhook-urls: ${PUBLICATION_WEBHOOK_URLS:}
     # max-attempts is deliberately gone. V0040 moved the retry budget into

@@ -34,7 +34,8 @@ public class PublicationHandler {
     // change.
     public Outcome handle(EventEnvelope event) {
         if (webhookUrls.isEmpty()) {
-            return Outcome.DELIVERED;
+            throw new PublicationNotConfiguredException(
+                    "publication is not configured: datapulse.publication.webhook-urls is empty");
         }
         try {
             for (var url : webhookUrls) {

@@ -1,7 +1,9 @@
 package io.datapulse.application;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import io.datapulse.application.worker.PublicationNotConfiguredException;
 import io.datapulse.application.worker.PublicationHandler;
 import io.datapulse.delivery.api.EventEnvelope;
 import io.datapulse.integrations.api.WebhookPublisher;
@@ -43,12 +45,12 @@ final class PublicationHandlerTest {
     }
 
     @Test
-    void deliversWhenNoWebhooksConfigured() {
+    void failsLoudWhenNoWebhooksConfigured() {
         var handler = new PublicationHandler((url, published) -> {
             throw new WebhookPublisher.PublicationFailedException("must not be called");
         }, List.of());
 
-        assertEquals(PublicationHandler.Outcome.DELIVERED, handler.handle(event()));
+        assertThrows(PublicationNotConfiguredException.class, () -> handler.handle(event()));
     }
 
     @Test

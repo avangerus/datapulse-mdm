@@ -84,6 +84,9 @@
         "sourceSystemCreated": {
           "$ref": "#/components/messages/source-system.created.v1"
         },
+        "connectorRunDue": {
+          "$ref": "#/components/messages/connector.run.due.v1"
+        },
         "sourceObjectAdded": {
           "$ref": "#/components/messages/source-object.added.v1"
         },
@@ -1411,6 +1414,25 @@
           "properties": {
             "eventId": { "type": "string", "format": "uuid" },
             "eventType": { "const": "source-system.created.v1" },
+            "tenantId": { "type": "string", "format": "uuid" },
+            "aggregateId": { "type": "string", "format": "uuid" },
+            "aggregateVersion": { "type": "integer", "minimum": 1 },
+            "occurredAt": { "type": "string", "format": "date-time" },
+            "correlationId": { "type": "string", "format": "uuid" },
+            "causationId": { "type": "string", "format": "uuid" },
+            "payload": { "type": "object" }
+          }
+        }
+      },
+      "connector.run.due.v1": {
+        "name": "connector.run.due.v1",
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["eventId", "eventType", "tenantId", "aggregateId", "aggregateVersion", "occurredAt", "correlationId", "causationId", "payload"],
+          "properties": {
+            "eventId": { "type": "string", "format": "uuid" },
+            "eventType": { "const": "connector.run.due.v1" },
             "tenantId": { "type": "string", "format": "uuid" },
             "aggregateId": { "type": "string", "format": "uuid" },
             "aggregateVersion": { "type": "integer", "minimum": 1 },

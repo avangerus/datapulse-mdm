@@ -11,21 +11,22 @@ import { QualityScreen } from "./features/quality/QualityScreen";
 import { DuplicatesScreen } from "./features/duplicates/DuplicatesScreen";
 import { DuplicateComparisonScreen } from "./features/duplicates/DuplicateComparisonScreen";
 import { ChangeRequestsScreen } from "./features/change-requests/ChangeRequestsScreen";
+import { PolicyScreen } from "./features/policy/PolicyScreen";
+import { ReferencesScreen } from "./features/references/ReferencesScreen";
 import { OnboardingScreen } from "./features/onboarding/OnboardingScreen";
 import { PipelineQuarantineScreen } from "./features/pipeline/PipelineQuarantineScreen";
+import { PublicationsScreen } from "./features/publications/PublicationsScreen";
 import { beginLogin, completeLogin, isAuthenticated, logout } from "./platform/auth";
-import { canConfigureSources, sessionIdentity } from "./platform/session";
+import { canConfigureSources, canManageDelivery, canManagePolicies, sessionIdentity } from "./platform/session";
 import { translateMessage } from "./shared/i18n";
 import { useModelCatalog } from "./shared/model-presentation";
 
 type NavItem = Readonly<{ hash: string; title: string; match: string }>;
 type NavGroup = Readonly<{ title: string; items: readonly NavItem[] }>;
 
-// Information architecture for the responsible-for-data role. Only flows backed by a real
-// read/write model are surfaced in the nav. Publications (no delivery API) and source
-// onboarding (no model/registry API for a schema-driven form) are deferred to P3-I2 and
-// intentionally kept out of the main navigation. Match is the leading path segment that
-// keeps a nav item highlighted.
+// Information architecture for the responsible-for-data role. Match is the leading path segment
+// that keeps a nav item highlighted. Delivery is exposed only when the verified session carries one
+// of the delivery scopes; the backend remains the security boundary.
 const DAILY_GROUP: NavGroup = {
   title: "Ежедневная работа",
   items: [
@@ -34,6 +35,7 @@ const DAILY_GROUP: NavGroup = {
     { hash: "#/duplicates", title: "Проверка дублей", match: "duplicates" },
     { hash: "#/change-requests", title: "Заявки на изменения", match: "change-requests" },
     { hash: "#/quality", title: "Качество", match: "quality" },
+    { hash: "#/references", title: "Справочники", match: "references" },
   ],
 };
 
@@ -44,12 +46,19 @@ const ADMIN_GROUP: NavGroup = {
   title: "Настройка данных",
   items: [
     { hash: "#/onboarding", title: "Источники", match: "onboarding" },
+    { hash: "#/policy", title: "Политика домена", match: "policy" },
     { hash: "#/pipeline", title: "Операции", match: "pipeline" },
   ],
 };
 
+const DELIVERY_GROUP: NavGroup = {
+  title: "Распространение",
+  items: [{ hash: "#/publications", title: "Публикации", match: "publications" }],
+};
+
 function navGroups(): readonly NavGroup[] {
-  return canConfigureSources() ? [DAILY_GROUP, ADMIN_GROUP] : [DAILY_GROUP];
+  const groups: NavGroup[] = canConfigureSources() ? [DAILY_GROUP, ADMIN_GROUP] : [DAILY_GROUP];
+  return canManageDelivery() ? [...groups, DELIVERY_GROUP] : groups;
 }
 
 const TITLES: Readonly<Record<string, string>> = {
@@ -60,7 +69,9 @@ const TITLES: Readonly<Record<string, string>> = {
   "match-cases": "Проверка дублей",
   "change-requests": "Заявки на изменения",
   quality: "Качество",
+  references: "Справочники",
   onboarding: "Настройка данных",
+  policy: "Политика домена",
   pipeline: "Операции",
   publications: "Публикации",
   ingestion: "Источники и загрузки",
@@ -74,20 +85,17 @@ function activeMatch(route: Route): string {
   return head;
 }
 
-// Client-side redirect for routes that are not part of the steward's allowed surface. This is a UX
-// guard, NOT a security boundary — the backend scope/tenant checks remain authoritative. «Источники и
-// загрузки» (integration/Postman-like form) and «Публикации» (no delivery read model yet) have no
-// reliable steward-distinct role in the current identity setup, so per P3-I1-R2 their routes are
-// removed for everyone until P3-I2; a direct hash navigation lands on the Обзор instead of a technical
-// or dead-end screen. There is no code path that renders those screens, so query/hash/localStorage
-// tampering cannot reach them.
-const RESTRICTED_ROUTES: ReadonlySet<string> = new Set(["ingestion", "publications"]);
+// Client-side redirect for the legacy technical ingestion route. This is a UX guard, NOT a security
+// boundary — the backend scope/tenant checks remain authoritative. Delivery has a real screen now;
+// its direct route is guarded by the same verified session capability as the navigation.
+const RESTRICTED_ROUTES: ReadonlySet<string> = new Set(["ingestion"]);
 
-function Redirect(props: Readonly<{ to: string }>) {
+function Redirect(props: Readonly<{ to: string; message?: string }>) {
   useEffect(() => {
-    navigate(props.to);
-  }, [props.to]);
-  return <div className="dp-empty">Перенаправление…</div>;
+    const suffix = props.message === undefined ? "" : `?notice=${encodeURIComponent(props.message)}`;
+    navigate(`${props.to}${suffix}`);
+  }, [props.to, props.message]);
+  return <div className="dp-empty">{props.message ?? "Перенаправление…"}</div>;
 }
 
 function Screen() {
@@ -117,8 +125,14 @@ function Screen() {
       // Role-gated: a user without mdm:configure is redirected to Обзор (the backend also refuses
       // every admin API call with 403, so this is UX only — not the security boundary).
       return canConfigureSources() ? <OnboardingScreen route={route} /> : <Redirect to="/overview" />;
+    case "policy":
+      return canManagePolicies() ? <PolicyScreen route={route} /> : <Redirect to="/overview" />;
+    case "references":
+      return <ReferencesScreen route={route} />;
     case "pipeline":
       return canConfigureSources() ? <PipelineQuarantineScreen route={route} /> : <Redirect to="/overview" />;
+    case "publications":
+      return canManageDelivery() ? <PublicationsScreen route={route} /> : <Redirect to="/overview" message="Публикации доступны отдельной human identity с ролью управления доставкой." />;
     default:
       return <div className="dp-empty">Страница не найдена: {route.path}</div>;
   }

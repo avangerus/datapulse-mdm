@@ -1,0 +1,44 @@
+{
+  "apiVersion": "datapulse.io/v2",
+  "domain": "reference",
+  "entityType": "classifier",
+  "version": 1,
+  "attributes": [
+    { "name": "code", "type": "text", "required": true, "classification": "public", "searchable": true },
+    { "name": "label", "type": "text", "required": true, "classification": "public" },
+    {
+      "name": "parent",
+      "type": "link",
+      "required": false,
+      "classification": "public",
+      "linkTarget": "classifier",
+      "linkRole": "parent"
+    }
+  ],
+  "matching": {
+    "blockingKeys": [],
+    "features": [],
+    "decision": { "autoMatchAt": 100, "reviewAt": 65, "conflictFeatures": [] },
+    "disabled": true
+  },
+  "survivorship": {
+    "code": { "id": "codePriority", "version": 1, "kind": "sourcePriority" },
+    "label": { "id": "labelPriority", "version": 1, "kind": "sourcePriority" }
+  },
+  "lifecycle": {
+    "initialState": "draft",
+    "states": ["draft", "active", "archived"],
+    "transitions": [
+      { "event": "activate", "from": "draft", "to": "active", "guards": ["actor:data_steward"], "approvalPolicy": "review" },
+      { "event": "archive", "from": "active", "to": "archived", "guards": ["actor:data_steward"], "approvalPolicy": "review" }
+    ]
+  },
+  "approvalPolicies": { "review": { "requiredRoles": ["data_steward"], "minApprovals": 1 } },
+  "presentation": {
+    "domainLabel": "Классификатор",
+    "singularLabel": "Элемент",
+    "pluralLabel": "Элементы",
+    "titleAttribute": "code",
+    "listAttributes": ["code", "label"]
+  }
+}

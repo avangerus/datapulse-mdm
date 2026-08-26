@@ -113,7 +113,7 @@ function ObjectReference(props: Readonly<{ entry: PipelineQuarantineEntry }>) {
       {route === undefined ? <b>{label}</b> : (
         <button className="dp-button secondary" type="button" onClick={() => navigate(route)}>{label}</button>
       )}
-      {reference?.context === undefined ? null : <small className="dp-caption" style={{ display: "block" }}>{reference.context}</small>}
+      {reference?.context === undefined ? null : <small className="dp-caption dp-block">{reference.context}</small>}
     </div>
   );
 }
@@ -286,13 +286,13 @@ export function PipelineQuarantineScreen(_props: PipelineQuarantineScreenProps) 
                         <tr key={`${entry.eventId}:${entry.consumer}`}>
                           <td>
                             <b>{eventLabel(entry.eventType)}</b>
-                            <small className="dp-source-chip" style={{ display: "block" }}>{aggregateLabel(entry.aggregateType)}</small>
+                            <small className="dp-source-chip dp-block">{aggregateLabel(entry.aggregateType)}</small>
                           </td>
                           <td><ObjectReference entry={entry} /></td>
                           <td><Badge tone="info">{consumerLabel(entry.consumer)}</Badge></td>
                           <td>
                             <Badge tone={failureTone(entry)}>{failureLabel(entry)}</Badge>
-                            <small className="dp-caption" style={{ display: "block", maxWidth: 300 }}>{diagnosticHint(entry)}</small>
+                            <small className="dp-caption dp-block dp-maxw-s">{diagnosticHint(entry)}</small>
                           </td>
                           <td>{entry.attempts}</td>
                           <td>{entry.redriveCount}</td>

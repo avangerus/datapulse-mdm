@@ -1,6 +1,7 @@
 package io.datapulse.application.worker;
 
 import io.datapulse.application.service.QualityBlockedException;
+import io.datapulse.application.service.ConnectorConfigurationException;
 import io.datapulse.controlplane.api.ModelFormatException;
 import io.datapulse.governance.api.JsonPatchException;
 import io.datapulse.governance.api.TransitionRejectedException;
@@ -69,11 +70,19 @@ public class PipelineFailureClassifier {
             return new Classification(FailureClass.INFRASTRUCTURE, "unclassified:none", false);
         }
         var seen = new IdentityHashMap<Throwable, Boolean>();
+        // A ConnectorConfigurationException is used for BOTH genuine configuration errors (EVENT)
+        // and wrapped transport failures (INFRASTRUCTURE). The cause decides, not the wrapper
+        // (audit A3 remediation): we remember the wrapper, keep walking the chain, and only fall
+        // back to EVENT if the chain contains no infrastructure marker.
+        Throwable connectorConfiguration = null;
         for (var cause = failure; cause != null && seen.put(cause, Boolean.TRUE) == null; cause = cause.getCause()) {
             // Pool saturation keeps its own dedicated type in the persistence layer and is
             // deliberately not folded into PersistenceException.isUnavailable().
             if (cause instanceof PoolExhaustedException) {
                 return decided(FailureClass.INFRASTRUCTURE, "pool-exhausted");
+            }
+            if (cause instanceof PublicationNotConfiguredException) {
+                return decided(FailureClass.INFRASTRUCTURE, "publication-not-configured");
             }
             if (cause instanceof PersistenceException persistence) {
                 // Reuse the already-reviewed availability taxonomy rather than restating it.
@@ -93,6 +102,13 @@ public class PipelineFailureClassifier {
             if (cause instanceof IOException) {
                 return decided(FailureClass.INFRASTRUCTURE, cause.getClass().getSimpleName());
             }
+            if (cause instanceof ConnectorConfigurationException wrapper && connectorConfiguration == null) {
+                connectorConfiguration = wrapper;
+                continue;
+            }
+        }
+        if (connectorConfiguration != null) {
+            return decided(FailureClass.EVENT, "connector-configuration");
         }
         return new Classification(
                 FailureClass.INFRASTRUCTURE, "unclassified:" + failure.getClass().getSimpleName(), false);

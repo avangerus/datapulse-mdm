@@ -3,6 +3,7 @@ package io.datapulse.sourcedata;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.datapulse.controlplane.api.EntityModel;
@@ -144,5 +145,94 @@ final class NormalizationPipelineTest {
         var changed = NormalizationPipeline.normalize(supplierModel(), mutated);
 
         assertNotEquals(baseline.checksum(), changed.checksum());
+    }
+
+    static EntityModel taggedNumberModel() {
+        var definition = new HashMap<String, Object>();
+        definition.put("apiVersion", "datapulse.io/v2");
+        definition.put("domain", "procurement");
+        definition.put("entityType", "supplier-v2");
+        definition.put("version", 1);
+        definition.put("attributes", List.of(
+                Map.of("name", "legalName", "type", "text", "required", true, "classification", "internal",
+                        "semanticTags", List.of("legal-name")),
+                Map.of("name", "taxId", "type", "text", "required", true, "classification", "confidential",
+                        "semanticTags", List.of("inn")),
+                Map.of("name", "headcount", "type", "number", "required", false, "classification", "internal")
+        ));
+        definition.put("matching", Map.of(
+                "blockingKeys", List.of(List.of("taxId")),
+                "features", List.of(),
+                "decision", Map.of("autoMatchAt", 100, "reviewAt", 65, "conflictFeatures", List.of())
+        ));
+        definition.put("survivorship", Map.of(
+                "legalName", Map.of("id", "legalNamePriority", "version", 1, "kind", "sourcePriority"),
+                "taxId", Map.of("id", "taxIdPriority", "version", 1, "kind", "sourcePriority")
+        ));
+        definition.put("lifecycle", Map.of(
+                "initialState", "draft",
+                "states", List.of("draft", "review"),
+                "transitions", List.of(transition("submit", "draft", "review"))
+        ));
+        return EntityModel.parse(definition);
+    }
+
+    @Test
+    void semanticTagsDriveNormalizers() {
+        var payload = new LinkedHashMap<String, Object>();
+        payload.put("legalName", "  ООО «Альфа-Трейд»  ");
+        payload.put("taxId", " 77 07 083893 ");
+        var record = NormalizationPipeline.normalize(taggedNumberModel(), payload);
+        assertEquals("альфа трейд", record.normalizedPayload().get("legalName"));
+        assertEquals("7707083893", record.normalizedPayload().get("taxId"));
+    }
+
+    @Test
+    void numberValuesBecomeCanonicalDecimalStrings() {
+        var payload = new LinkedHashMap<String, Object>();
+        payload.put("legalName", "ООО Альфа");
+        payload.put("taxId", "7707083893");
+        payload.put("headcount", 1.10);
+        var record = NormalizationPipeline.normalize(taggedNumberModel(), payload);
+        assertEquals("1.1", record.normalizedPayload().get("headcount"));
+
+        var exponent = new LinkedHashMap<String, Object>();
+        exponent.put("legalName", "ООО Альфа");
+        exponent.put("taxId", "7707083893");
+        exponent.put("headcount", 1e2);
+        var exponentRecord = NormalizationPipeline.normalize(taggedNumberModel(), exponent);
+        assertEquals("100", exponentRecord.normalizedPayload().get("headcount"));
+
+        var big = new LinkedHashMap<String, Object>();
+        big.put("legalName", "ООО Альфа");
+        big.put("taxId", "7707083893");
+        big.put("headcount", "0.1000");
+        var bigRecord = NormalizationPipeline.normalize(taggedNumberModel(), big);
+        assertEquals("0.1", bigRecord.normalizedPayload().get("headcount"));
+    }
+
+    @Test
+    void canonicalNumberChecksumIsStableAcrossRepresentations() {
+        var a = new LinkedHashMap<String, Object>();
+        a.put("legalName", "ООО Альфа");
+        a.put("taxId", "7707083893");
+        a.put("headcount", 1.10);
+        var b = new LinkedHashMap<String, Object>();
+        b.put("legalName", "ООО Альфа");
+        b.put("taxId", "7707083893");
+        b.put("headcount", "1.1");
+        assertEquals(
+                NormalizationPipeline.normalize(taggedNumberModel(), a).checksum(),
+                NormalizationPipeline.normalize(taggedNumberModel(), b).checksum());
+    }
+
+    @Test
+    void nonNumericValueForNumberAttributeFailsLoud() {
+        var payload = new LinkedHashMap<String, Object>();
+        payload.put("legalName", "ООО Альфа");
+        payload.put("taxId", "7707083893");
+        payload.put("headcount", "не число");
+        assertThrows(IllegalArgumentException.class,
+                () -> NormalizationPipeline.normalize(taggedNumberModel(), payload));
     }
 }

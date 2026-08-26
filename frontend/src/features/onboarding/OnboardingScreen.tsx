@@ -6,6 +6,10 @@ import { mutationContextWithKey, readContext } from "../../platform/session";
 import type {
   AcceptedCommand,
   ConnectionType,
+  ConnectorAbsencePage,
+  ConnectorPreview,
+  ConnectorPreviewRow,
+  ConnectorRunPage,
   IngestionBatch,
   MappingRow,
   ModelDefinition,
@@ -34,7 +38,19 @@ export type OnboardingScreenProps = Readonly<{ route: Route }>;
 const CONNECTION_LABELS: Record<ConnectionType, string> = {
   "csv-file": "CSV / файл",
   "rest-api": "REST API",
+  "jdbc-pull": "База данных (JDBC: PostgreSQL / MS SQL)",
+  "file-sftp": "SFTP / файл",
+  "file-s3": "S3 / объектное хранилище",
+  "file-smb": "SMB / сетевая папка",
 };
+
+const FILE_FORMATS = [
+  { value: "csv", label: "CSV" },
+  { value: "tsv", label: "TSV" },
+  { value: "xlsx", label: "Excel (XLSX)" },
+  { value: "json", label: "JSON (массив объектов)" },
+  { value: "ndjson", label: "NDJSON (JSON по строкам)" },
+] as const;
 
 type Step = 1 | 2 | 3 | 4 | 5;
 
@@ -43,6 +59,7 @@ type Step = 1 | 2 | 3 | 4 | 5;
 // mapping/batch.
 type OpKeys = Readonly<{
   source: string;
+  transport: string;
   object: string;
   mapping: string;
   activate: string;
@@ -52,6 +69,7 @@ type OpKeys = Readonly<{
 function freshKeys(): OpKeys {
   return {
     source: crypto.randomUUID(),
+    transport: crypto.randomUUID(),
     object: crypto.randomUUID(),
     mapping: crypto.randomUUID(),
     activate: crypto.randomUUID(),
@@ -68,7 +86,7 @@ function loadOrCreateKeys(): OpKeys {
     const raw = window.sessionStorage.getItem(KEYS_STORAGE);
     if (raw !== null) {
       const parsed = JSON.parse(raw) as Partial<OpKeys>;
-      const ids = ["source", "object", "mapping", "activate", "load"] as const;
+      const ids = ["source", "transport", "object", "mapping", "activate", "load"] as const;
       if (ids.every((id) => typeof parsed[id] === "string")) return parsed as OpKeys;
     }
   } catch {
@@ -82,6 +100,12 @@ function clearKeys(): void {
   window.sessionStorage.removeItem(KEYS_STORAGE);
 }
 
+function rotateKeys(): OpKeys {
+  const keys = freshKeys();
+  window.sessionStorage.setItem(KEYS_STORAGE, JSON.stringify(keys));
+  return keys;
+}
+
 type WizardState = {
   keys: OpKeys;
   reason: string;
@@ -91,6 +115,32 @@ type WizardState = {
   parsed?: ParsedCsv;
   columnDrafts: SourceColumnDraft[];
   objectName: string;
+  jdbcUrl: string;
+  jdbcUsername: string;
+  jdbcSecretRef: string;
+  jdbcQuery: string;
+  scheduleSeconds: string;
+  freshnessExpectedSeconds: string;
+  sftpHost: string;
+  sftpPort: string;
+  sftpRemotePath: string;
+  smbHost: string;
+  smbPort: string;
+  smbShare: string;
+  smbRemotePath: string;
+  delimiter: string;
+  hasHeader: boolean;
+  format: string;
+  s3Endpoint: string;
+  s3Region: string;
+  s3Bucket: string;
+  s3ObjectKey: string;
+  s3AccessKey: string;
+  s3SecretRef: string;
+  restUrl: string;
+  restSecretRef: string;
+  restArrayPath: string;
+  restNextPagePath: string;
   sourceCode: string;
   sourceSystemId: string;
   sourceObjectId: string;
@@ -101,6 +151,7 @@ type WizardState = {
   batchId: string;
   submittedCount: number;
   rejectedCount: number;
+  connectorRunQueued: boolean;
 };
 
 const EMPTY: WizardState = {
@@ -111,6 +162,32 @@ const EMPTY: WizardState = {
   connectionType: "csv-file",
   columnDrafts: [],
   objectName: "",
+  jdbcUrl: "",
+  jdbcUsername: "",
+  jdbcSecretRef: "",
+  jdbcQuery: "",
+  scheduleSeconds: "3600",
+  freshnessExpectedSeconds: "7200",
+  sftpHost: "",
+  sftpPort: "22",
+  sftpRemotePath: "",
+  smbHost: "",
+  smbPort: "445",
+  smbShare: "",
+  smbRemotePath: "",
+  delimiter: ",",
+  hasHeader: true,
+  format: "csv",
+  s3Endpoint: "",
+  s3Region: "us-east-1",
+  s3Bucket: "",
+  s3ObjectKey: "",
+  s3AccessKey: "",
+  s3SecretRef: "",
+  restUrl: "",
+  restSecretRef: "",
+  restArrayPath: "",
+  restNextPagePath: "",
   sourceCode: "",
   sourceSystemId: "",
   sourceObjectId: "",
@@ -121,6 +198,7 @@ const EMPTY: WizardState = {
   batchId: "",
   submittedCount: 0,
   rejectedCount: 0,
+  connectorRunQueued: false,
 };
 
 type View = Readonly<{ kind: "list" } | { kind: "wizard" } | { kind: "detail"; id: string; name: string }>;
@@ -179,7 +257,7 @@ function SourcesList(props: Readonly<{ onOpen: (id: string, name: string) => voi
                     <tr key={item.id} className="clickable" onClick={() => props.onOpen(item.id, item.name)}>
                       <td>
                         <b>{item.name}</b>
-                        <small className="dp-source-chip" style={{ display: "block" }}>код {item.code}</small>
+                        <small className="dp-source-chip dp-block">код {item.code}</small>
                       </td>
                       <td>{CONNECTION_LABELS[item.connectionType] ?? item.connectionType}</td>
                       <td>
@@ -201,15 +279,53 @@ function SourcesList(props: Readonly<{ onOpen: (id: string, name: string) => voi
 }
 
 function SourceDetail(props: Readonly<{ id: string; name: string; onBack: () => void }>) {
+  const [activeObjectId, setActiveObjectId] = useState("");
+  const [error, setError] = useState("");
   const objects = useApiQuery(
     () => invoke<SourceObjectPage>("listSourceObjects", readContext(), { params: { sourceSystemId: props.id } }),
     [props.id],
   );
+  const runsQuery = useApiQuery(
+    () => activeObjectId === ""
+      ? Promise.resolve<ConnectorRunPage>({ items: [] })
+      : invoke<ConnectorRunPage>("listConnectorRuns", readContext(), { params: { sourceSystemId: props.id, sourceObjectId: activeObjectId } }),
+    [activeObjectId, props.id],
+  );
+  const absencesQuery = useApiQuery(
+    () => activeObjectId === ""
+      ? Promise.resolve<ConnectorAbsencePage>({ items: [] })
+      : invoke<ConnectorAbsencePage>("listConnectorAbsences", readContext(), { params: { sourceSystemId: props.id, sourceObjectId: activeObjectId } }),
+    [activeObjectId, props.id],
+  );
+  async function runNow(objectId: string) {
+    setError("");
+    try {
+      await invoke<AcceptedCommand>("enqueueConnectorRun", mutationContextWithKey(crypto.randomUUID()), {
+        params: { sourceSystemId: props.id, sourceObjectId: objectId },
+        body: { reason: "ручной запуск из консоли источников" },
+      });
+      setActiveObjectId(objectId);
+      runsQuery.reload();
+      let attempts = 0;
+      const refresh = () => {
+        attempts += 1;
+        if (attempts > 24) return;
+        window.setTimeout(() => {
+          runsQuery.reload();
+          refresh();
+        }, 1500);
+      };
+      refresh();
+    } catch (exception) {
+      setError(messageOf(exception));
+    }
+  }
   return (
     <div>
-      <div className="dp-actions" style={{ marginTop: 0, marginBottom: 12 }}>
+      <div className="dp-actions dp-mt-0 dp-mb-s">
         <button className="dp-button secondary" type="button" onClick={props.onBack}>← К источникам</button>
       </div>
+      {error === "" ? null : <div className="dp-error">{error}</div>}
       <Panel title={`Источник: ${props.name}`}>
         <p className="dp-caption">Объекты источника (например, файлы или ресурсы) и обнаруженные в них колонки.</p>
         <QueryView state={objects.state}>
@@ -219,13 +335,18 @@ function SourceDetail(props: Readonly<{ id: string; name: string; onBack: () => 
             ) : (
               <div className="dp-table-scroll">
                 <table className="dp-table">
-                  <thead><tr><th>Объект</th><th>Колонки</th><th>Создан</th></tr></thead>
+                  <thead><tr><th>Объект</th><th>Колонки</th><th>Создан</th><th>Действия</th></tr></thead>
                   <tbody>
                     {page.items.map((object) => (
                       <tr key={object.id}>
                         <td>{object.name}</td>
                         <td>{object.columns.map((column) => column.name).join(", ")}</td>
                         <td>{new Date(object.createdAt).toLocaleString("ru-RU")}</td>
+                        <td>
+                          <button className="dp-button secondary" type="button" onClick={() => void runNow(object.id)}>
+                            Запустить загрузку
+                          </button>
+                        </td>
                       </tr>
                     ))}
                   </tbody>
@@ -235,6 +356,56 @@ function SourceDetail(props: Readonly<{ id: string; name: string; onBack: () => 
           }
         </QueryView>
       </Panel>
+      {activeObjectId === "" ? null : (
+        <Panel title="История прогонов коннектора">
+          <QueryView state={runsQuery.state}>
+            {(runs) => runs.items.length === 0 ? (
+              <EmptyState title="Прогонов пока нет" message="Запустите загрузку — каждая попытка появится здесь с результатом." />
+            ) : (
+              <div className="dp-table-scroll">
+                <table className="dp-table">
+                  <thead><tr><th>Событие</th><th>Причина</th><th>Ошибка</th><th>Когда</th></tr></thead>
+                  <tbody>
+                    {runs.items.map((run) => (
+                      <tr key={run.id}>
+                        <td><Badge tone={run.eventType === "run.succeeded" ? "ok" : run.eventType === "run.failed" ? "danger" : "info"}>{run.eventType}</Badge></td>
+                        <td>{run.reason}</td>
+                        <td>{run.errorMessage ?? "—"}</td>
+                        <td>{new Date(run.occurredAt).toLocaleString("ru-RU")}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </QueryView>
+        </Panel>
+      )}
+      {activeObjectId === "" ? null : (
+        <Panel title="Отсутствия в полном срезе">
+          <p className="dp-caption">Запись, которая была в предыдущем срезе, но пропала из нового, отмечена issue. Система сама не удаляет мастер-данные: решение принимает стюард.</p>
+          <QueryView state={absencesQuery.state}>
+            {(absences) => absences.items.length === 0 ? (
+              <EmptyState title="Отсутствий нет" message="Все записи последнего среза совпадают с предыдущим." />
+            ) : (
+              <div className="dp-table-scroll">
+                <table className="dp-table">
+                  <thead><tr><th>Внешний ID</th><th>Статус</th><th>Когда</th></tr></thead>
+                  <tbody>
+                    {absences.items.map((absence) => (
+                      <tr key={absence.id}>
+                        <td>{absence.externalId}</td>
+                        <td><Badge tone="danger">{absence.status}</Badge></td>
+                        <td>{new Date(absence.createdAt).toLocaleString("ru-RU")}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </QueryView>
+        </Panel>
+      )}
     </div>
   );
 }
@@ -271,7 +442,12 @@ function Wizard(props: Readonly<{ onExit: () => void }>) {
       setBusy(false);
       setStep(2);
     } catch (exception) {
-      fail(messageOf(exception));
+      if (isIdempotencyConflict(exception)) {
+        patch({ keys: rotateKeys() });
+        fail("Этот шаг уже выполнялся с другими полями (например, после перезагрузки страницы). Источник мог быть создан — проверьте список источников; если создаёте заново, нажмите «Далее» ещё раз.");
+      } else {
+        fail(messageOf(exception));
+      }
     }
   }
 
@@ -314,16 +490,144 @@ function Wizard(props: Readonly<{ onExit: () => void }>) {
     }
   }
 
+  // JDBC pull: persist the transport passport (URL, username, secret reference and read-only query)
+  // through the real API, then continue to the target type and mapping steps. The password itself is
+  // never sent to the API — only the secret reference is stored.
+  async function submitTransport() {
+    setError("");
+    if (state.columnDrafts.length === 0) return fail("Добавьте хотя бы одну колонку объекта источника");
+    let transportConfig: Record<string, unknown>;
+    if (state.connectionType === "file-sftp") {
+      if (state.sftpHost.trim() === "" || state.jdbcUsername.trim() === "" || state.jdbcSecretRef.trim() === "" || state.sftpRemotePath.trim() === "") {
+        return fail("Заполните хост, пользователя, ссылку на секрет и путь к файлу");
+      }
+      transportConfig = {
+        host: state.sftpHost.trim(),
+        port: Number(state.sftpPort),
+        username: state.jdbcUsername.trim(),
+        secretRef: state.jdbcSecretRef.trim(),
+        remotePath: state.sftpRemotePath.trim(),
+        format: state.format,
+        ...(["csv", "tsv"].includes(state.format) ? { delimiter: state.format === "tsv" ? "\t" : state.delimiter || ",", hasHeader: state.hasHeader } : {}),
+      };
+    } else if (state.connectionType === "file-s3") {
+      if (state.s3Endpoint.trim() === "" || state.s3Bucket.trim() === "" || state.s3ObjectKey.trim() === ""
+          || state.s3AccessKey.trim() === "" || state.s3SecretRef.trim() === "") {
+        return fail("Заполните endpoint, бакет, путь к объекту, ключ доступа и ссылку на секрет");
+      }
+      transportConfig = {
+        endpoint: state.s3Endpoint.trim(),
+        region: state.s3Region.trim() || "us-east-1",
+        bucket: state.s3Bucket.trim(),
+        objectKey: state.s3ObjectKey.trim(),
+        accessKey: state.s3AccessKey.trim(),
+        secretRef: state.s3SecretRef.trim(),
+        format: state.format,
+        ...(["csv", "tsv"].includes(state.format) ? { delimiter: state.format === "tsv" ? "\t" : state.delimiter || ",", hasHeader: state.hasHeader } : {}),
+      };
+    } else if (state.connectionType === "file-smb") {
+      if (state.smbHost.trim() === "" || state.smbShare.trim() === "" || state.smbRemotePath.trim() === ""
+          || state.jdbcUsername.trim() === "" || state.jdbcSecretRef.trim() === "") {
+        return fail("Заполните хост, общий ресурс, путь к файлу, пользователя и ссылку на секрет");
+      }
+      transportConfig = {
+        host: state.smbHost.trim(),
+        port: Number(state.smbPort),
+        share: state.smbShare.trim(),
+        remotePath: state.smbRemotePath.trim(),
+        username: state.jdbcUsername.trim(),
+        secretRef: state.jdbcSecretRef.trim(),
+        format: state.format,
+        ...(["csv", "tsv"].includes(state.format) ? { delimiter: state.format === "tsv" ? "\t" : state.delimiter || ",", hasHeader: state.hasHeader } : {}),
+      };
+    } else if (state.connectionType === "rest-api") {
+      if (state.restUrl.trim() === "" || state.restSecretRef.trim() === "") {
+        return fail("Заполните URL и ссылку на секрет");
+      }
+      transportConfig = {
+        url: state.restUrl.trim(),
+        secretRef: state.restSecretRef.trim(),
+        ...(state.restArrayPath.trim() === "" ? {} : { arrayPath: state.restArrayPath.trim() }),
+        ...(state.restNextPagePath.trim() === "" ? {} : { nextPagePath: state.restNextPagePath.trim() }),
+      };
+    } else {
+      if (state.jdbcUrl.trim() === "" || state.jdbcUsername.trim() === "" || state.jdbcSecretRef.trim() === "" || state.jdbcQuery.trim() === "") {
+        return fail("Заполните адрес, пользователя, ссылку на секрет и SQL-запрос");
+      }
+      if (state.jdbcQuery.includes(";")) return fail("Разрешён только один read-only SELECT-запрос");
+      transportConfig = {
+        jdbcUrl: state.jdbcUrl.trim(),
+        username: state.jdbcUsername.trim(),
+        secretRef: state.jdbcSecretRef.trim(),
+        query: state.jdbcQuery.trim(),
+      };
+    }
+    setBusy(true);
+    try {
+      await invoke<AcceptedCommand>("saveSourceTransport", mutationContextWithKey(state.keys.transport), {
+        params: { sourceSystemId: state.sourceSystemId },
+        body: {
+          transportConfig,
+          scheduleSeconds: Number(state.scheduleSeconds),
+          freshnessExpectedSeconds: Number(state.freshnessExpectedSeconds),
+          reason: state.reason,
+        },
+      });
+      const created = await invoke<AcceptedCommand>("createSourceObject", mutationContextWithKey(state.keys.object), {
+        params: { sourceSystemId: state.sourceSystemId },
+        body: {
+          name: state.objectName || (state.connectionType === "file-s3"
+            ? state.s3ObjectKey.trim().split("/").pop() ?? "S3 объект"
+            : state.connectionType === "file-smb"
+              ? state.smbRemotePath.trim().split("/").pop() ?? "SMB файл"
+              : state.connectionType === "rest-api"
+                ? new URL(state.restUrl.trim()).pathname.split("/").filter(Boolean).pop() ?? "REST объект"
+              : state.jdbcQuery.trim().replace(/\s+/gu, " ").slice(0, 80)),
+          columns: state.columnDrafts.map((column) => ({ name: column.name, type: column.type })),
+          reason: state.reason,
+        },
+      });
+      patch({ sourceObjectId: created.commandId });
+      setBusy(false);
+      setStep(3);
+    } catch (exception) {
+      fail(messageOf(exception));
+    }
+  }
+
   async function chooseTarget(modelId: string) {
     patch({ targetType: modelId });
     if (modelId === "") return;
     try {
       const model = await invoke<ModelDefinition>("getModel", readContext(), { params: { modelId } });
       const attributes = modelAttributes(model.definition);
-      const rows: MappingRow[] = state.columnDrafts.map((column) => {
+      let rows: MappingRow[];
+      if (state.connectionType !== "csv-file" && state.sourceObjectId !== "") {
+        const suggestionPage = await invoke<{
+          items: readonly { sourceColumn: string; targetAttribute: string; transform: string; confidence: number }[];
+        }>("suggestMapping", readContext(), {
+          query: { sourceObjectId: state.sourceObjectId, targetEntityType: modelId },
+        });
+        const byColumn = new Map((suggestionPage.items ?? []).map((item) => [item.sourceColumn, item]));
+        rows = state.columnDrafts.map((column) => {
+          const suggestion = byColumn.get(column.name);
+          const target = suggestion?.targetAttribute ?? "";
+          if (target === "__externalId__" || attributes.some((attribute) => attribute.name === target)) {
+            return {
+              sourceColumn: column.name,
+              targetAttribute: target,
+              transform: suggestion?.transform ?? "none",
+              ignore: false,
+            };
+          }
+          return { sourceColumn: column.name, targetAttribute: "", transform: "none", ignore: false };
+        });
+      } else {
+        rows = state.columnDrafts.map((column) => {
         const match = attributes.find((attribute) => attribute.name.toLowerCase() === column.name.toLowerCase());
         return { sourceColumn: column.name, targetAttribute: match?.name ?? "", transform: "none", ignore: false };
-      });
+        });
+      }
       patch({ attributes, rows });
     } catch (exception) {
       fail(messageOf(exception));
@@ -360,7 +664,22 @@ function Wizard(props: Readonly<{ onExit: () => void }>) {
   // half-open batch. Idempotent on one key: a reload/retry replays to the same closed batch.
   async function runLoad() {
     setError("");
-    if (state.parsed === undefined) return;
+    if (state.parsed === undefined) {
+      if (state.connectionType === "csv-file") return;
+      setBusy(true);
+      try {
+        await invoke<AcceptedCommand>("enqueueConnectorRun", mutationContextWithKey(state.keys.load), {
+          params: { sourceSystemId: state.sourceSystemId, sourceObjectId: state.sourceObjectId },
+          body: { reason: state.reason },
+        });
+        patch({ connectorRunQueued: true });
+        clearKeys();
+        setBusy(false);
+      } catch (exception) {
+        fail(messageOf(exception));
+      }
+      return;
+    }
     setBusy(true);
     const built = state.parsed.rows
       .map((row) => rowValues(state.parsed!.columns, row))
@@ -421,7 +740,11 @@ function Wizard(props: Readonly<{ onExit: () => void }>) {
             <Field label="Тип подключения *">
               <select value={state.connectionType} onChange={(event) => patch({ connectionType: event.target.value as ConnectionType })}>
                 <option value="csv-file">CSV / файл</option>
-                <option value="rest-api" disabled>REST API (появится позже)</option>
+                <option value="rest-api">REST API (JSON poll)</option>
+                <option value="jdbc-pull">База данных (JDBC: PostgreSQL / MS SQL)</option>
+                <option value="file-sftp">SFTP / файл</option>
+                <option value="file-s3">S3 / объектное хранилище</option>
+                <option value="file-smb">SMB / сетевая папка</option>
               </select>
             </Field>
           </div>
@@ -441,6 +764,47 @@ function Wizard(props: Readonly<{ onExit: () => void }>) {
       ) : null}
 
       {step === 2 ? (
+        state.connectionType === "file-sftp" ? (
+          <SftpTransportStep
+            state={state}
+            patch={patch}
+            busy={busy}
+            onBack={() => setStep(1)}
+            onSave={submitTransport}
+          />
+        ) : state.connectionType === "file-s3" ? (
+          <S3TransportStep
+            state={state}
+            patch={patch}
+            busy={busy}
+            onBack={() => setStep(1)}
+            onSave={submitTransport}
+          />
+        ) : state.connectionType === "file-smb" ? (
+          <SmbTransportStep
+            state={state}
+            patch={patch}
+            busy={busy}
+            onBack={() => setStep(1)}
+            onSave={submitTransport}
+          />
+        ) : state.connectionType === "rest-api" ? (
+          <RestTransportStep
+            state={state}
+            patch={patch}
+            busy={busy}
+            onBack={() => setStep(1)}
+            onSave={submitTransport}
+          />
+        ) : state.connectionType === "jdbc-pull" ? (
+          <JdbcTransportStep
+            state={state}
+            patch={patch}
+            busy={busy}
+            onBack={() => setStep(1)}
+            onSave={submitTransport}
+          />
+        ) : (
         <div>
           <Field label="CSV-файл *">
             <input type="file" accept=".csv,text/csv,text/plain" onChange={(event) => { const file = event.target.files?.[0]; if (file) void onFile(file); }} />
@@ -496,6 +860,7 @@ function Wizard(props: Readonly<{ onExit: () => void }>) {
             <button className="dp-button" type="button" disabled={busy || state.parsed === undefined} onClick={submitObject}>Далее</button>
           </div>
         </div>
+        )
       ) : null}
 
       {step === 3 ? (
@@ -522,9 +887,507 @@ function Wizard(props: Readonly<{ onExit: () => void }>) {
       ) : null}
 
       {step === 5 ? (
-        <LoadStep state={state} busy={busy} onRun={runLoad} />
+        <LoadStep state={state} busy={busy} onRun={runLoad} onDone={exit} />
       ) : null}
     </Panel>
+  );
+}
+
+function SftpTransportStep(props: Readonly<{
+  state: WizardState;
+  patch: (values: Partial<WizardState>) => void;
+  busy: boolean;
+  onBack: () => void;
+  onSave: () => void;
+}>) {
+  const { state, patch } = props;
+  const setDraft = (index: number, values: Partial<SourceColumnDraft>) => {
+    patch({ columnDrafts: state.columnDrafts.map((draft, i) => (i === index ? { ...draft, ...values } : draft)) });
+  };
+  const addDraft = () => {
+    patch({ columnDrafts: [...state.columnDrafts, { name: `column_${state.columnDrafts.length + 1}`, type: "string", samples: [] }] });
+  };
+  const removeDraft = (index: number) => {
+    patch({ columnDrafts: state.columnDrafts.filter((_, i) => i !== index) });
+  };
+  return (
+    <div>
+      <p className="dp-field-hint">
+        Укажите SFTP-источник и файл. Пароль никуда не отправляется: в системе хранится только ссылка на секрет.
+      </p>
+      <div className="dp-filters">
+        <Field label="Формат файла *">
+          <select value={state.format} onChange={(event) => patch({ format: event.target.value })}>
+            {FILE_FORMATS.map((format) => <option key={format.value} value={format.value}>{format.label}</option>)}
+          </select>
+        </Field>
+        <Field label="Хост *">
+          <input value={state.sftpHost} placeholder="sftp.example.local" onChange={(event) => patch({ sftpHost: event.target.value })} />
+        </Field>
+        <Field label="Порт *">
+          <input type="number" min={1} max={65535} value={state.sftpPort} onChange={(event) => patch({ sftpPort: event.target.value })} />
+        </Field>
+        <Field label="Пользователь *">
+          <input value={state.jdbcUsername} placeholder="readonly_user" onChange={(event) => patch({ jdbcUsername: event.target.value })} />
+        </Field>
+        <Field label="Ссылка на секрет *">
+          <input value={state.jdbcSecretRef} placeholder="SFTP_READONLY" onChange={(event) => patch({ jdbcSecretRef: event.target.value })} />
+          <span className="dp-field-hint">Значение берётся из DATAPULSE_CONNECTOR_SECRET_{"{REF}"} в окружении.</span>
+        </Field>
+        <Field label="Путь к файлу *">
+          <input value={state.sftpRemotePath} placeholder="/exports/counterparties.csv" onChange={(event) => patch({ sftpRemotePath: event.target.value })} />
+        </Field>
+        {["csv", "tsv"].includes(state.format) ? (
+          <>
+            <Field label="Разделитель *">
+              <input value={state.format === "tsv" ? "\t" : state.delimiter} maxLength={1} disabled={state.format === "tsv"}
+                onChange={(event) => patch({ delimiter: event.target.value })} />
+            </Field>
+            <Field label="Первая строка — заголовок">
+              <select value={state.hasHeader ? "yes" : "no"} onChange={(event) => patch({ hasHeader: event.target.value === "yes" })}>
+                <option value="yes">Да</option>
+                <option value="no">Нет</option>
+              </select>
+            </Field>
+          </>
+        ) : null}
+        <Field label="Интервал, секунд *">
+          <input type="number" min={1} value={state.scheduleSeconds} onChange={(event) => patch({ scheduleSeconds: event.target.value })} />
+        </Field>
+        <Field label="Ожидание свежести, секунд *">
+          <input type="number" min={1} value={state.freshnessExpectedSeconds} onChange={(event) => patch({ freshnessExpectedSeconds: event.target.value })} />
+        </Field>
+      </div>
+      <h3>Колонки объекта источника</h3>
+      <div className="dp-table-scroll">
+        <table className="dp-table">
+          <thead><tr><th>Имя колонки</th><th>Тип</th><th></th></tr></thead>
+          <tbody>
+            {state.columnDrafts.map((draft, index) => (
+              <tr key={index}>
+                <td><input value={draft.name} onChange={(event) => setDraft(index, { name: event.target.value })} /></td>
+                <td>
+                  <select value={draft.type} onChange={(event) => setDraft(index, { type: event.target.value as SourceColumnDraft["type"] })}>
+                    {["string", "number", "date", "boolean", "email", "phone"].map((type) => <option key={type} value={type}>{type}</option>)}
+                  </select>
+                </td>
+                <td><button className="dp-button secondary" type="button" onClick={() => removeDraft(index)}>Удалить</button></td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <div className="dp-actions">
+        <button className="dp-button secondary" type="button" onClick={addDraft}>Добавить колонку</button>
+      </div>
+      <div className="dp-actions">
+        <button className="dp-button secondary" type="button" onClick={props.onBack}>Назад</button>
+        <button className="dp-button" type="button" disabled={props.busy} onClick={props.onSave}>Сохранить и продолжить</button>
+      </div>
+    </div>
+  );
+}
+
+function SmbTransportStep(props: Readonly<{
+  state: WizardState;
+  patch: (values: Partial<WizardState>) => void;
+  busy: boolean;
+  onBack: () => void;
+  onSave: () => void;
+}>) {
+  const { state, patch } = props;
+  const setDraft = (index: number, values: Partial<SourceColumnDraft>) => {
+    patch({ columnDrafts: state.columnDrafts.map((draft, i) => (i === index ? { ...draft, ...values } : draft)) });
+  };
+  const addDraft = () => {
+    patch({ columnDrafts: [...state.columnDrafts, { name: `column_${state.columnDrafts.length + 1}`, type: "string", samples: [] }] });
+  };
+  const removeDraft = (index: number) => {
+    patch({ columnDrafts: state.columnDrafts.filter((_, i) => i !== index) });
+  };
+  return (
+    <div>
+      <p className="dp-field-hint">
+        Укажите SMB/CIFS сетевую папку и файл. Пароль никуда не отправляется: в системе хранится только ссылка на секрет.
+      </p>
+      <div className="dp-filters">
+        <Field label="Формат файла *">
+          <select value={state.format} onChange={(event) => patch({ format: event.target.value })}>
+            {FILE_FORMATS.map((format) => <option key={format.value} value={format.value}>{format.label}</option>)}
+          </select>
+        </Field>
+        <Field label="Хост *">
+          <input value={state.smbHost} placeholder="files.example.local" onChange={(event) => patch({ smbHost: event.target.value })} />
+        </Field>
+        <Field label="Порт *">
+          <input type="number" min={1} max={65535} value={state.smbPort} onChange={(event) => patch({ smbPort: event.target.value })} />
+        </Field>
+        <Field label="Общий ресурс (share) *">
+          <input value={state.smbShare} placeholder="share" onChange={(event) => patch({ smbShare: event.target.value })} />
+        </Field>
+        <Field label="Путь к файлу внутри share *">
+          <input value={state.smbRemotePath} placeholder="counterparties.csv" onChange={(event) => patch({ smbRemotePath: event.target.value })} />
+        </Field>
+        <Field label="Пользователь *">
+          <input value={state.jdbcUsername} placeholder="readonly_user" onChange={(event) => patch({ jdbcUsername: event.target.value })} />
+        </Field>
+        <Field label="Ссылка на секрет *">
+          <input value={state.jdbcSecretRef} placeholder="SMB_READONLY" onChange={(event) => patch({ jdbcSecretRef: event.target.value })} />
+          <span className="dp-field-hint">Значение берётся из DATAPULSE_CONNECTOR_SECRET_{"{REF}"} в окружении.</span>
+        </Field>
+        {["csv", "tsv"].includes(state.format) ? (
+          <>
+            <Field label="Разделитель *">
+              <input value={state.format === "tsv" ? "\t" : state.delimiter} maxLength={1} disabled={state.format === "tsv"}
+                onChange={(event) => patch({ delimiter: event.target.value })} />
+            </Field>
+            <Field label="Первая строка — заголовок">
+              <select value={state.hasHeader ? "yes" : "no"} onChange={(event) => patch({ hasHeader: event.target.value === "yes" })}>
+                <option value="yes">Да</option>
+                <option value="no">Нет</option>
+              </select>
+            </Field>
+          </>
+        ) : null}
+        <Field label="Интервал, секунд *">
+          <input type="number" min={1} value={state.scheduleSeconds} onChange={(event) => patch({ scheduleSeconds: event.target.value })} />
+        </Field>
+        <Field label="Ожидание свежести, секунд *">
+          <input type="number" min={1} value={state.freshnessExpectedSeconds} onChange={(event) => patch({ freshnessExpectedSeconds: event.target.value })} />
+        </Field>
+      </div>
+      <h3>Колонки объекта источника</h3>
+      <div className="dp-table-scroll">
+        <table className="dp-table">
+          <thead><tr><th>Имя колонки</th><th>Тип</th><th></th></tr></thead>
+          <tbody>
+            {state.columnDrafts.map((draft, index) => (
+              <tr key={index}>
+                <td><input value={draft.name} onChange={(event) => setDraft(index, { name: event.target.value })} /></td>
+                <td>
+                  <select value={draft.type} onChange={(event) => setDraft(index, { type: event.target.value as SourceColumnDraft["type"] })}>
+                    {["string", "number", "date", "boolean", "email", "phone"].map((type) => <option key={type} value={type}>{type}</option>)}
+                  </select>
+                </td>
+                <td><button className="dp-button secondary" type="button" onClick={() => removeDraft(index)}>Удалить</button></td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <div className="dp-actions">
+        <button className="dp-button secondary" type="button" onClick={addDraft}>Добавить колонку</button>
+      </div>
+      <div className="dp-actions">
+        <button className="dp-button secondary" type="button" onClick={props.onBack}>Назад</button>
+        <button className="dp-button" type="button" disabled={props.busy} onClick={props.onSave}>Сохранить и продолжить</button>
+      </div>
+    </div>
+  );
+}
+
+function S3TransportStep(props: Readonly<{
+  state: WizardState;
+  patch: (values: Partial<WizardState>) => void;
+  busy: boolean;
+  onBack: () => void;
+  onSave: () => void;
+}>) {
+  const { state, patch } = props;
+  const setDraft = (index: number, values: Partial<SourceColumnDraft>) => {
+    patch({ columnDrafts: state.columnDrafts.map((draft, i) => (i === index ? { ...draft, ...values } : draft)) });
+  };
+  const addDraft = () => {
+    patch({ columnDrafts: [...state.columnDrafts, { name: `column_${state.columnDrafts.length + 1}`, type: "string", samples: [] }] });
+  };
+  const removeDraft = (index: number) => {
+    patch({ columnDrafts: state.columnDrafts.filter((_, i) => i !== index) });
+  };
+  return (
+    <div>
+      <p className="dp-field-hint">
+        Укажите S3-совместимое хранилище (MinIO, AWS S3) и объект с файлом справочника.
+        Секрет никуда не отправляется: в системе хранится только ссылка на секрет.
+      </p>
+      <div className="dp-filters">
+        <Field label="Формат файла *">
+          <select value={state.format} onChange={(event) => patch({ format: event.target.value })}>
+            {FILE_FORMATS.map((format) => <option key={format.value} value={format.value}>{format.label}</option>)}
+          </select>
+        </Field>
+        <Field label="Endpoint *">
+          <input value={state.s3Endpoint} placeholder="http://source-s3:9000" onChange={(event) => patch({ s3Endpoint: event.target.value })} />
+        </Field>
+        <Field label="Регион">
+          <input value={state.s3Region} placeholder="us-east-1" onChange={(event) => patch({ s3Region: event.target.value })} />
+        </Field>
+        <Field label="Бакет *">
+          <input value={state.s3Bucket} placeholder="counterparties" onChange={(event) => patch({ s3Bucket: event.target.value })} />
+        </Field>
+        <Field label="Путь к объекту *">
+          <input value={state.s3ObjectKey} placeholder="exports/counterparties.csv" onChange={(event) => patch({ s3ObjectKey: event.target.value })} />
+        </Field>
+        <Field label="Ключ доступа *">
+          <input value={state.s3AccessKey} placeholder="datapulse" onChange={(event) => patch({ s3AccessKey: event.target.value })} />
+        </Field>
+        <Field label="Ссылка на секрет *">
+          <input value={state.s3SecretRef} placeholder="S3_SECRET" onChange={(event) => patch({ s3SecretRef: event.target.value })} />
+          <span className="dp-field-hint">Значение берётся из DATAPULSE_CONNECTOR_SECRET_{"{REF}"} в окружении.</span>
+        </Field>
+        {["csv", "tsv"].includes(state.format) ? (
+          <>
+            <Field label="Разделитель *">
+              <input value={state.format === "tsv" ? "\t" : state.delimiter} maxLength={1} disabled={state.format === "tsv"}
+                onChange={(event) => patch({ delimiter: event.target.value })} />
+            </Field>
+            <Field label="Первая строка — заголовок">
+              <select value={state.hasHeader ? "yes" : "no"} onChange={(event) => patch({ hasHeader: event.target.value === "yes" })}>
+                <option value="yes">Да</option>
+                <option value="no">Нет</option>
+              </select>
+            </Field>
+          </>
+        ) : null}
+        <Field label="Интервал, секунд *">
+          <input type="number" min={1} value={state.scheduleSeconds} onChange={(event) => patch({ scheduleSeconds: event.target.value })} />
+        </Field>
+        <Field label="Ожидание свежести, секунд *">
+          <input type="number" min={1} value={state.freshnessExpectedSeconds} onChange={(event) => patch({ freshnessExpectedSeconds: event.target.value })} />
+        </Field>
+      </div>
+      <h3>Колонки объекта источника</h3>
+      <div className="dp-table-scroll">
+        <table className="dp-table">
+          <thead><tr><th>Имя колонки</th><th>Тип</th><th></th></tr></thead>
+          <tbody>
+            {state.columnDrafts.map((draft, index) => (
+              <tr key={index}>
+                <td><input value={draft.name} onChange={(event) => setDraft(index, { name: event.target.value })} /></td>
+                <td>
+                  <select value={draft.type} onChange={(event) => setDraft(index, { type: event.target.value as SourceColumnDraft["type"] })}>
+                    {["string", "number", "date", "boolean", "email", "phone"].map((type) => <option key={type} value={type}>{type}</option>)}
+                  </select>
+                </td>
+                <td><button className="dp-button secondary" type="button" onClick={() => removeDraft(index)}>Удалить</button></td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <div className="dp-actions">
+        <button className="dp-button secondary" type="button" onClick={addDraft}>Добавить колонку</button>
+      </div>
+      <div className="dp-actions">
+        <button className="dp-button secondary" type="button" onClick={props.onBack}>Назад</button>
+        <button className="dp-button" type="button" disabled={props.busy} onClick={props.onSave}>Сохранить и продолжить</button>
+      </div>
+    </div>
+  );
+}
+
+function JdbcTransportStep(props: Readonly<{
+  state: WizardState;
+  patch: (values: Partial<WizardState>) => void;
+  busy: boolean;
+  onBack: () => void;
+  onSave: () => void;
+}>) {
+  const { state, patch } = props;
+  const [discovering, setDiscovering] = useState(false);
+  const [discoverError, setDiscoverError] = useState("");
+  const setDraft = (index: number, values: Partial<SourceColumnDraft>) => {
+    patch({
+      columnDrafts: state.columnDrafts.map((draft, i) => (i === index ? { ...draft, ...values } : draft)),
+    });
+  };
+  const addDraft = () => {
+    patch({ columnDrafts: [...state.columnDrafts, { name: `column_${state.columnDrafts.length + 1}`, type: "string", samples: [] }] });
+  };
+  const removeDraft = (index: number) => {
+    patch({ columnDrafts: state.columnDrafts.filter((_, i) => i !== index) });
+  };
+  async function discoverColumns() {
+    if (state.sourceSystemId === "") return;
+    if (state.jdbcUrl.trim() === "" || state.jdbcUsername.trim() === ""
+        || state.jdbcSecretRef.trim() === "" || state.jdbcQuery.trim() === "") {
+      setDiscoverError("Заполните JDBC URL, пользователя, ссылку на секрет и SQL-запрос перед обнаружением.");
+      return;
+    }
+    setDiscoverError("");
+    setDiscovering(true);
+    try {
+      const result = await invoke<{ items: readonly { name: string; jdbcType: string }[] }>(
+        "discoverSourceObjectColumnsWithConfig",
+        mutationContextWithKey(crypto.randomUUID()),
+        {
+          params: { sourceSystemId: state.sourceSystemId },
+          body: {
+            transportConfig: {
+              jdbcUrl: state.jdbcUrl.trim(),
+              username: state.jdbcUsername.trim(),
+              secretRef: state.jdbcSecretRef.trim(),
+              query: state.jdbcQuery.trim(),
+            },
+            reason: "предварительное обнаружение колонок в мастере",
+          },
+        },
+      );
+      patch({
+        columnDrafts: (result.items ?? []).map((column) => ({
+          name: column.name,
+          type: column.jdbcType.toLowerCase().includes("int")
+            || column.jdbcType.toLowerCase().includes("num")
+            || column.jdbcType.toLowerCase().includes("dec")
+            || column.jdbcType.toLowerCase().includes("float")
+            ? "number"
+            : column.jdbcType.toLowerCase().includes("bool") ? "boolean"
+            : column.jdbcType.toLowerCase().includes("date") || column.jdbcType.toLowerCase().includes("time") ? "date"
+            : "string",
+          samples: [],
+        })),
+        objectName: state.objectName || "Источник JDBC",
+      });
+    } catch (exception) {
+      setDiscoverError(messageOf(exception));
+    } finally {
+      setDiscovering(false);
+    }
+  }
+  return (
+    <div>
+      <p className="dp-field-hint">
+        Укажите read-only подключение к PostgreSQL или MS SQL Server и SQL-запрос, который вернёт колонки источника.
+        Пароль никуда не отправляется: в системе хранится только ссылка на секрет.
+      </p>
+      <div className="dp-filters">
+        <Field label="JDBC URL *">
+          <input value={state.jdbcUrl} placeholder="jdbc:postgresql://db:5432/source или jdbc:sqlserver://db:1433;databaseName=source" onChange={(event) => patch({ jdbcUrl: event.target.value })} />
+        </Field>
+        <Field label="Пользователь *">
+          <input value={state.jdbcUsername} placeholder="readonly_user" onChange={(event) => patch({ jdbcUsername: event.target.value })} />
+        </Field>
+        <Field label="Ссылка на секрет *">
+          <input value={state.jdbcSecretRef} placeholder="ERP_READONLY" onChange={(event) => patch({ jdbcSecretRef: event.target.value })} />
+          <span className="dp-field-hint">Значение берётся из DATAPULSE_CONNECTOR_SECRET_{"{REF}"} в окружении.</span>
+        </Field>
+        <Field label="SQL-запрос *">
+          <textarea value={state.jdbcQuery} rows={3} placeholder="SELECT id, name, inn FROM counterparties" onChange={(event) => patch({ jdbcQuery: event.target.value })} />
+        </Field>
+        <Field label="Интервал, секунд *">
+          <input type="number" min={1} value={state.scheduleSeconds} onChange={(event) => patch({ scheduleSeconds: event.target.value })} />
+        </Field>
+        <Field label="Ожидание свежести, секунд *">
+          <input type="number" min={1} value={state.freshnessExpectedSeconds} onChange={(event) => patch({ freshnessExpectedSeconds: event.target.value })} />
+        </Field>
+      </div>
+      {discoverError === "" ? null : <div className="dp-error">{discoverError}</div>}
+      <div className="dp-actions">
+        <button className="dp-button secondary" type="button" disabled={discovering || state.sourceSystemId === ""} onClick={() => void discoverColumns()}>
+          {discovering ? "Обнаружение…" : "Обнаружить колонки из источника"}
+        </button>
+      </div>
+      <h3>Колонки объекта источника</h3>
+      <div className="dp-table-scroll">
+        <table className="dp-table">
+          <thead><tr><th>Имя колонки</th><th>Тип</th><th></th></tr></thead>
+          <tbody>
+            {state.columnDrafts.map((draft, index) => (
+              <tr key={index}>
+                <td><input value={draft.name} onChange={(event) => setDraft(index, { name: event.target.value })} /></td>
+                <td>
+                  <select value={draft.type} onChange={(event) => setDraft(index, { type: event.target.value as SourceColumnDraft["type"] })}>
+                    {["string", "number", "date", "boolean", "email", "phone"].map((type) => <option key={type} value={type}>{type}</option>)}
+                  </select>
+                </td>
+                <td><button className="dp-button secondary" type="button" onClick={() => removeDraft(index)}>Удалить</button></td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <div className="dp-actions">
+        <button className="dp-button secondary" type="button" onClick={addDraft}>Добавить колонку</button>
+      </div>
+      <div className="dp-actions">
+        <button className="dp-button secondary" type="button" onClick={props.onBack}>Назад</button>
+        <button className="dp-button" type="button" disabled={props.busy} onClick={props.onSave}>Сохранить и продолжить</button>
+      </div>
+    </div>
+  );
+}
+
+function RestTransportStep(props: Readonly<{
+  state: WizardState;
+  patch: (values: Partial<WizardState>) => void;
+  busy: boolean;
+  onBack: () => void;
+  onSave: () => void;
+}>) {
+  const { state, patch } = props;
+  const setDraft = (index: number, values: Partial<SourceColumnDraft>) => {
+    patch({ columnDrafts: state.columnDrafts.map((draft, i) => (i === index ? { ...draft, ...values } : draft)) });
+  };
+  const addDraft = () => {
+    patch({ columnDrafts: [...state.columnDrafts, { name: `column_${state.columnDrafts.length + 1}`, type: "string", samples: [] }] });
+  };
+  const removeDraft = (index: number) => {
+    patch({ columnDrafts: state.columnDrafts.filter((_, i) => i !== index) });
+  };
+  return (
+    <div>
+      <p className="dp-field-hint">
+        Укажите JSON API: система выполнит GET с Bearer-токеном из секрета и возьмёт массив объектов
+        (при необходимости — по пути, например «items»). Секрет никуда не отправляется: хранится только ссылка.
+      </p>
+      <div className="dp-filters">
+        <Field label="URL *">
+          <input value={state.restUrl} placeholder="https://api.example.local/counterparties" onChange={(event) => patch({ restUrl: event.target.value })} />
+        </Field>
+        <Field label="Ссылка на секрет *">
+          <input value={state.restSecretRef} placeholder="API_TOKEN" onChange={(event) => patch({ restSecretRef: event.target.value })} />
+          <span className="dp-field-hint">Значение берётся из DATAPULSE_CONNECTOR_SECRET_{"{REF}"} в окружении.</span>
+        </Field>
+        <Field label="Путь к массиву">
+          <input value={state.restArrayPath} placeholder="items (или пусто для корневого массива)" onChange={(event) => patch({ restArrayPath: event.target.value })} />
+        </Field>
+        <Field label="Путь к следующей странице">
+          <input value={state.restNextPagePath} placeholder="nextPage (необязательно)" onChange={(event) => patch({ restNextPagePath: event.target.value })} />
+          <span className="dp-field-hint">Система идёт по страницам, пока поле не пустое; лимиты: 1000 страниц, 256 МБ суммарно.</span>
+        </Field>
+        <Field label="Интервал, секунд *">
+          <input type="number" min={1} value={state.scheduleSeconds} onChange={(event) => patch({ scheduleSeconds: event.target.value })} />
+        </Field>
+        <Field label="Ожидание свежести, секунд *">
+          <input type="number" min={1} value={state.freshnessExpectedSeconds} onChange={(event) => patch({ freshnessExpectedSeconds: event.target.value })} />
+        </Field>
+      </div>
+      <h3>Колонки объекта источника</h3>
+      <div className="dp-table-scroll">
+        <table className="dp-table">
+          <thead><tr><th>Имя колонки</th><th>Тип</th><th></th></tr></thead>
+          <tbody>
+            {state.columnDrafts.map((draft, index) => (
+              <tr key={index}>
+                <td><input value={draft.name} onChange={(event) => setDraft(index, { name: event.target.value })} /></td>
+                <td>
+                  <select value={draft.type} onChange={(event) => setDraft(index, { type: event.target.value as SourceColumnDraft["type"] })}>
+                    {["string", "number", "date", "boolean", "email", "phone"].map((type) => <option key={type} value={type}>{type}</option>)}
+                  </select>
+                </td>
+                <td><button className="dp-button secondary" type="button" onClick={() => removeDraft(index)}>Удалить</button></td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <div className="dp-actions">
+        <button className="dp-button secondary" type="button" onClick={addDraft}>Добавить колонку</button>
+      </div>
+      <div className="dp-actions">
+        <button className="dp-button secondary" type="button" onClick={props.onBack}>Назад</button>
+        <button className="dp-button" type="button" disabled={props.busy} onClick={props.onSave}>Сохранить и продолжить</button>
+      </div>
+    </div>
   );
 }
 
@@ -614,7 +1477,14 @@ function MappingStep(props: Readonly<{
         </div>
       ) : null}
 
-      <DryRun state={state} />
+      {state.connectionType === "csv-file" ? (
+        <DryRun state={state} />
+      ) : (
+        <p className="dp-field-hint dp-mt-s">
+          Проверка на данных доступна на шаге загрузки: система покажет, как активный маппинг
+          превращает первые строки источника, не создавая записей.
+        </p>
+      )}
 
       <div className="dp-actions">
         <button className="dp-button secondary" type="button" onClick={props.onBack}>Назад</button>
@@ -633,8 +1503,8 @@ function DryRun(props: Readonly<{ state: WizardState }>) {
   const rejected = records.filter((record) => record.status === "rejected").length;
 
   return (
-    <div style={{ marginTop: 12 }}>
-      <div className="dp-actions" style={{ marginTop: 0 }}>
+    <div className="dp-mt-s">
+      <div className="dp-actions dp-mt-0">
         <button className="dp-button secondary" type="button" onClick={() => setOpen(!open)}>
           {open ? "Скрыть проверку" : "Проверить на данных (dry run)"}
         </button>
@@ -661,8 +1531,88 @@ function DryRun(props: Readonly<{ state: WizardState }>) {
   );
 }
 
-function LoadStep(props: Readonly<{ state: WizardState; busy: boolean; onRun: () => void }>) {
+function ConnectorDryRun(props: Readonly<{
+  sourceSystemId: string;
+  sourceObjectId: string;
+  attributes: readonly ModelAttribute[];
+}>) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [rows, setRows] = useState<readonly ConnectorPreviewRow[]>([]);
+  const [truncated, setTruncated] = useState(false);
+  const [checkedAt, setCheckedAt] = useState<Date | null>(null);
+
+  async function run() {
+    if (props.sourceSystemId === "" || props.sourceObjectId === "") return;
+    setError("");
+    setBusy(true);
+    try {
+      const result = await invoke<ConnectorPreview>("previewConnectorSourceObject", mutationContextWithKey(crypto.randomUUID()), {
+        params: { sourceSystemId: props.sourceSystemId, sourceObjectId: props.sourceObjectId },
+        body: { maxRows: 15, reason: "предварительная проверка сопоставления (dry-run)" },
+      });
+      setRows(result.items);
+      setTruncated(result.truncated);
+      setCheckedAt(new Date());
+    } catch (exception) {
+      setError(messageOf(exception));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const ready = rows.filter((row) => row.status === "ready").length;
+  const rejected = rows.length - ready;
+  return (
+    <div className="dp-mt-s">
+      <div className="dp-actions dp-mt-0">
+        <button
+          className="dp-button secondary"
+          type="button"
+          disabled={busy || props.sourceObjectId === ""}
+          onClick={() => void run()}
+        >
+          {busy ? "Проверка…" : "Проверить на данных (dry run)"}
+        </button>
+        {checkedAt === null ? null : (
+          <span className="dp-meta">
+            Принято: {ready} · Отклонено: {rejected}
+            {truncated ? " · показаны не все строки" : ""} · записи не создаются
+          </span>
+        )}
+      </div>
+      {error === "" ? null : <div className="dp-error">{error}</div>}
+      {checkedAt !== null && rows.length === 0 ? (
+        <p className="dp-field-hint">Источник не вернул строк для проверки.</p>
+      ) : null}
+      {checkedAt !== null && rows.length > 0 ? (
+        <div className="dp-table-scroll">
+          <table className="dp-table">
+            <thead><tr><th>Строка</th><th>Внешний ID</th><th>Итоговое значение</th><th>Статус</th></tr></thead>
+            <tbody>
+              {rows.map((row, index) => (
+                <tr key={index}>
+                  <td>{index + 1}</td>
+                  <td>{row.externalId ?? "—"}</td>
+                  <td>
+                    {row.error
+                      ?? Object.entries(row.payload ?? {}).map(([key, value]) =>
+                        `${modelAttributeLabel(props.attributes, key)}=${String(value)}`).join(", ")}
+                  </td>
+                  <td><Badge tone={row.status === "ready" ? "ok" : "danger"}>{row.status === "ready" ? "готово" : "отклонено"}</Badge></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function LoadStep(props: Readonly<{ state: WizardState; busy: boolean; onRun: () => void; onDone: () => void }>) {
   const { state } = props;
+  const connectorMode = state.connectionType !== "csv-file";
   const batchQuery = useApiQuery(
     () => state.batchId === "" ? Promise.resolve<IngestionBatch | null>(null) : invoke<IngestionBatch>("getIngestionBatch", readContext(), { params: { batchId: state.batchId } }),
     [state.batchId],
@@ -670,8 +1620,39 @@ function LoadStep(props: Readonly<{ state: WizardState; busy: boolean; onRun: ()
 
   return (
     <div>
-      <p className="dp-field-hint">Сопоставление активировано. Запустите загрузку — записи пройдут обработку (поиск дублей и расчёт мастер-записей).</p>
-      {state.batchId === "" ? (
+      <p className="dp-field-hint">
+        {connectorMode
+          ? "Сопоставление активировано. Загрузку выполняет коннектор: вручную сейчас или автоматически по расписанию."
+          : "Сопоставление активировано. Запустите загрузку — записи пройдут обработку (поиск дублей и расчёт мастер-записей)."}
+      </p>
+      {connectorMode ? (
+        state.connectorRunQueued ? (
+          <>
+            <div className="dp-golden-banner">
+              <span className="dp-task-icon ok" aria-hidden="true">✓</span>
+              <div>
+                <b>Загрузка поставлена в очередь</b>
+                <small>Прогон появится в истории источника; мастер-записи создаются после обработки.</small>
+              </div>
+            </div>
+            <div className="dp-actions">
+              <button className="dp-button" type="button" onClick={props.onDone}>Открыть источники</button>
+            </div>
+          </>
+        ) : (
+          <>
+            <ConnectorDryRun
+              sourceSystemId={state.sourceSystemId}
+              sourceObjectId={state.sourceObjectId}
+              attributes={state.attributes}
+            />
+            <div className="dp-actions">
+              <button className="dp-button" type="button" disabled={props.busy} onClick={props.onRun}>Запустить загрузку сейчас</button>
+              <span className="dp-meta">или дождитесь ближайшего прогона по расписанию.</span>
+            </div>
+          </>
+        )
+      ) : state.batchId === "" ? (
         <div className="dp-actions">
           <button className="dp-button" type="button" disabled={props.busy} onClick={props.onRun}>Запустить загрузку</button>
         </div>
@@ -754,4 +1735,12 @@ function messageOf(exception: unknown): string {
     return problem.detail ?? problem.title ?? "Ошибка";
   }
   return exception instanceof Error ? exception.message : "Неизвестная ошибка";
+}
+
+function isIdempotencyConflict(exception: unknown): boolean {
+  if (exception !== null && typeof exception === "object" && "detail" in exception) {
+    const detail = (exception as { detail?: string }).detail ?? "";
+    return /idempotency/i.test(detail);
+  }
+  return false;
 }

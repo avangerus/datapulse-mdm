@@ -89,7 +89,7 @@ export function MatchActions(props: MatchActionsProps) {
       {pending === undefined ? null : (
         <div className="dp-confirm" role="alertdialog" aria-label="Подтверждение действия">
           <p>{CONFIRM[pending]}</p>
-          <div className="dp-actions" style={{ marginTop: 0 }}>
+          <div className="dp-actions dp-mt-0">
             <button className="dp-button danger" type="button" disabled={busy} onClick={() => void execute(pending)}>
               Подтвердить
             </button>

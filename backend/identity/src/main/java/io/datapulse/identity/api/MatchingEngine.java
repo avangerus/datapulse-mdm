@@ -61,7 +61,26 @@ public final class MatchingEngine {
             case "similarity" -> left == null || right == null
                     ? BigDecimal.ZERO
                     : BigDecimal.valueOf(StringSimilarity.jaroWinkler(left, right)).setScale(VALUE_SCALE, RoundingMode.HALF_UP);
+            case "semantic-similarity" -> semanticSimilarity(left, right);
             default -> throw new IllegalArgumentException("Unsupported feature kind: " + kind);
         };
+    }
+
+    private static BigDecimal semanticSimilarity(String left, String right) {
+        if (left == null || right == null) {
+            return BigDecimal.ZERO;
+        }
+        var leftTokens = NgramTokens.tokensOf(left, 3);
+        var rightTokens = NgramTokens.tokensOf(right, 3);
+        if (leftTokens.isEmpty() && rightTokens.isEmpty()) {
+            return BigDecimal.ONE.setScale(VALUE_SCALE, RoundingMode.HALF_UP);
+        }
+        if (leftTokens.isEmpty() || rightTokens.isEmpty()) {
+            return BigDecimal.ZERO.setScale(VALUE_SCALE, RoundingMode.HALF_UP);
+        }
+        var intersection = leftTokens.stream().filter(rightTokens::contains).count();
+        var denominator = Math.max(leftTokens.size(), rightTokens.size());
+        return BigDecimal.valueOf((double) intersection / denominator)
+                .setScale(VALUE_SCALE, RoundingMode.HALF_UP);
     }
 }

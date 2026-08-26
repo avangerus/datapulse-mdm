@@ -1083,6 +1083,103 @@ function stageE2E() {
   }
 }
 
+// P3-C1 (owner-authorized gate bundle, decision B): the connector pull and managed push live
+// acceptances are MANDATORY STANDARD tripwire stages. This runner observes the child's real exit
+// code AND its canonical PASS marker in the captured stdout, then records a plain HMAC stage
+// receipt ("connector-pg" / "delivery-push"). They are intentionally NOT child-proof stages: the
+// scripts are fail-loud, exit non-zero on any failure and print their PASS marker only after every
+// step succeeded; the observed marker is the primary anchor, the receipt is a redundant binding.
+function stageConnectorPull() {
+  log("7a connectors-pull", "connector pull live acceptance (tools/connector-pg-acceptance.mjs)");
+  const project = "datapulse-connector-pg";
+  const files = [
+    "-f", join(root, "deploy", "compose.yaml"),
+    "-f", join(root, "deploy", "compose.e2e.yaml"),
+    "-f", join(root, "deploy", "compose.connector.yaml"),
+    "-f", join(root, "deploy", "compose.mssql.yaml"),
+  ];
+  const teardownEnv = {
+    ...process.env,
+    POSTGRES_PASSWORD: process.env.POSTGRES_PASSWORD || `teardown-placeholder-${runId}`,
+    APP_DB_PASSWORD: process.env.APP_DB_PASSWORD || `teardown-placeholder-${runId}`,
+    APP_WORKER_DB_PASSWORD: process.env.APP_WORKER_DB_PASSWORD || `teardown-placeholder-${runId}`,
+    APP_ADMIN_DB_PASSWORD: process.env.APP_ADMIN_DB_PASSWORD || `teardown-placeholder-${runId}`,
+    SOURCE_DB_PASSWORD: process.env.SOURCE_DB_PASSWORD || "teardown-placeholder",
+    SOURCE_PG_PASSWORD: process.env.SOURCE_PG_PASSWORD || "teardown-placeholder",
+    SOURCE_SMB_PASSWORD: process.env.SOURCE_SMB_PASSWORD || "teardown-placeholder",
+    SOURCE_MSSQL_SA_PASSWORD: process.env.SOURCE_MSSQL_SA_PASSWORD || `teardown-placeholder-${runId}`,
+    SOURCE_MSSQL_PASSWORD: process.env.SOURCE_MSSQL_PASSWORD || "teardown-placeholder",
+    S3_SECRET: process.env.S3_SECRET || `teardown-placeholder-${runId}`,
+    OIDC_ISSUER_URI: process.env.OIDC_ISSUER_URI || "https://identity.invalid",
+    E2E_JWKS_DIR: process.env.E2E_JWKS_DIR || tmpdir(),
+  };
+  activeResources.compose = { projectName: project, composeFiles: files, env: teardownEnv };
+  try {
+    const result = spawnSync(process.execPath, [join(root, "tools", "connector-pg-acceptance.mjs")], {
+      stdio: ["inherit", "pipe", "inherit"],
+      encoding: "utf8",
+      cwd: root,
+    });
+    if (result.status !== 0) {
+      throw new Error(`connector-pg acceptance exited with ${result.status ?? `signal ${result.signal}`}`);
+    }
+    if (!(result.stdout ?? "").includes("=== CONNECTOR PG ACCEPTANCE PASSED ===")) {
+      throw new Error("connector-pg acceptance exited 0 without its canonical PASS marker");
+    }
+    appendReceipt("connector-pg");
+  } finally {
+    activeResources.compose = null;
+  }
+}
+
+function stageDeliveryPush() {
+  log("7b delivery-push", "managed push live acceptance (tools/delivery-push-acceptance.mjs)");
+  const project = "datapulse-push";
+  const files = [
+    "-f", join(root, "deploy", "compose.yaml"),
+    "-f", join(root, "deploy", "compose.e2e.yaml"),
+    "-f", join(root, "deploy", "compose.connector.yaml"),
+    "-f", join(root, "deploy", "compose.push.yaml"),
+  ];
+  const teardownEnv = {
+    ...process.env,
+    POSTGRES_PASSWORD: process.env.POSTGRES_PASSWORD || `teardown-placeholder-${runId}`,
+    APP_DB_PASSWORD: process.env.APP_DB_PASSWORD || `teardown-placeholder-${runId}`,
+    APP_WORKER_DB_PASSWORD: process.env.APP_WORKER_DB_PASSWORD || `teardown-placeholder-${runId}`,
+    APP_ADMIN_DB_PASSWORD: process.env.APP_ADMIN_DB_PASSWORD || `teardown-placeholder-${runId}`,
+    SOURCE_DB_PASSWORD: process.env.SOURCE_DB_PASSWORD || "teardown-placeholder",
+    SOURCE_PG_PASSWORD: process.env.SOURCE_PG_PASSWORD || "teardown-placeholder",
+    SOURCE_SMB_PASSWORD: process.env.SOURCE_SMB_PASSWORD || "teardown-placeholder",
+    S3_SECRET: process.env.S3_SECRET || `teardown-placeholder-${runId}`,
+    CONSUMER_DB_PASSWORD: process.env.CONSUMER_DB_PASSWORD || "teardown-placeholder",
+    CONSUMER_PG_PASSWORD: process.env.CONSUMER_PG_PASSWORD || "teardown-placeholder",
+    CONSUMER_SFTP_PASSWORD: process.env.CONSUMER_SFTP_PASSWORD || "teardown-placeholder",
+    CONSUMER_S3_PASSWORD: process.env.CONSUMER_S3_PASSWORD || `teardown-placeholder-${runId}`,
+    CONSUMER_MSSQL_SA_PASSWORD: process.env.CONSUMER_MSSQL_SA_PASSWORD || `teardown-placeholder-${runId}`,
+    CONSUMER_MSSQL_PASSWORD: process.env.CONSUMER_MSSQL_PASSWORD || "teardown-placeholder",
+    CONSUMER_SMB_PASSWORD: process.env.CONSUMER_SMB_PASSWORD || "teardown-placeholder",
+    OIDC_ISSUER_URI: process.env.OIDC_ISSUER_URI || "https://identity.invalid",
+    E2E_JWKS_DIR: process.env.E2E_JWKS_DIR || tmpdir(),
+  };
+  activeResources.compose = { projectName: project, composeFiles: files, env: teardownEnv };
+  try {
+    const result = spawnSync(process.execPath, [join(root, "tools", "delivery-push-acceptance.mjs")], {
+      stdio: ["inherit", "pipe", "inherit"],
+      encoding: "utf8",
+      cwd: root,
+    });
+    if (result.status !== 0) {
+      throw new Error(`delivery-push acceptance exited with ${result.status ?? `signal ${result.signal}`}`);
+    }
+    if (!(result.stdout ?? "").includes("=== DELIVERY PUSH ACCEPTANCE PASSED ===")) {
+      throw new Error("delivery-push acceptance exited 0 without its canonical PASS marker");
+    }
+    appendReceipt("delivery-push");
+  } finally {
+    activeResources.compose = null;
+  }
+}
+
 // Audit-6, requirement 7: after every mandatory stage has actually completed
 // and left its receipt, re-invoke tools/quality-gate.mjs with
 // FULL_GATE_RUN_ID=<runId> so its MANDATORY_STAGES gate reads THIS run's
@@ -1096,7 +1193,7 @@ function stageE2E() {
 // quality-gate.mjs can verify each receipt's HMAC, not just its presence.
 // This is the ONLY place that secret is ever handed to another process.
 function verifyMandatoryStageReceipts() {
-  log("mandatory-stages", `verifying runtime receipts for run ${runId} (probes, probe-concurrency, upgrade, delivery-upgrade, delivery-v0034-upgrade, barrier, ack-recovery, bounded-gc-barrier, presentation-acceptance, presentation-upgrade, ops-v0039-upgrade, delivery-v0040-upgrade, e2e, numeric-corpus${RELEASE ? ", capacity" : ""})`);
+  log("mandatory-stages", `verifying runtime receipts for run ${runId} (probes, probe-concurrency, upgrade, delivery-upgrade, delivery-v0034-upgrade, barrier, ack-recovery, bounded-gc-barrier, presentation-acceptance, presentation-upgrade, ops-v0039-upgrade, delivery-v0040-upgrade, e2e, numeric-corpus, connector-pg, delivery-push${RELEASE ? ", capacity" : ""})`);
   // The child-proof stages (delivery-upgrade, barrier, ack-recovery) require quality-gate to
   // INDEPENDENTLY re-verify the CHILD-produced receipt and re-derive the proof the stage receipt must be
   // bound to; hand it the child receipt path/challenge/secret so a parent that self-issued a stage
@@ -1196,6 +1293,9 @@ try {
   await stageDeliveryV40Upgrade();
   stageComposeSmoke();
   stageE2E();
+  // P3-C1 (owner decision B): connector-surface live acceptances are mandatory standard stages.
+  stageConnectorPull();
+  stageDeliveryPush();
   // P3-I3-S3b/S3c: the heavy 100k capacity certification runs ONLY in release mode, as the last stage.
   if (RELEASE) await stageCapacity();
   verifyMandatoryStageReceipts();

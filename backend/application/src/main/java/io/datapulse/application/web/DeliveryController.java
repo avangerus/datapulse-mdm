@@ -45,6 +45,8 @@ import org.springframework.web.server.ResponseStatusException;
 public class DeliveryController {
 
     private static final String ENTITY_TYPE = "^[a-z][a-z0-9-]{1,62}$";
+    private static final String CHANNEL_TYPE = "^(jdbc-write|file-sftp|file-s3|file-smb)$";
+    private static final String CHANNEL_FORMAT = "^(csv|ndjson|xlsx)$";
     // Canonical one-segment JSON Pointer = "/" + model id. Hyphen and internal camelCase allowed;
     // underscore, uppercase-first and nested pointers rejected identically in DB/HTTP/OpenAPI.
     private static final String FIELD_POINTER = "^/[a-z][a-zA-Z0-9-]{1,62}$";
@@ -111,6 +113,14 @@ public class DeliveryController {
         return ResponseEntity.accepted().body(new AcceptedCommand(id, "accepted"));
     }
 
+    /** Recoverable tenant-scoped inventory for the human delivery-admin console. */
+    @GetMapping("/admin/subscriptions")
+    @PreAuthorize("hasAuthority('SCOPE_mdm:delivery-admin')")
+    public List<AdminSubscriptionResponse> listAdminSubscriptions(@AuthenticationPrincipal Jwt jwt) {
+        var tenant = requestContexts.tenantOf(jwt);
+        return reads.listAdminSubscriptions(tenant).stream().map(DeliveryController::toAdminSubscription).toList();
+    }
+
     @PostMapping("/subscriptions/{subscriptionId}/projection")
     @PreAuthorize("hasAuthority('SCOPE_mdm:delivery-admin')")
     public ResponseEntity<AcceptedCommand> setProjection(
@@ -122,6 +132,49 @@ public class DeliveryController {
     ) {
         var context = requestContexts.commandContext(jwt, correlationId);
         var id = delivery.setProjection(context, idempotencyKey, subscriptionId, body.fieldAllowlist(), body.contractRevision());
+        return ResponseEntity.accepted().body(new AcceptedCommand(id, "accepted"));
+    }
+
+    @PostMapping("/subscriptions/{subscriptionId}/channel")
+    @PreAuthorize("hasAuthority('SCOPE_mdm:delivery-admin')")
+    public ResponseEntity<AcceptedCommand> saveChannel(
+            @AuthenticationPrincipal Jwt jwt,
+            @RequestHeader("Idempotency-Key") UUID idempotencyKey,
+            @RequestHeader("X-Correlation-Id") UUID correlationId,
+            @PathVariable UUID subscriptionId,
+            @Valid @RequestBody SaveChannelBody body
+    ) {
+        var context = requestContexts.commandContext(jwt, correlationId);
+        var id = delivery.saveChannel(context, idempotencyKey, subscriptionId,
+                body.channelType(), body.transportConfig(), body.format(), body.reason());
+        return ResponseEntity.accepted().body(new AcceptedCommand(id, "accepted"));
+    }
+
+    @GetMapping("/subscriptions/{subscriptionId}/channel")
+    @PreAuthorize("hasAnyAuthority('SCOPE_mdm:delivery-admin', 'SCOPE_mdm:consume')")
+    public ChannelResponse subscriptionChannel(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID subscriptionId) {
+        var tenant = requestContexts.tenantOf(jwt);
+        if (!requestContexts.hasScope(jwt, "mdm:delivery-admin")) {
+            var consumerId = resolveConsumer(jwt, tenant);
+            reads.subscriptionForConsumer(tenant, consumerId, subscriptionId)
+                    .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Subscription not found for this consumer"));
+        }
+        var channel = reads.deliveryChannel(tenant, subscriptionId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "No delivery channel for this subscription"));
+        return toChannel(channel, reads.pushAttempts(tenant, subscriptionId, 10));
+    }
+
+    @PostMapping("/subscriptions/{subscriptionId}/push")
+    @PreAuthorize("hasAuthority('SCOPE_mdm:delivery-admin')")
+    public ResponseEntity<AcceptedCommand> enqueuePush(
+            @AuthenticationPrincipal Jwt jwt,
+            @RequestHeader("Idempotency-Key") UUID idempotencyKey,
+            @RequestHeader("X-Correlation-Id") UUID correlationId,
+            @PathVariable UUID subscriptionId,
+            @Valid @RequestBody ReasonBody body
+    ) {
+        var context = requestContexts.commandContext(jwt, correlationId);
+        var id = delivery.enqueuePush(context, idempotencyKey, subscriptionId, body.reason());
         return ResponseEntity.accepted().body(new AcceptedCommand(id, "accepted"));
     }
 
@@ -330,11 +383,38 @@ public class DeliveryController {
                 v.targetFreshnessSeconds(), v.projectionRevision(), v.contractRevision());
     }
 
+    private static AdminSubscriptionResponse toAdminSubscription(DeliveryReadPort.AdminSubscriptionView v) {
+        return new AdminSubscriptionResponse(v.subscriptionId(), v.consumerId(), v.entityType(), v.active(),
+                v.targetFreshnessSeconds(), v.projectionRevision(), v.contractRevision(), v.projectionState(), v.fieldAllowlist());
+    }
+
     private static DeliveryStatusResponse toStatus(DeliveryReadPort.DeliveryStatusView v) {
         return new DeliveryStatusResponse(v.subscriptionId(), v.consumerId(), v.entityType(), v.targetFreshnessSeconds(), v.state(),
                 v.lastInstalledSnapshotId(), v.lastInstalledGeneration(), v.lastInstalledAt(),
                 v.snapshotFinalizedAt(), v.ageSeconds(), v.lastAckAt(),
                 v.lastErrorCode(), v.lastErrorMessage(), v.lastErrorGeneration(), v.lastErrorAt());
+    }
+
+    private static ChannelResponse toChannel(DeliveryReadPort.ChannelView channel,
+                                             List<DeliveryReadPort.PushAttemptView> attempts) {
+        return new ChannelResponse(
+                channel.channelId(),
+                channel.channelType(),
+                channel.transportConfig(),
+                channel.format(),
+                channel.active(),
+                channel.lastGeneration(),
+                channel.lastStatus(),
+                channel.lastErrorCode(),
+                channel.lastErrorMessage(),
+                channel.lastPushedAt(),
+                attempts.stream()
+                        .map(attempt -> new PushAttemptResponse(
+                                attempt.attemptId(), attempt.snapshotId(), attempt.generation(),
+                                attempt.status(), attempt.errorCode(), attempt.errorMessage(),
+                                attempt.bytesWritten(), attempt.pushedAt()))
+                        .toList()
+        );
     }
 
     private static QuarantineEntryResponse toQuarantineEntry(DeliveryReadPort.QuarantineEntryView v) {
@@ -371,6 +451,14 @@ public class DeliveryController {
     ) {
     }
 
+    public record SaveChannelBody(
+            @NotBlank @Pattern(regexp = CHANNEL_TYPE) String channelType,
+            @NotNull Map<String, Object> transportConfig,
+            @Pattern(regexp = CHANNEL_FORMAT) String format,
+            @NotBlank @Size(min = 3, max = 2000) String reason
+    ) {
+    }
+
     public record ReasonBody(@NotBlank @Size(min = 3, max = 2000) String reason) {
     }
 
@@ -400,6 +488,13 @@ public class DeliveryController {
     ) {
     }
 
+    public record AdminSubscriptionResponse(
+            UUID subscriptionId, UUID consumerId, String entityType, boolean active,
+            int targetFreshnessSeconds, Integer projectionRevision, Integer contractRevision, String projectionState,
+            List<String> fieldAllowlist
+    ) {
+    }
+
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public record PartInfo(int partNumber, int itemCount, long byteCount, String sha256) {
     }
@@ -424,5 +519,34 @@ public class DeliveryController {
 
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public record QuarantineEntryResponse(UUID masterEntityId, UUID publicationDecisionId, String decidedBy, Instant decidedAt) {
+    }
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public record ChannelResponse(
+            UUID channelId,
+            String channelType,
+            Map<String, Object> transportConfig,
+            String format,
+            boolean active,
+            Long lastGeneration,
+            String lastStatus,
+            String lastErrorCode,
+            String lastErrorMessage,
+            Instant lastPushedAt,
+            List<PushAttemptResponse> lastAttempts
+    ) {
+    }
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public record PushAttemptResponse(
+            UUID attemptId,
+            UUID snapshotId,
+            long generation,
+            String status,
+            String errorCode,
+            String errorMessage,
+            Long bytesWritten,
+            Instant pushedAt
+    ) {
     }
 }

@@ -2,6 +2,7 @@ package io.datapulse.persistence.api;
 
 import io.datapulse.kernel.TenantId;
 import java.time.Instant;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -11,9 +12,16 @@ public interface WorkerReadPort {
 
     Optional<SourceVersionRow> latestSourceVersion(TenantId tenantId, UUID sourceRecordId);
 
+    /** One round-trip for many source records (N+1 remediation, audit B5). */
+    Map<UUID, SourceVersionRow> latestSourceVersions(TenantId tenantId, Collection<UUID> sourceRecordIds);
+
     Optional<SourceVersionRow> sourceVersionById(TenantId tenantId, UUID sourceRecordVersionId);
 
     List<CandidateRow> candidatesByEqualities(TenantId tenantId, String entityType, Map<String, String> equalities, UUID excludeSourceRecordId, int limit);
+
+    /** ANN candidates by cosine distance (W5); requires the proposed pgvector stack. */
+    List<SemanticCandidate> semanticCandidates(
+            TenantId tenantId, String entityType, String modelId, long modelVersion, List<Float> vector, int limit);
 
     Optional<UUID> masterOf(TenantId tenantId, UUID sourceRecordId);
 
@@ -55,5 +63,14 @@ public interface WorkerReadPort {
     }
 
     record LinkPair(UUID leftSourceRecordId, UUID rightSourceRecordId) {
+    }
+
+    record SemanticCandidate(
+            UUID sourceRecordId,
+            UUID sourceRecordVersionId,
+            String sourceSystem,
+            Map<String, Object> normalizedPayload,
+            double distance
+    ) {
     }
 }

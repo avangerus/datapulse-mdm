@@ -29,7 +29,9 @@ public final class JdbcOutboxPort implements OutboxReadPort {
                     "source-record.rejected.v1",
                     "ingestion.batch-closed.v1",
                     "model.published.v1"
-            )
+            ),
+            ConsumerNames.CONNECTOR_PULL, List.of("connector.run.due.v1"),
+            ConsumerNames.DELIVERY_PUSH, List.of("delivery.push.due.v1")
     );
 
     private final Db workerDb;

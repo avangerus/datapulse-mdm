@@ -6,6 +6,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.datapulse.application.worker.PipelineFailureClassifier;
 import io.datapulse.application.worker.PipelineFailureClassifier.FailureClass;
+import io.datapulse.application.worker.PublicationNotConfiguredException;
+import io.datapulse.application.service.ConnectorConfigurationException;
 import io.datapulse.persistence.api.PersistenceException;
 import io.datapulse.persistence.api.PoolExhaustedException;
 import java.io.IOException;
@@ -163,5 +165,43 @@ final class PipelineFailureClassifierTest {
 
         assertEquals(FailureClass.INFRASTRUCTURE, classification.failureClass());
         assertFalse(classification.recognised());
+    }
+
+    @Test
+    void aPlainConnectorConfigurationErrorRemainsEventClass() {
+        var classification = classifier.classify(new ConnectorConfigurationException("source object not found"));
+
+        assertEquals(FailureClass.EVENT, classification.failureClass());
+        assertTrue(classification.recognised());
+    }
+
+    @Test
+    void aConnectorWrapperAroundTransportFailureIsInfrastructure() {
+        var wrapped = new ConnectorConfigurationException("connector pull failed", new IOException("connection reset"));
+
+        var classification = classifier.classify(wrapped);
+
+        assertEquals(FailureClass.INFRASTRUCTURE, classification.failureClass(),
+                "the wrapper must not mask the transport cause (audit A3 remediation)");
+        assertTrue(classification.recognised());
+    }
+
+    @Test
+    void aConnectorWrapperAroundDbUnavailabilityIsInfrastructure() {
+        var wrapped = new ConnectorConfigurationException("delivery push failed", persistence("08006"));
+
+        var classification = classifier.classify(wrapped);
+
+        assertEquals(FailureClass.INFRASTRUCTURE, classification.failureClass());
+        assertTrue(classification.recognised());
+    }
+
+    @Test
+    void publicationNotConfiguredIsInfrastructureAndRecognised() {
+        var classification = classifier.classify(new PublicationNotConfiguredException("webhook-urls is empty"));
+
+        assertEquals(FailureClass.INFRASTRUCTURE, classification.failureClass());
+        assertTrue(classification.recognised());
+        assertEquals("infrastructure:publication-not-configured", classification.errorCode());
     }
 }

@@ -27,6 +27,8 @@ public class PipelineWorker {
     private final MatchingHandler matching;
     private final GoldenHandler golden;
     private final PublicationHandler publication;
+    private final ConnectorPullHandler connectorPull;
+    private final DeliveryPushHandler deliveryPush;
     private final PipelineFailureClassifier classifier;
     private final WorkerHeartbeat heartbeat;
     private final MeterRegistry meters;
@@ -39,6 +41,8 @@ public class PipelineWorker {
             MatchingHandler matching,
             GoldenHandler golden,
             PublicationHandler publication,
+            ConnectorPullHandler connectorPull,
+            DeliveryPushHandler deliveryPush,
             PipelineFailureClassifier classifier,
             WorkerHeartbeat heartbeat,
             MeterRegistry meters,
@@ -50,6 +54,8 @@ public class PipelineWorker {
         this.matching = matching;
         this.golden = golden;
         this.publication = publication;
+        this.connectorPull = connectorPull;
+        this.deliveryPush = deliveryPush;
         this.classifier = classifier;
         this.heartbeat = heartbeat;
         this.meters = meters;
@@ -69,6 +75,8 @@ public class PipelineWorker {
             drain(ConsumerNames.MATCHING, matching::handle);
             drain(ConsumerNames.GOLDEN, golden::handle);
             drainPublication();
+            drain(ConsumerNames.CONNECTOR_PULL, connectorPull::handle);
+            drain(ConsumerNames.DELIVERY_PUSH, deliveryPush::handle);
             heartbeat.tickSucceeded();
         } catch (RuntimeException exception) {
             heartbeat.tickFailed(exception);

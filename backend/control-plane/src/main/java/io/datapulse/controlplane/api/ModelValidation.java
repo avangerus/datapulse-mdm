@@ -29,6 +29,9 @@ public final class ModelValidation {
             return List.copyOf(issues);
         }
         checkAttributeUniqueness(model, issues);
+        checkSemanticTags(model, issues);
+        checkLinkAttributes(model, issues);
+        checkMatchingCoverage(model, issues);
         checkBlockingKeys(model, issues);
         checkFeatureBinding(model, issues);
         checkConflictFeatures(model, issues);
@@ -39,14 +42,12 @@ public final class ModelValidation {
         return List.copyOf(issues);
     }
 
-    // Attribute types that can stand in as a human-readable record title. A title must render as a
-    // single scalar token; booleans and structured types (object/collection/reference) are rejected.
+    // Attribute classes that can stand in as a human-readable record title. A title must render as a
+    // single scalar token; flags, links and the inherited composite class are rejected.
     private static final Set<EntityModel.AttributeType> TITLE_TYPES = Set.of(
-            EntityModel.AttributeType.STRING,
-            EntityModel.AttributeType.INTEGER,
-            EntityModel.AttributeType.DECIMAL,
-            EntityModel.AttributeType.DATE,
-            EntityModel.AttributeType.INSTANT
+            EntityModel.AttributeType.TEXT,
+            EntityModel.AttributeType.NUMBER,
+            EntityModel.AttributeType.DATE
     );
 
     private static void checkPresentation(EntityModel model, List<Issue> issues) {
@@ -59,7 +60,7 @@ public final class ModelValidation {
             issues.add(new Issue("/presentation/titleAttribute", "unknown attribute: " + titleAttribute));
         } else if (!TITLE_TYPES.contains(model.attribute(titleAttribute).type())) {
             issues.add(new Issue("/presentation/titleAttribute",
-                    "title attribute must be a displayable scalar (string, integer, decimal, date, instant): " + titleAttribute));
+                    "title attribute must be a displayable scalar (text, number, date): " + titleAttribute));
         }
         var seen = new HashSet<String>();
         for (var name : presentation.listAttributes()) {
@@ -93,7 +94,64 @@ public final class ModelValidation {
         }
     }
 
+    private static void checkSemanticTags(EntityModel model, List<Issue> issues) {
+        for (var attribute : model.attributes()) {
+            for (var tag : attribute.semanticTags()) {
+                if (!SemanticTagDefaults.isKnown(tag)) {
+                    issues.add(new Issue("/attributes",
+                            "unknown semantic tag '" + tag + "' on attribute " + attribute.name()));
+                }
+            }
+        }
+    }
+
+    /**
+     * W7 link semantics: linkTarget/linkRole are additive and only valid on link attributes; the
+     * canonical hierarchy is a single self-referencing link with role "parent" per entity type.
+     */
+    private static void checkLinkAttributes(EntityModel model, List<Issue> issues) {
+        var parentAttributes = new ArrayList<String>();
+        for (var attribute : model.attributes()) {
+            if (attribute.linkTarget() != null || attribute.linkRole() != null) {
+                if (attribute.type() != EntityModel.AttributeType.LINK) {
+                    issues.add(new Issue("/attributes",
+                            "linkTarget/linkRole on non-link attribute: " + attribute.name()));
+                }
+            }
+            if ("parent".equals(attribute.linkRole())) {
+                parentAttributes.add(attribute.name());
+                if (!model.entityType().equals(attribute.linkTarget())) {
+                    issues.add(new Issue("/attributes",
+                            "parent role requires linkTarget to be the model's own entityType: " + attribute.name()));
+                }
+            }
+        }
+        if (parentAttributes.size() > 1) {
+            issues.add(new Issue("/attributes",
+                    "only one parent hierarchy attribute is allowed per entity type: " + parentAttributes));
+        }
+    }
+
+    private static void checkMatchingCoverage(EntityModel model, List<Issue> issues) {
+        if (model.matching().disabled()) return;
+        if (!model.matching().features().isEmpty()) return;
+        var taggedForMatching = model.attributes().stream()
+                .flatMap(attribute -> attribute.semanticTags().stream())
+                .anyMatch(tag -> SemanticTagDefaults.matchingKindFor(tag).isPresent());
+        if (!taggedForMatching) {
+            issues.add(new Issue("/matching/features",
+                    "at least one matching feature is required, or a semantic tag that provides matching defaults"));
+        }
+    }
+
     private static void checkBlockingKeys(EntityModel model, List<Issue> issues) {
+        if (model.matching().disabled()) {
+            if (!model.matching().blockingKeys().isEmpty()) {
+                issues.add(new Issue("/matching/blockingKeys",
+                        "blockingKeys must be empty when matching is disabled"));
+            }
+            return;
+        }
         for (var block : model.matching().blockingKeys()) {
             for (var field : block) {
                 if (!model.hasAttribute(field)) {
@@ -104,6 +162,13 @@ public final class ModelValidation {
     }
 
     private static void checkFeatureBinding(EntityModel model, List<Issue> issues) {
+        if (model.matching().disabled()) {
+            if (!model.matching().features().isEmpty()) {
+                issues.add(new Issue("/matching/features",
+                        "features must be empty when matching is disabled"));
+            }
+            return;
+        }
         for (var feature : model.matching().features()) {
             if (featureAttribute(model, feature.id()) == null) {
                 issues.add(new Issue("/matching/features", "feature is not bound to a declared attribute by name prefix: " + feature.id()));
@@ -112,6 +177,13 @@ public final class ModelValidation {
     }
 
     private static void checkConflictFeatures(EntityModel model, List<Issue> issues) {
+        if (model.matching().disabled()) {
+            if (!model.matching().decision().conflictFeatures().isEmpty()) {
+                issues.add(new Issue("/matching/decision/conflictFeatures",
+                        "conflictFeatures must be empty when matching is disabled"));
+            }
+            return;
+        }
         var featureIds = model.matching().features().stream().map(EntityModel.RuleRef::id).toList();
         for (var conflictFeature : model.matching().decision().conflictFeatures()) {
             if (!featureIds.contains(conflictFeature)) {

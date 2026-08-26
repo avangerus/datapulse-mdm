@@ -12,16 +12,19 @@ import java.util.Map;
 
 public final class EntityModelParser {
 
-    private static final String API_VERSION = "datapulse.io/v1";
+    private static final String API_V1 = "datapulse.io/v1";
+    private static final String API_V2 = "datapulse.io/v2";
+    private static final java.util.regex.Pattern SEMANTIC_TAG = java.util.regex.Pattern.compile("[a-z][a-z0-9-]{0,63}");
 
     private EntityModelParser() {
     }
 
     public static EntityModel parse(Map<String, Object> definition) {
-        if (!API_VERSION.equals(definition.get("apiVersion"))) {
-            throw new ModelFormatException("/apiVersion", "expected " + API_VERSION);
+        var apiVersion = definition.get("apiVersion");
+        if (!API_V1.equals(apiVersion) && !API_V2.equals(apiVersion)) {
+            throw new ModelFormatException("/apiVersion", "expected datapulse.io/v1 or datapulse.io/v2");
         }
-        var attributes = parseAttributes(list(definition, "attributes"));
+        var attributes = parseAttributes(list(definition, "attributes"), API_V2.equals(apiVersion));
         var matching = parseMatching(object(definition, "matching"));
         var survivorship = parseSurvivorship(object(definition, "survivorship"));
         var lifecycle = parseLifecycle(object(definition, "lifecycle"));
@@ -113,21 +116,71 @@ public final class EntityModelParser {
         return rules;
     }
 
-    private static List<EntityModel.AttributeDef> parseAttributes(List<Object> items) {
+    private static List<EntityModel.AttributeDef> parseAttributes(List<Object> items, boolean v2) {
         var attributes = new ArrayList<EntityModel.AttributeDef>(items.size());
         for (var item : items) {
             var attribute = asObject(item, "/attributes");
-            attributes.add(new EntityModel.AttributeDef(
-                    text(attribute, "name"),
-                    enumValue(EntityModel.AttributeType.class, text(attribute, "type"), "/attributes/type"),
-                    bool(attribute, "required", false),
-                    enumValue(EntityModel.Classification.class, text(attribute, "classification"), "/attributes/classification"),
-                    bool(attribute, "deprecated", false),
-                    bool(attribute, "searchable", false),
-                    attribute.get("label") == null ? null : label(attribute, "label", "/attributes/label")
-            ));
+            try {
+                attributes.add(new EntityModel.AttributeDef(
+                        text(attribute, "name"),
+                        parseType(v2, text(attribute, "type")),
+                        bool(attribute, "required", false),
+                        enumValue(EntityModel.Classification.class, text(attribute, "classification"), "/attributes/classification"),
+                        bool(attribute, "deprecated", false),
+                        bool(attribute, "searchable", false),
+                        attribute.get("label") == null ? null : label(attribute, "label", "/attributes/label"),
+                        parseSemanticTags(attribute.get("semanticTags")),
+                        attribute.get("linkTarget") == null ? null : asText(attribute.get("linkTarget"), "/attributes/linkTarget"),
+                        attribute.get("linkRole") == null ? null : asText(attribute.get("linkRole"), "/attributes/linkRole"),
+                        attribute.get("archivePolicy") == null ? null : asText(attribute.get("archivePolicy"), "/attributes/archivePolicy")
+                ));
+            } catch (IllegalArgumentException exception) {
+                throw new ModelFormatException("/attributes/" + attribute.get("name"), exception.getMessage());
+            }
         }
         return attributes;
+    }
+
+    /**
+     * Deterministic, lossless v1→v2 adaptation (design `02-DOMAIN-MODEL-TYPES.md`): structural
+     * classes are canonicalised, {@code object}/{@code collection} become the inherited read-only
+     * {@code COMPOSITE}, and semantic tags are absent on legacy attributes.
+     */
+    private static EntityModel.AttributeType parseType(boolean v2, String type) {
+        if (!v2) {
+            return switch (type) {
+                case "string" -> EntityModel.AttributeType.TEXT;
+                case "integer", "decimal" -> EntityModel.AttributeType.NUMBER;
+                case "boolean" -> EntityModel.AttributeType.FLAG;
+                case "date", "instant" -> EntityModel.AttributeType.DATE;
+                case "reference" -> EntityModel.AttributeType.LINK;
+                case "object", "collection" -> EntityModel.AttributeType.COMPOSITE;
+                default -> throw new ModelFormatException("/attributes/type", "unsupported v1 type: " + type);
+            };
+        }
+        return switch (type) {
+            case "text" -> EntityModel.AttributeType.TEXT;
+            case "number" -> EntityModel.AttributeType.NUMBER;
+            case "date" -> EntityModel.AttributeType.DATE;
+            case "flag" -> EntityModel.AttributeType.FLAG;
+            case "link" -> EntityModel.AttributeType.LINK;
+            case "composite" -> throw new ModelFormatException("/attributes/type",
+                    "composite is read-only: it is inherited from v1 object/collection and cannot be declared in a new v2 model");
+            default -> throw new ModelFormatException("/attributes/type", "unsupported v2 type: " + type);
+        };
+    }
+
+    private static List<String> parseSemanticTags(Object value) {
+        if (value == null) return List.of();
+        var tags = new ArrayList<String>();
+        for (var tag : asList(value, "/attributes/semanticTags")) {
+            var text = asText(tag, "/attributes/semanticTags");
+            if (!SEMANTIC_TAG.matcher(text).matches()) {
+                throw new ModelFormatException("/attributes/semanticTags", "invalid semantic tag: " + text);
+            }
+            tags.add(text);
+        }
+        return tags;
     }
 
     private static EntityModel.MatchingConfig parseMatching(Map<String, Object> matching) {
@@ -157,7 +210,8 @@ public final class EntityModelParser {
                             decimal(decision, "reviewAt"),
                             conflictFeatures
                     ),
-                    matching.containsKey("maxClusterSize") ? (int) integer(matching, "maxClusterSize") : 25
+                    matching.containsKey("maxClusterSize") ? (int) integer(matching, "maxClusterSize") : 25,
+                    bool(matching, "disabled", false)
             );
         } catch (IllegalArgumentException exception) {
             throw new ModelFormatException("/matching", exception.getMessage());

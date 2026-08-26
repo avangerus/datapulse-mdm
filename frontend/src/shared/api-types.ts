@@ -149,9 +149,11 @@ export type MatchCaseDecision = "review-required" | "conflict" | "cannot-link";
 
 export type MatchExplanation = Readonly<{
   ruleId: string;
+  ruleVersion?: number;
   feature: string;
   value: number;
   contribution: number;
+  policyVersion?: number;
 }>;
 
 export type SourceRecordPreview = Readonly<{
@@ -247,6 +249,24 @@ export type ModelPage = Readonly<{
   nextPageToken?: string;
 }>;
 
+export type MasteringPolicy = Readonly<{
+  id: Uuid;
+  domain: string;
+  entityType: string;
+  version: number;
+  status: "draft" | "published";
+  componentVersions: Readonly<Record<string, unknown>>;
+  reason: string;
+  createdBy: string;
+  approvedBy?: string;
+  createdAt: string;
+  publishedAt?: string;
+}>;
+
+export type MasteringPolicyPage = Readonly<{ items: readonly MasteringPolicy[] }>;
+
+export type PolicyDiff = Readonly<{ changes: readonly string[] }>;
+
 export type ModelPresentation = Readonly<{
   domainLabel: string;
   singularLabel: string;
@@ -321,9 +341,114 @@ export type ManualOverridePage = Readonly<{
   items: readonly ManualOverrideView[];
 }>;
 
+// ---- P3-I3 consumer delivery -------------------------------------------------------------------
+
+export type DeliveryConsumer = Readonly<{
+  consumerId: Uuid;
+  iss: string;
+  sub: string;
+  displayName: string;
+  active: boolean;
+}>;
+
+export type DeliverySubscription = Readonly<{
+  subscriptionId: Uuid;
+  consumerId: Uuid;
+  entityType: string;
+  active: boolean;
+  targetFreshnessSeconds: number;
+  projectionRevision: number;
+  contractRevision: number;
+}>;
+
+export type DeliveryAdminSubscription = Omit<DeliverySubscription, "projectionRevision" | "contractRevision"> & Readonly<{
+  projectionRevision: number | null;
+  contractRevision: number | null;
+  projectionState: "VALID" | "QUARANTINED" | "MISSING";
+  fieldAllowlist: readonly string[] | null;
+}>;
+
+export type DeliverySnapshotPart = Readonly<{
+  partNumber: number;
+  itemCount: number;
+  byteCount: number;
+  sha256: string;
+}>;
+
+export type DeliverySnapshotManifest = Readonly<{
+  snapshotId: Uuid;
+  subscriptionId: Uuid;
+  state: "READY";
+  generation: number;
+  cutAt: string;
+  itemCount: number;
+  partCount: number;
+  byteCount: number;
+  streamSha256: string;
+  projectionRevision: number;
+  contractRevision: number;
+  entityType: string;
+  mediaType: string;
+  finalizedAt: string;
+  retainedAtLeastUntil: string;
+  parts: readonly DeliverySnapshotPart[];
+}>;
+
+export type DeliveryStatus = Readonly<{
+  subscriptionId: Uuid;
+  consumerId: Uuid;
+  entityType: string;
+  targetFreshnessSeconds: number;
+  state: "NEVER_INSTALLED" | "FRESH" | "STALE" | "FAILED";
+  lastInstalledSnapshotId?: Uuid;
+  lastInstalledGeneration?: number;
+  lastInstalledAt?: string;
+  snapshotFinalizedAt?: string;
+  ageSeconds?: number;
+  lastAckAt?: string;
+  lastErrorCode?: string;
+  lastErrorMessage?: string;
+  lastErrorGeneration?: number;
+  lastErrorAt?: string;
+}>;
+
+export type DeliveryQuarantineEntry = Readonly<{
+  masterEntityId: Uuid;
+  publicationDecisionId: Uuid;
+  decidedBy: string;
+  decidedAt: string;
+}>;
+
+export type DeliveryChannelType = "jdbc-write" | "file-sftp" | "file-s3" | "file-smb";
+
+export type DeliveryPushAttempt = Readonly<{
+  attemptId: Uuid;
+  snapshotId: Uuid;
+  generation: number;
+  status: "succeeded" | "failed";
+  errorCode?: string;
+  errorMessage?: string;
+  bytesWritten?: number;
+  pushedAt: string;
+}>;
+
+export type DeliveryChannel = Readonly<{
+  channelId: Uuid;
+  channelType: DeliveryChannelType;
+  transportConfig: Readonly<Record<string, unknown>>;
+  format?: "csv" | "ndjson" | "xlsx";
+  active: boolean;
+  lastGeneration?: number;
+  lastStatus?: "running" | "succeeded" | "failed";
+  lastErrorCode?: string;
+  lastErrorMessage?: string;
+  lastPushedAt?: string;
+  lastAttempts: readonly DeliveryPushAttempt[];
+}>;
+
 // ---- P3-I2 source onboarding & mapping (admin/integration contour) --------------------------------
 
-export type ConnectionType = "csv-file" | "rest-api";
+export type ConnectionType = "csv-file" | "rest-api" | "jdbc-pull" | "file-sftp" | "file-s3" | "file-smb";
 
 export type SourceSystem = Readonly<{
   id: Uuid;
@@ -333,9 +458,53 @@ export type SourceSystem = Readonly<{
   connectionType: ConnectionType;
   status: string;
   createdAt: string;
+  transportConfig?: Readonly<Record<string, unknown>>;
+  scheduleSeconds?: number;
+  freshnessExpectedSeconds?: number;
+  lastRunAt?: string;
+  lastRunStatus?: "running" | "succeeded" | "failed";
+  lastRunError?: string;
+  lastRunBatchId?: Uuid;
 }>;
 
 export type SourceSystemPage = Readonly<{ items: readonly SourceSystem[] }>;
+
+export type ConnectorRunEventType = "run.started" | "run.succeeded" | "run.failed";
+
+export type ConnectorRun = Readonly<{
+  id: Uuid;
+  sourceObjectId: Uuid;
+  eventType: ConnectorRunEventType;
+  batchId?: Uuid;
+  errorCode?: string;
+  errorMessage?: string;
+  occurredAt: string;
+  actor: string;
+  reason: string;
+}>;
+
+export type ConnectorRunPage = Readonly<{ items: readonly ConnectorRun[] }>;
+
+export type ConnectorAbsence = Readonly<{
+  id: Uuid;
+  externalId: string;
+  runId: Uuid;
+  status: "issue";
+  message: string;
+  createdAt: string;
+}>;
+
+export type ConnectorAbsencePage = Readonly<{ items: readonly ConnectorAbsence[] }>;
+
+export type ConnectorPreviewRow = Readonly<{
+  values: Readonly<Record<string, unknown>>;
+  externalId?: string;
+  status: "ready" | "rejected";
+  payload?: Readonly<Record<string, unknown>>;
+  error?: string;
+}>;
+
+export type ConnectorPreview = Readonly<{ items: readonly ConnectorPreviewRow[]; truncated: boolean }>;
 
 export type SourceColumn = Readonly<{ name: string; type: string; samples?: readonly string[] }>;
 

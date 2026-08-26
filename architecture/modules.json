@@ -48,7 +48,7 @@
       "javaModule": "io.datapulse.persistence",
       "package": "io.datapulse.persistence",
       "dependsOn": ["kernel", "control-plane", "source-data", "identity", "master-data", "governance", "delivery"],
-      "capabilities": ["database"]
+      "capabilities": ["database", "network"]
     },
     "integrations": {
       "path": "backend/integrations",
@@ -57,11 +57,18 @@
       "dependsOn": ["kernel", "control-plane", "source-data", "master-data", "delivery"],
       "capabilities": ["network"]
     },
+    "connectors": {
+      "path": "backend/connectors",
+      "javaModule": "io.datapulse.connectors",
+      "package": "io.datapulse.connectors",
+      "dependsOn": ["kernel"],
+      "capabilities": ["database", "network"]
+    },
     "application": {
       "path": "backend/application",
       "javaModule": "io.datapulse.application",
       "package": "io.datapulse.application",
-      "dependsOn": ["kernel", "control-plane", "source-data", "identity", "master-data", "governance", "delivery", "persistence", "integrations"],
+      "dependsOn": ["kernel", "control-plane", "source-data", "identity", "master-data", "governance", "delivery", "persistence", "integrations", "connectors"],
       "capabilities": ["framework", "composition-root"]
     }
   },
@@ -76,4 +83,3 @@
     "setAccessible(true)"
   ]
 }
-

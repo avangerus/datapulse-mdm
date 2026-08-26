@@ -2,6 +2,7 @@ package io.datapulse.application.web;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
 import io.datapulse.application.service.CommandGateway;
+import io.datapulse.application.service.MappingSuggestionService;
 import io.datapulse.kernel.CanonicalJson;
 import io.datapulse.kernel.Digests;
 import io.datapulse.kernel.TenantId;
@@ -54,12 +55,34 @@ public class MappingController {
     private final ModelReadPort models;
     private final CommandGateway gateway;
     private final RequestContexts requestContexts;
+    private final MappingSuggestionService suggestions;
 
-    public MappingController(SourceConfigReadPort sources, ModelReadPort models, CommandGateway gateway, RequestContexts requestContexts) {
+    public MappingController(SourceConfigReadPort sources, ModelReadPort models, CommandGateway gateway,
+                             RequestContexts requestContexts, MappingSuggestionService suggestions) {
         this.sources = sources;
         this.models = models;
         this.gateway = gateway;
         this.requestContexts = requestContexts;
+        this.suggestions = suggestions;
+    }
+
+    @GetMapping("/suggest")
+    @PreAuthorize("hasAuthority('SCOPE_mdm:configure')")
+    public MappingSuggestionPageResponse suggestMapping(
+            @AuthenticationPrincipal Jwt jwt,
+            @RequestParam UUID sourceObjectId,
+            @RequestParam String targetEntityType
+    ) {
+        var tenant = requestContexts.tenantOf(jwt);
+        var items = suggestions.suggest(tenant, sourceObjectId, targetEntityType).stream()
+                .map(suggestion -> new MappingSuggestionResponse(
+                        suggestion.sourceColumn(),
+                        suggestion.targetAttribute(),
+                        suggestion.transform(),
+                        suggestion.confidence(),
+                        suggestion.reason()))
+                .toList();
+        return new MappingSuggestionPageResponse(items);
     }
 
     @GetMapping
@@ -247,6 +270,13 @@ public class MappingController {
     }
 
     public record MappingPageResponse(List<MappingResponse> items) {
+    }
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public record MappingSuggestionResponse(String sourceColumn, String targetAttribute, String transform, double confidence, String reason) {
+    }
+
+    public record MappingSuggestionPageResponse(List<MappingSuggestionResponse> items) {
     }
 
     @JsonInclude(JsonInclude.Include.NON_NULL)
