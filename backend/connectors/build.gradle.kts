@@ -12,5 +12,5 @@ dependencies {
   // The PostgreSQL driver is only needed at runtime; the transport talks to it through java.sql.
   runtimeOnly("org.postgresql:postgresql:42.7.12")
   // MS SQL Server (JDBC pull and consumer JDBC-write) is loaded the same way, through java.sql.
-  runtimeOnly("com.microsoft.sqlserver:mssql-jdbc:12.8.1.jre11")
+  runtimeOnly("com.microsoft.sqlserver:mssql-jdbc:13.4.0.jre11")
 }
