@@ -28,7 +28,7 @@ dependencies {
   // authentication downgrade affecting 42.7.4 up to (excluding) 42.7.12. This is a patch-level
   // bump of one runtime driver, not a framework upgrade.
   runtimeOnly("org.postgresql:postgresql:42.7.12")
-  runtimeOnly("com.microsoft.sqlserver:mssql-jdbc:12.8.1.jre11")
+  runtimeOnly("com.microsoft.sqlserver:mssql-jdbc:13.4.0.jre11")
   runtimeOnly("com.github.mwiede:jsch:0.2.22")
   runtimeOnly("io.minio:minio:8.5.17")
   runtimeOnly("com.hierynomus:smbj:0.14.0")
