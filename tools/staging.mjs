@@ -6,6 +6,7 @@
 // images and NO fallback/default passwords.
 //
 //   node tools/staging.mjs gen-secrets   # write a git-ignored deploy/.env (no values printed)
+//   node tools/staging.mjs ensure-secrets # append only newly introduced local secrets (no values printed)
 //   node tools/staging.mjs up            # validate -> render realm -> compose up --wait -> bootstrap
 //   node tools/staging.mjs status        # compose ps + health
 //   node tools/staging.mjs health        # alias of status
@@ -35,16 +36,21 @@ const RENDER_DIR = join(ROOT, "deploy", "staging", ".rendered", "keycloak-import
 const REALM_TEMPLATE = join(ROOT, "deploy", "staging", "keycloak", "datapulse-realm.template.json");
 const COMPOSE_FILES = ["-f", join(ROOT, "deploy", "compose.yaml"), "-f", join(ROOT, "deploy", "compose.staging.yaml")];
 
-// Fixed staging constant (not a secret): the in-network issuer every token carries and the
-// resource server validates. Injected so the base compose file's ${OIDC_ISSUER_URI:?} interpolates.
-const OIDC_ISSUER_URI = "http://localhost:8081/realms/datapulse";
+// Staging host ports. Defaults preserve the historical values; a machine whose 8080/8081 are
+// reserved (e.g. Windows Hyper-V excluded port ranges) states its own via the environment.
+// The issuer must be the browser-visible Keycloak URL: every token carries it and the resource
+// server validates it, so the realm hostname, application issuer and UI build all agree.
+const STAGING_WEB_PORT = process.env.STAGING_WEB_PORT || "8080";
+const STAGING_KEYCLOAK_PORT = process.env.STAGING_KEYCLOAK_PORT || "8081";
+const STAGING_WEB_ORIGIN = `http://localhost:${STAGING_WEB_PORT}`;
+const OIDC_ISSUER_URI = `http://localhost:${STAGING_KEYCLOAK_PORT}/realms/datapulse`;
 
 // Secrets that must be present. The DB secrets (+ keycloak store) must be mutually DISTINCT.
 const SECRET_VARS = [
   "POSTGRES_PASSWORD", "APP_DB_PASSWORD", "APP_WORKER_DB_PASSWORD", "APP_ADMIN_DB_PASSWORD",
   "KEYCLOAK_DB_PASSWORD", "KC_BOOTSTRAP_ADMIN_PASSWORD",
   "INGEST_USER_PASSWORD", "REVIEWER_USER_PASSWORD", "EXECUTOR_USER_PASSWORD", "TENANT2_USER_PASSWORD",
-  "INTEGRATION_USER_PASSWORD",
+  "INTEGRATION_USER_PASSWORD", "DELIVERY_ADMIN_USER_PASSWORD",
   // Consumer Delivery (P3-I3): confidential service-account clients (client_credentials).
   // CONSUMER_T2 is the tenant-2 consumer with the SAME mdm:consume scope (equal-scope
   // isolation evidence): identical authority, different tenant binding.
@@ -57,6 +63,7 @@ const REALM_PLACEHOLDERS = {
   __EXECUTOR_USER_PASSWORD__: "EXECUTOR_USER_PASSWORD",
   __TENANT2_USER_PASSWORD__: "TENANT2_USER_PASSWORD",
   __INTEGRATION_USER_PASSWORD__: "INTEGRATION_USER_PASSWORD",
+  __DELIVERY_ADMIN_USER_PASSWORD__: "DELIVERY_ADMIN_USER_PASSWORD",
   __CONSUMER_A_CLIENT_SECRET__: "CONSUMER_A_CLIENT_SECRET",
   __CONSUMER_B_CLIENT_SECRET__: "CONSUMER_B_CLIENT_SECRET",
   __CONSUMER_T2_CLIENT_SECRET__: "CONSUMER_T2_CLIENT_SECRET",
@@ -71,6 +78,7 @@ export const STAGING = {
   reviewerSub: "10000000-0000-0000-0000-000000000002",
   executorSub: "10000000-0000-0000-0000-000000000003",
   integrationSub: "10000000-0000-0000-0000-000000000004",
+  deliveryAdminSub: "10000000-0000-0000-0000-000000000005",
   tenant2Sub: "20000000-0000-0000-0000-000000000001",
   // Consumer Delivery confidential clients (client_credentials). The delivery-admin client holds
   // ONLY mdm:delivery-admin (no publication authority); consumers hold ONLY mdm:consume.
@@ -134,6 +142,7 @@ export function stagingPsql(sql, { user = "postgres", db = "datapulse" } = {}) {
 
 function renderRealm(env) {
   let realm = readFileSync(REALM_TEMPLATE, "utf8");
+  realm = realm.split("__STAGING_WEB_ORIGIN__").join(STAGING_WEB_ORIGIN);
   for (const [placeholder, varName] of Object.entries(REALM_PLACEHOLDERS)) {
     realm = realm.split(placeholder).join(env[varName]);
   }
@@ -157,6 +166,24 @@ function genSecrets() {
   writeFileSync(ENV_FILE, lines.join("\n") + "\n", "utf8");
   try { chmodSync(ENV_FILE, 0o600); } catch { /* windows best-effort */ }
   log(`wrote ${SECRET_VARS.length} secrets to deploy/.env (values not printed). Variables: ${SECRET_VARS.join(", ")}`);
+}
+
+// Schema evolution for the out-of-tree local secret file. Never rewrites existing values: this is
+// deliberately safe to run after a new staging identity/credential is introduced by the realm
+// template, without invalidating the current database or Keycloak store.
+function ensureSecrets() {
+  if (!existsSync(ENV_FILE)) die(`missing ${ENV_FILE}. Run: node tools/staging.mjs gen-secrets`);
+  const current = parseEnvFile(ENV_FILE);
+  const missing = SECRET_VARS.filter((name) => !current[name] || current[name].trim() === "");
+  if (missing.length === 0) {
+    log("all staging secrets already exist; nothing changed");
+    return;
+  }
+  const secret = () => randomBytes(24).toString("base64url");
+  const additions = missing.map((name) => `${name}=${secret()}`).join("\n");
+  writeFileSync(ENV_FILE, `${readFileSync(ENV_FILE, "utf8").replace(/\s*$/, "\n")}${additions}\n`, "utf8");
+  try { chmodSync(ENV_FILE, 0o600); } catch { /* windows best-effort */ }
+  log(`appended ${missing.length} newly required staging secrets (values not printed): ${missing.join(", ")}`);
 }
 
 // Bootstrap the DB-authoritative role binding the SoD acceptance needs: bind the staging
@@ -193,7 +220,7 @@ function up() {
   if (result.status !== 0) die("compose up did not become healthy; see logs: node tools/staging.mjs logs");
   bootstrapRoleBindings(env);
   status();
-  log("staging is up. Keycloak: http://localhost:8081  |  App/UI: http://localhost:8080  |  API: http://localhost:8080/api/v1");
+  log(`staging is up. Keycloak: http://localhost:${STAGING_KEYCLOAK_PORT}  |  App/UI: ${STAGING_WEB_ORIGIN}  |  API: ${STAGING_WEB_ORIGIN}/api/v1`);
 }
 
 function status() {
@@ -235,6 +262,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const [cmd, ...rest] = process.argv.slice(2);
   switch (cmd) {
     case "gen-secrets": genSecrets(); break;
+    case "ensure-secrets": ensureSecrets(); break;
     case "up": up(); break;
     case "status": case "health": status(); break;
     case "logs": logs(rest[0]); break;
@@ -242,7 +270,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     case "reset": reset(rest); break;
     case "accept": accept(); break;
     default:
-      process.stdout.write("usage: node tools/staging.mjs <gen-secrets|up|status|health|logs [svc]|down|reset --yes|accept>\n");
+      process.stdout.write("usage: node tools/staging.mjs <gen-secrets|ensure-secrets|up|status|health|logs [svc]|down|reset --yes|accept>\n");
       process.exit(cmd ? 1 : 0);
   }
 }

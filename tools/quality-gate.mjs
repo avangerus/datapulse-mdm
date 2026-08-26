@@ -535,7 +535,7 @@ function spawnsAsSubprocess(source, filename) {
 // probe (tools/delivery-v0030-upgrade.mjs; clean V0001..V0030 install + populated V0029 -> V0030 upgrade with
 // backfill byte-identity, end-to-end reclaim tombstone and child-delete guard), recorded by full-gate's
 // stageDeliveryUpgrade() with the same HMAC receipt discipline as "upgrade".
-const MANDATORY_STAGE_NAMES = ["probes", "probe-concurrency", "upgrade", "delivery-upgrade", "delivery-v0034-upgrade", "barrier", "ack-recovery", "bounded-gc-barrier", "presentation-acceptance", "presentation-upgrade", "ops-v0039-upgrade", "delivery-v0040-upgrade", "e2e", "numeric-corpus", ...(RELEASE ? ["capacity"] : [])];
+const MANDATORY_STAGE_NAMES = ["probes", "probe-concurrency", "upgrade", "delivery-upgrade", "delivery-v0034-upgrade", "barrier", "ack-recovery", "bounded-gc-barrier", "presentation-acceptance", "presentation-upgrade", "ops-v0039-upgrade", "delivery-v0040-upgrade", "e2e", "numeric-corpus", "connector-pg", "delivery-push", ...(RELEASE ? ["capacity"] : [])];
 const receiptsPathForRun = (runId) => join(tmpdir(), `datapulse-full-gate-receipts-${runId}.json`);
 
 // P3-I3-S3a-C2: child-proof stages. Their stage receipt is not self-attestable — it must be CAUSALLY
@@ -577,7 +577,7 @@ function gateMandatoryStagesPresent() {
   // gateBarrierWired / gateAckRecoveryWired (exact observed call + sha-pin + observeNonce anchor) and by
   // gateChildProofObservation (the wrapper's capture+observation discipline). Listing them in this generic
   // subprocess-token tripwire would be weaker, not stronger.
-  const requiredSpawnTargets = ["tools/e2e-phase1.mjs", "tools/probe-runner.mjs", "tools/probe-concurrency.mjs", "tools/upgrade-probe.mjs"];
+  const requiredSpawnTargets = ["tools/e2e-phase1.mjs", "tools/probe-runner.mjs", "tools/probe-concurrency.mjs", "tools/upgrade-probe.mjs", "tools/connector-pg-acceptance.mjs", "tools/delivery-push-acceptance.mjs"];
   for (const target of requiredSpawnTargets) {
     const filename = target.split("/").pop();
     if (!spawnsAsSubprocess(fullGate, filename)) {

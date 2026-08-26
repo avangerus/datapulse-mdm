@@ -5,3 +5,8 @@
 *.json text eol=lf
 *.java text eol=lf
 
+# Binary assets must not be line-normalized or diffed as text.
+*.png binary
+*.PNG binary
+*.xlsx binary
+*.XLSX binary

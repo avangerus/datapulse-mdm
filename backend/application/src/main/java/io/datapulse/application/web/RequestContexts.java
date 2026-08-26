@@ -66,15 +66,17 @@ public class RequestContexts {
     // subscription's status; a plain consumer sees only its own) rather than gate the whole endpoint.
     public boolean hasScope(Jwt jwt, String scope) {
         var claimed = jwt.getClaimAsString("scope");
-        if (claimed == null) {
-            return false;
-        }
-        for (var token : claimed.split(" ")) {
-            if (token.equals(scope)) {
-                return true;
+        if (claimed != null) {
+            for (var token : claimed.split(" ")) {
+                if (token.equals(scope)) return true;
             }
         }
-        return false;
+        // Deployments may bind a capability to a human/service account as a realm role rather
+        // than as a client-default scope. SecurityConfig maps mdm:* realm roles to the same
+        // SCOPE_* authorities; branch checks must use the same capability source or a role-bound
+        // delivery-admin would be treated as an ordinary consumer for status reads.
+        return jwt.getClaimAsStringList("realm_roles") != null
+                && jwt.getClaimAsStringList("realm_roles").contains(scope);
     }
 
     public CommandContext commandContext(Jwt jwt, UUID correlationId) {

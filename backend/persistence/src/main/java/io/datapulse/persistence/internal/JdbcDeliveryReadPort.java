@@ -123,6 +123,17 @@ public final class JdbcDeliveryReadPort implements DeliveryReadPort {
     }
 
     @Override
+    public List<AdminSubscriptionView> listAdminSubscriptions(TenantId tenantId) {
+        return db.inTransaction(tenantId, connection -> {
+            try (var statement = connection.prepareStatement(adminSubscriptionSql()); var rs = statement.executeQuery()) {
+                var rows = new ArrayList<AdminSubscriptionView>();
+                while (rs.next()) rows.add(readAdminSubscription(rs));
+                return List.copyOf(rows);
+            }
+        });
+    }
+
+    @Override
     public Optional<SubscriptionView> subscriptionForConsumer(TenantId tenantId, UUID consumerId, UUID subscriptionId) {
         return db.inTransaction(tenantId, connection -> {
             try (var statement = connection.prepareStatement(subscriptionSql("s.consumer_id = ? AND s.id = ?"))) {
@@ -330,6 +341,72 @@ public final class JdbcDeliveryReadPort implements DeliveryReadPort {
     }
 
     @Override
+    public Optional<DeliveryReadPort.ChannelView> deliveryChannel(TenantId tenantId, UUID subscriptionId) {
+        return db.inTransaction(tenantId, connection -> {
+            var sql = """
+                    SELECT id, channel_type, transport_config::text, format, active,
+                           last_generation, last_status, last_error_code, last_error_message, last_pushed_at
+                      FROM mdm_delivery.delivery_channel
+                     WHERE subscription_id = ?
+                    """;
+            try (var statement = connection.prepareStatement(sql)) {
+                statement.setObject(1, subscriptionId);
+                try (var resultSet = statement.executeQuery()) {
+                    if (!resultSet.next()) {
+                        return Optional.<DeliveryReadPort.ChannelView>empty();
+                    }
+                    var pushedAt = resultSet.getObject("last_pushed_at", OffsetDateTime.class);
+                    return Optional.of(new DeliveryReadPort.ChannelView(
+                            resultSet.getObject("id", UUID.class),
+                            resultSet.getString("channel_type"),
+                            JsonCodec.parseObject(resultSet.getString("transport_config")),
+                            resultSet.getString("format"),
+                            resultSet.getBoolean("active"),
+                            resultSet.getObject("last_generation", Long.class),
+                            resultSet.getString("last_status"),
+                            resultSet.getString("last_error_code"),
+                            resultSet.getString("last_error_message"),
+                            pushedAt == null ? null : pushedAt.toInstant()
+                    ));
+                }
+            }
+        });
+    }
+
+    @Override
+    public List<DeliveryReadPort.PushAttemptView> pushAttempts(TenantId tenantId, UUID subscriptionId, int limit) {
+        return db.inTransaction(tenantId, connection -> {
+            var sql = """
+                    SELECT id, snapshot_id, generation, status, error_code, error_message, bytes_written, pushed_at
+                      FROM mdm_delivery.delivery_push_attempt
+                     WHERE subscription_id = ?
+                     ORDER BY pushed_at DESC, id DESC
+                     LIMIT ?
+                    """;
+            try (var statement = connection.prepareStatement(sql)) {
+                statement.setObject(1, subscriptionId);
+                statement.setInt(2, limit);
+                try (var resultSet = statement.executeQuery()) {
+                    var rows = new ArrayList<DeliveryReadPort.PushAttemptView>();
+                    while (resultSet.next()) {
+                        rows.add(new DeliveryReadPort.PushAttemptView(
+                                resultSet.getObject("id", UUID.class),
+                                resultSet.getObject("snapshot_id", UUID.class),
+                                resultSet.getLong("generation"),
+                                resultSet.getString("status"),
+                                resultSet.getString("error_code"),
+                                resultSet.getString("error_message"),
+                                resultSet.getObject("bytes_written", Long.class),
+                                resultSet.getObject("pushed_at", OffsetDateTime.class).toInstant()
+                        ));
+                    }
+                    return rows;
+                }
+            }
+        });
+    }
+
+    @Override
     public List<QuarantineEntryView> listQuarantine(TenantId tenantId, String actorId) {
         return db.inTransaction(tenantId, actorId, connection -> {
             var sql = "SELECT master_entity_id, publication_decision_id, decided_by, decided_at"
@@ -365,6 +442,28 @@ public final class JdbcDeliveryReadPort implements DeliveryReadPort {
                          ORDER BY p.revision DESC LIMIT 1
                   ) pr ON true
                 """ + "WHERE " + where + " ORDER BY s.created_at";
+    }
+
+    private static String adminSubscriptionSql() {
+        return """
+                SELECT s.id, s.consumer_id, s.entity_type, s.active, s.target_freshness_seconds,
+                       pr.revision AS projection_revision,
+                       pr.contract_revision AS contract_revision,
+                       CASE
+                         WHEN pr.id IS NULL THEN 'MISSING'
+                         WHEN pr.validated_model_version IS NULL THEN 'QUARANTINED'
+                         ELSE 'VALID'
+                       END AS projection_state,
+                       pr.field_allowlist
+                  FROM mdm_delivery.delivery_subscription s
+                  LEFT JOIN LATERAL (
+                        SELECT p.id, p.revision, p.contract_revision, p.field_allowlist, p.validated_model_version
+                          FROM mdm_delivery.delivery_projection p
+                         WHERE p.subscription_id = s.id
+                         ORDER BY p.revision DESC LIMIT 1
+                  ) pr ON true
+                 ORDER BY s.created_at
+                """;
     }
 
     private static String snapshotSql(String where) {
@@ -404,6 +503,32 @@ public final class JdbcDeliveryReadPort implements DeliveryReadPort {
                 rs.getInt("target_freshness_seconds"),
                 rs.getInt("projection_revision"),
                 rs.getInt("contract_revision"));
+    }
+
+    static AdminSubscriptionView readAdminSubscription(ResultSet rs) throws SQLException {
+        return new AdminSubscriptionView(
+                rs.getObject("id", UUID.class),
+                rs.getObject("consumer_id", UUID.class),
+                rs.getString("entity_type"),
+                rs.getBoolean("active"),
+                rs.getInt("target_freshness_seconds"),
+                rs.getObject("projection_revision", Integer.class),
+                rs.getObject("contract_revision", Integer.class),
+                rs.getString("projection_state"),
+                readAllowlist(rs.getString("field_allowlist")));
+    }
+
+    static List<String> readAllowlist(String json) {
+        if (json == null) return null;
+        if (json.isBlank()) throw new IllegalStateException("delivery projection allowlist is blank");
+        var parsed = JsonCodec.parse(json);
+        if (!(parsed instanceof List<?> list)) throw new IllegalStateException("delivery projection allowlist is not an array");
+        var result = new ArrayList<String>(list.size());
+        for (var value : list) {
+            if (!(value instanceof String path)) throw new IllegalStateException("delivery projection allowlist contains a non-string path");
+            result.add(path);
+        }
+        return List.copyOf(result);
     }
 
     private static SnapshotView readSnapshot(ResultSet rs) throws SQLException {

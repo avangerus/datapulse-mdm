@@ -23,7 +23,9 @@ import { ENV_FILE, parseEnvFile } from "./staging.mjs";
 const PLAYWRIGHT_HOME = process.env.PLAYWRIGHT_HOME || join(homedir(), ".datapulse", "ui-acceptance");
 const { chromium } = createRequire(join(PLAYWRIGHT_HOME, "package.json"))("playwright");
 
-const APP = "http://localhost:8080";
+const APP_PORT = process.env.STAGING_WEB_PORT || "8080";
+const KEYCLOAK_PORT = process.env.STAGING_KEYCLOAK_PORT || "8081";
+const APP = `http://localhost:${APP_PORT}`;
 const env = parseEnvFile(ENV_FILE);
 if (!env["INGEST_USER_PASSWORD"] || env["INGEST_USER_PASSWORD"].trim() === ""
     || !env["INTEGRATION_USER_PASSWORD"] || env["INTEGRATION_USER_PASSWORD"].trim() === "") {
@@ -35,7 +37,7 @@ const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 const RAW_SCOPE_RE = /mdm:(read|ingest|steward|change|model)/;
 
 // ---- API bootstrap (admin action, not part of the user journey) -----------------------------------
-const KEYCLOAK = "http://localhost:8081/realms/datapulse/protocol/openid-connect/token";
+const KEYCLOAK = `http://localhost:${KEYCLOAK_PORT}/realms/datapulse/protocol/openid-connect/token`;
 const canonical = (value) => {
   if (value === null || typeof value !== "object") return JSON.stringify(value);
   if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
@@ -159,7 +161,11 @@ async function poll(description, probe, timeoutMs = 120000) {
 // one supplier with a malformed ИНН that raises an open quality issue. Returns the human names used.
 async function seed(tok) {
   const run = randomUUID().slice(0, 6);
-  const taxShared = "7704012345";
+  // Staging keeps its volume between runs. A fixed blocking key eventually trips the real
+  // maxClusterSize guard and makes this otherwise independent seed depend on old acceptance data.
+  // Keep the value a valid 10-digit tax id, but make it unique per run.
+  const taxTail = Number.parseInt(randomUUID().replace(/\D/gu, "").slice(0, 6) || "1", 10) % 1_000_000;
+  const taxShared = `7704${String(taxTail).padStart(6, "0")}`;
   const vektor = { extId: `ui-vektor-${run}`, name: "ООО Вектор", tax: taxShared };
   const vektorPlus = { extId: `ui-vektorplus-${run}`, name: "ООО Вектор Плюс", tax: taxShared };
   const kaskad = { extId: `ui-kaskad-${run}`, name: "ООО Каскад", tax: `77-BROKEN-${run}` };
@@ -207,7 +213,7 @@ async function fillKeycloakFormIfPresent(page, username = "ingest-user", passwor
   await page.locator("#username").fill(username);
   await page.locator("#password").fill(password); // never logged
   await page.locator("#kc-login, #kc-form-login button[type=submit], input[type=submit]").first().click();
-  await page.waitForURL(/localhost:8080/, { timeout: 20000 });
+  await page.waitForURL(new RegExp(`localhost:${APP_PORT}/`), { timeout: 20000 });
   await page.waitForLoadState("networkidle");
   return true;
 }
@@ -281,12 +287,12 @@ async function run() {
     if (RAW_SCOPE_RE.test(overview)) fail(`на Обзоре виден сырой scope-код: ${overview.match(RAW_SCOPE_RE)?.[0]}`);
     check("Обзор: человекочитаемое имя пользователя, без UUID и raw-scope", true, `пользователь «${userName}»`);
 
-    // 3b. No dead-end sections in the main navigation: Publications (no delivery API) and source
-    // onboarding (no schema-driven ingestion) are deferred to P3-I2 and must be absent from the sidebar.
+    // 3b. This steward token has no delivery-admin/consume scope, so the delivery workspace is not
+    // shown in its navigation. Source onboarding remains a separate configure-only contour.
     const nav = (await page.locator(".dp-sidebar").innerText()).trim();
-    if (/Публикации/.test(nav)) fail("в навигации остался тупиковый раздел «Публикации»");
+    if (/Публикации/.test(nav)) fail("в навигации показана публикация без delivery scope");
     if (/Источники и загрузки|Администрирование/.test(nav)) fail("в навигации остался отложенный раздел загрузки источников");
-    check("в навигации нет тупиковых разделов (Публикации/Источники убраны, отложены в P3-I2)", true, "чистая IA стюарда");
+    check("навигация учитывает delivery scope и не показывает чужой контур", true, "чистая IA стюарда");
 
     // 4 + 5. Open the master-records list, search an existing supplier, open the card by click (no UUID).
     await searchAndOpen(page, "Вектор", vektor.name);
@@ -374,8 +380,9 @@ async function run() {
     if (!["input", "select", "textarea"].includes(newValueTag)) fail(`поле «Новое значение» не редактор значения (тег ${newValueTag})`);
     check("field-control формы заявки: атрибут=select, текущее=read-only, новое=редактор значения", true, `новое значение = <${newValueTag}>`);
     await changeField.selectOption("legalAddress");
-    await cr.getByText("Составное значение пока нельзя изменить в этой форме.", { exact: false }).waitFor({ state: "visible", timeout: 10000 });
-    if (await cr.getByLabel(/^Новое значение для/).count()) fail("для составного атрибута показан редактор нового значения");
+    await cr.getByText("Составное значение меняется атомарно", { exact: false }).waitFor({ state: "visible", timeout: 10000 });
+    if (await cr.getByLabel(/^Новое значение для/).count()) fail("для составного атрибута показан raw JSON-редактор без вложенной схемы");
+    check("structured-значение остаётся безопасно атомарным без неподдержанной вложенной схемы", true, "legalAddress → честное объяснение ограничения");
     await changeField.selectOption("legalName");
     const legalNameValueControl = cr.getByLabel(/^Новое значение для/).first();
     await legalNameValueControl.waitFor({ state: "visible", timeout: 10000 });
@@ -457,10 +464,11 @@ async function run() {
 
     // R2-4..5. Direct #/publications MUST NOT show the dead-end placeholder; redirect to Обзор.
     await setHash("#/publications");
-    await waitHash("#/overview");
+    await page.waitForFunction(() => window.location.hash.startsWith("#/overview?notice="), undefined, { timeout: 10000 });
     const afterPublications = await visibleText(page);
-    if (/Раздел в разработке|Публикаци/.test(afterPublications)) fail("прямой #/publications показал тупик «Раздел в разработке»");
-    check("прямой #/publications недоступен (redirect на Обзор, без тупика)", true, "redirect -> #/overview");
+    if (/Раздел в разработке/.test(afterPublications)) fail("прямой #/publications показал тупик «Раздел в разработке»");
+    if (!/отдельной human identity с ролью управления доставкой/.test(afterPublications)) fail("redirect публикаций не объяснил, какая identity нужна для доступа");
+    check("прямой #/publications объясняет delivery-admin redirect и возвращает на Обзор", true, "redirect -> #/overview?notice=…");
 
     // R2-6..8,12. Open a record's Дубли tab -> scoped queue with a visible filter chip naming the record; no UUID.
     await searchAndOpen(page, "Вектор", vektor.name);
@@ -548,7 +556,7 @@ async function run() {
         fail("в таблице карантина не показан счётчик повторных возвратов");
       const firstRow = operatorPage.locator("table tbody tr").first();
       const rowText = await firstRow.innerText();
-      if (!/Объект|Бизнес-объект недоступен/u.test(rowText))
+      if (!/Объект|Исходная запись|Бизнес-объект недоступен/u.test(rowText))
         fail("в карантине нет человекочитаемой ссылки на бизнес-объект или безопасного fallback");
       if (!/Проверьте|Сначала восстановите|Тип отказа не распознан|Обработчик стабильно/.test(rowText))
         fail("в карантине нет понятной диагностической подсказки для оператора");

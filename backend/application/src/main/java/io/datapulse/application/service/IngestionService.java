@@ -4,11 +4,13 @@ import io.datapulse.kernel.CanonicalJson;
 import io.datapulse.kernel.CommandContext;
 import io.datapulse.kernel.Digests;
 import io.datapulse.kernel.JsonValueDomain;
+import io.datapulse.controlplane.api.EntityModel;
 import io.datapulse.sourcedata.api.NormalizationPipeline;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import org.springframework.stereotype.Service;
 
@@ -94,6 +96,9 @@ public class IngestionService {
             String reason
     ) {
         var preparedRecords = new ArrayList<Map<String, Object>>();
+        // N+1 remediation (audit B5): one published-model lookup per distinct entity type per batch,
+        // not one per record.
+        var modelCache = new HashMap<String, Optional<EntityModel>>();
         for (var record : records) {
             // All records are validated (and checksum-verified) before the single atomic command is issued,
             // so one unstorable record aborts the whole load with zero DB side effects.
@@ -104,7 +109,8 @@ public class IngestionService {
                         "checksum mismatch: client sent " + record.checksum() + " but the canonical payload hashes to " + canonicalChecksum);
             }
             var canonicalEntityType = record.sourceEntityType();
-            var model = models.publishedModel(context.tenantId(), canonicalEntityType);
+            var model = modelCache.computeIfAbsent(
+                    canonicalEntityType, type -> models.publishedModel(context.tenantId(), type));
             var normalizedPayload = model
                     .map(entityModel -> NormalizationPipeline.normalize(entityModel, record.payload()).normalizedPayload())
                     .orElse(record.payload());

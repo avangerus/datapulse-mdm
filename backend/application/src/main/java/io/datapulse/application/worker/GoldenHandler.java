@@ -58,10 +58,9 @@ public class GoldenHandler {
             return;
         }
         var memberTypes = new HashSet<String>();
-        for (var member : members) {
-            worker.latestSourceVersion(tenantId, member.sourceRecordId())
-                    .map(WorkerReadPort.SourceVersionRow::canonicalEntityType)
-                    .ifPresent(memberTypes::add);
+        for (var row : worker.latestSourceVersions(
+                tenantId, members.stream().map(WorkerReadPort.MemberRow::sourceRecordId).toList()).values()) {
+            memberTypes.add(row.canonicalEntityType());
         }
         var entityType = memberTypes.stream().findFirst().orElse(null);
         if (entityType == null) {
@@ -77,8 +76,12 @@ public class GoldenHandler {
                         member.sourceSystem(),
                         rankOf(member.sourceSystem()),
                         member.receivedAt(),
+                        // There is no persisted "manually verified" signal in the product yet:
+                        // machine-derived facts are honestly unverified. The survivorship strategy
+                        // mostRecentVerified stays intentionally inert until a steward confirmation
+                        // signal exists (product decision, not something to fake here).
                         false,
-                        member.originalPayload()))
+                        member.normalizedPayload()))
                 .toList();
         var activeOverrides = overrides.activeOverrides(tenantId, masterEntityId).stream()
                 .map(view -> new ManualOverride(view.overrideId(), view.attributePath(), view.value(), view.lockedBy(), view.reason(), view.lockedAt()))

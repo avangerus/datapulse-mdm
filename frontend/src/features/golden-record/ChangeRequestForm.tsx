@@ -93,7 +93,7 @@ export function ChangeRequestForm(props: ChangeRequestFormProps) {
           const type = props.attributeType(row.attribute);
           const structured = isStructured(type);
           return (
-            <div key={row.id} className="dp-filters" style={{ alignItems: "flex-end" }}>
+            <div key={row.id} className="dp-filters dp-align-end">
               <Field label="Что меняем">
                 <select value={row.attribute} onChange={(event) => updateRow(row.id, { attribute: event.target.value, newValue: "" })}>
                   {attributes.map((attribute) => (
@@ -108,7 +108,7 @@ export function ChangeRequestForm(props: ChangeRequestFormProps) {
               </Field>
               <Field label="Новое значение *">
                 {structured ? (
-                  <p className="dp-field-hint">Составное значение пока нельзя изменить в этой форме. Редактор будет добавлен после 1.0.</p>
+                  <p className="dp-field-hint">Составное значение меняется атомарно согласованным интеграционным потоком. Опубликованная модель не содержит вложенной схемы для безопасного редактора.</p>
                 ) : (
                   <SchemaField
                     type={inferFieldType(current)}
@@ -144,7 +144,7 @@ export function ChangeRequestForm(props: ChangeRequestFormProps) {
 
       <details className="dp-tech">
         <summary>Технический режим (JSON Patch)</summary>
-        <p className="dp-field-hint">Так изменение уходит в API. Редактировать вручную не нужно; структурированные значения в заявку не включаются.</p>
+        <p className="dp-field-hint">Так изменение уходит в API. Редактировать вручную не нужно; составные значения не включаются без опубликованной вложенной схемы.</p>
       </details>
 
       <div className="dp-actions">

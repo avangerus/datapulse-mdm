@@ -38,28 +38,34 @@ function featureAttribute(ruleId: string): string {
 type Reason = Readonly<{ text: string; tone: "ok" | "warn" | "danger" }>;
 
 // Turn matcher explanations into plain-language reasons («<attribute label> совпадает / похоже на 91% /
-// различается») using the MODEL's attribute labels. No feature ids, weights or fractional scores here —
-// those go to the technical block.
+// различается») using the MODEL's attribute labels. Policy and rule versions are shown as a short
+// caption, not as raw ids. Feature weights and fractional scores go to the technical block.
 function naturalReasons(
   explanations: readonly MatchExplanation[],
   attributeLabel: (name: string) => string,
-): readonly Reason[] {
+): readonly { reason: Reason; policy: string }[] {
   return explanations.map((explanation) => {
     const attribute = attributeLabel(featureAttribute(explanation.ruleId));
-    switch (explanation.feature) {
-      case "exact":
-        return explanation.value >= 1
-          ? { text: `${attribute} совпадает`, tone: "ok" as const }
-          : { text: `${attribute} различается`, tone: "warn" as const };
-      case "similarity":
-        return { text: `${attribute} похоже на ${Math.round(explanation.value * 100)}%`, tone: "ok" as const };
-      case "conflict":
-        return explanation.value > 0
-          ? { text: `${attribute} различается — это конфликт`, tone: "danger" as const }
-          : { text: `${attribute} без конфликта`, tone: "ok" as const };
-      default:
-        return { text: `${attribute}: совпадение учтено`, tone: "ok" as const };
-    }
+    const reason: Reason = (() => {
+      switch (explanation.feature) {
+        case "exact":
+          return explanation.value >= 1
+            ? { text: `${attribute} совпадает`, tone: "ok" as const }
+            : { text: `${attribute} различается`, tone: "warn" as const };
+        case "similarity":
+          return { text: `${attribute} похоже на ${Math.round(explanation.value * 100)}%`, tone: "ok" as const };
+        case "conflict":
+          return explanation.value > 0
+            ? { text: `${attribute} различается — это конфликт`, tone: "danger" as const }
+            : { text: `${attribute} без конфликта`, tone: "ok" as const };
+        default:
+          return { text: `${attribute}: совпадение учтено`, tone: "ok" as const };
+      }
+    })();
+    const policy = explanation.policyVersion === undefined
+      ? ""
+      : `Политика ${explanation.policyVersion} · правило ${explanation.ruleId} v${explanation.ruleVersion ?? 1}`;
+    return { reason, policy };
   });
 }
 
@@ -134,10 +140,11 @@ function MatchCaseView(props: Readonly<{ matchCase: MatchCase; matchCaseId: stri
                   <EmptyState message="Пояснений нет" />
                 ) : (
                   <ul className="dp-reasons">
-                    {reasons.map((reason, index) => (
+                    {reasons.map(({ reason, policy }, index) => (
                       <li key={index}>
                         <Badge tone={reason.tone}>{reason.tone === "danger" ? "конфликт" : reason.tone === "warn" ? "отличие" : "сходство"}</Badge>{" "}
                         {reason.text}
+                        {policy === "" ? null : <span className="dp-caption"> · {policy}</span>}
                       </li>
                     ))}
                   </ul>

@@ -42,9 +42,14 @@ public interface OpsReadPort {
             long retryingEvents) {
     }
 
+    record SourceFreshness(long sourcesTotal, long staleSources, double oldestStaleSeconds) {
+    }
+
     List<BacklogEntry> pipelineBacklog();
 
     DeliverySummary deliverySummary();
 
     List<QuarantineEntry> pipelineQuarantine();
+
+    SourceFreshness sourceFreshness();
 }

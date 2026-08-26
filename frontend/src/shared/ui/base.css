@@ -47,6 +47,16 @@ a:hover {
   text-decoration: underline;
 }
 
+/* Layout utilities — one source of truth for the recurring spacings and rows. */
+.dp-mt-0 { margin-top: 0; }
+.dp-mt-s { margin-top: 12px; }
+.dp-mb-s { margin-bottom: 12px; }
+.dp-block { display: block; }
+.dp-row { display: flex; gap: 8px; align-items: center; }
+.dp-row-wrap { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.dp-align-end { align-items: flex-end; }
+.dp-maxw-s { max-width: 300px; }
+
 code {
   font-family: "Cascadia Mono", Consolas, monospace;
   font-size: 0.9em;
@@ -248,6 +258,19 @@ code {
   gap: 16px;
 }
 
+.dp-pre {
+  margin: 0;
+  padding: 12px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: var(--dp-surface-muted, rgba(0, 0, 0, 0.035));
+  border-radius: 8px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
 @media (max-width: 900px) {
   .dp-grid-2 {
     grid-template-columns: 1fr;
@@ -311,6 +334,71 @@ summary:focus-visible {
   border-color: var(--dp-danger);
 }
 
+.dp-checklist {
+  border: 1px solid var(--dp-border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  margin: 12px 0;
+}
+
+.dp-checklist legend {
+  padding: 0 4px;
+  color: var(--dp-muted);
+  font-size: 13px;
+}
+
+.dp-checklist label {
+  color: var(--dp-text);
+  font-size: 13px;
+}
+
+.dp-checklist .dp-field-hint {
+  flex-basis: 100%;
+}
+
+.dp-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin: 10px 0;
+}
+
+.dp-summary-grid > div {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.dp-subscription-card {
+  border-top: 1px solid var(--dp-border);
+  padding: 16px 0;
+}
+
+.dp-subscription-card:first-child {
+  border-top: 0;
+  padding-top: 0;
+}
+
+.dp-subscription-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  align-items: flex-start;
+}
+
+.dp-subscription-head h3 {
+  margin-top: 0;
+}
+
+@media (max-width: 640px) {
+  .dp-summary-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
 /* Technical details (UUIDs / codes) hidden from the primary reading flow. */
 .dp-tech {
   margin-top: 12px;
@@ -351,6 +439,33 @@ summary:focus-visible {
   align-items: center;
   flex-wrap: wrap;
   word-break: break-all;
+}
+
+.dp-tech-row dd code {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+
+.dp-tech {
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+/* Inside a table cell the two-column technical details must NOT widen the auto-layout column:
+   stack label/value vertically so the cell's min-content stays about the label width, and the
+   long UUID wraps inside the existing column instead of pushing the whole table wider. */
+.dp-table .dp-tech {
+  padding: 8px 10px;
+}
+
+.dp-table .dp-tech-row {
+  grid-template-columns: 1fr;
+  gap: 2px;
+}
+
+.dp-table .dp-tech-row dd {
+  align-items: flex-start;
 }
 
 @media (max-width: 640px) {

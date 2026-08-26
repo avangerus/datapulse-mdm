@@ -77,6 +77,43 @@ export function canConfigureSources(): boolean {
   return sessionIdentity()?.realmRoles.includes("mdm:configure") ?? false;
 }
 
+// Delivery UI visibility mirrors the backend scopes. Realm roles are accepted as a local
+// convenience for deployments that expose product capabilities as realm roles; the API remains
+// authoritative and will still return 403 when the token is not allowed to perform an operation.
+export function canManageDelivery(): boolean {
+  const identity = sessionIdentity();
+  return identity?.scopes.includes("mdm:delivery-admin") === true || identity?.realmRoles.includes("mdm:delivery-admin") === true;
+}
+
+// Whether the current user may submit change requests (backend authority SCOPE_mdm:change).
+// Visibility-only: the API remains the authoritative boundary and still returns 403 on a
+// token without the capability.
+export function canSubmitChanges(): boolean {
+  const identity = sessionIdentity();
+  return identity?.scopes.includes("mdm:change") === true || identity?.realmRoles.includes("mdm:change") === true;
+}
+
+// Approve/reject/publish authority (backend SCOPE_mdm:steward). Visibility-only.
+export function canDecideChanges(): boolean {
+  const identity = sessionIdentity();
+  return identity?.scopes.includes("mdm:steward") === true || identity?.realmRoles.includes("mdm:steward") === true;
+}
+
+// Publishing a policy version requires the model capability AND a data steward; the API also
+// enforces that the publisher differs from the draft author. Visibility-only.
+export function canPublishPolicies(): boolean {
+  const identity = sessionIdentity();
+  const hasModel = identity?.scopes.includes("mdm:model") === true || identity?.realmRoles.includes("mdm:model") === true;
+  return hasModel && canDecideChanges();
+}
+
+// The policy screen needs the model capability (create/publish drafts). Visibility-only.
+export function canManagePolicies(): boolean {
+  const identity = sessionIdentity();
+  return identity?.scopes.includes("mdm:model") === true || identity?.realmRoles.includes("mdm:model") === true;
+}
+
+
 // Non-secret identity derived from the access token for display on the Обзор screen. A human-readable
 // name (from preferred_username / name / given+family) is exposed for display; the subject UUID and raw
 // scope codes are kept for the «Технические сведения» block. The token itself is never exposed.

@@ -32,8 +32,12 @@
 import { randomUUID, createHash } from "node:crypto";
 import { ENV_FILE, parseEnvFile, stagingPsql, STAGING } from "./staging.mjs";
 
-const APP = "http://localhost:8080";
-const KEYCLOAK = "http://localhost:8081/realms/datapulse/protocol/openid-connect/token";
+// Staging host ports are parameterisable (Windows Hyper-V reserves 8080/8081 on some machines);
+// defaults preserve the historical values.
+const APP_PORT = process.env.STAGING_WEB_PORT || "8080";
+const KEYCLOAK_PORT = process.env.STAGING_KEYCLOAK_PORT || "8081";
+const APP = `http://localhost:${APP_PORT}`;
+const KEYCLOAK = `http://localhost:${KEYCLOAK_PORT}/realms/datapulse/protocol/openid-connect/token`;
 const env = parseEnvFile(ENV_FILE);
 for (const name of ["INTEGRATION_USER_PASSWORD", "INGEST_USER_PASSWORD", "REVIEWER_USER_PASSWORD", "EXECUTOR_USER_PASSWORD"]) {
   if (!env[name] || env[name].trim() === "") { console.error(`demo-seed: staging env missing ${name}`); process.exit(1); }

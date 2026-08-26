@@ -71,6 +71,16 @@ groups:
           summary: "A pipeline event is held in terminal quarantine"
           runbook: "runbooks/incident-pipeline-quarantine.md"
 
+  - name: datapulse-connectors
+    rules:
+      - alert: DataPulseSourceFreshnessStale
+        expr: datapulse_connectors_source_freshness_stale > 0
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "A JDBC-pull source has not delivered data within its declared freshness window — silence is not success"
+          runbook: "runbooks/incident-delivery-freshness.md"
+
   - name: datapulse-delivery
     rules:
       - alert: DataPulseDeliveryStale

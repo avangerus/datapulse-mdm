@@ -1,0 +1,142 @@
+services:
+  # Throwaway source PostgreSQL used by tools/connector-pg-acceptance.mjs to prove the JDBC pull
+  # path end to end. It lives only on the internal backend network; the application reaches it as
+  # source-db:5432, and no host port is ever exposed.
+  source-db:
+    image: postgres:18.4-alpine3.23
+    environment:
+      POSTGRES_DB: source
+      POSTGRES_USER: source_owner
+      POSTGRES_PASSWORD: ${SOURCE_DB_PASSWORD:?SOURCE_DB_PASSWORD is required}
+    volumes:
+      - ../tools/connector-pg-init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid
+      - /run/postgresql:size=16m,noexec,nosuid
+    user: "999:999"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U source_owner -d source"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    networks: [backend]
+    restart: unless-stopped
+
+  source-sftp:
+    image: atmoz/sftp:alpine
+    command:
+      - source:reader_pw:1001:1001::/exports
+      - consumer:csf_pw:1002:1002:/outbound
+    volumes:
+      - ../tools/connector-sftp-init:/home/source/exports:ro
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid
+    security_opt:
+      - no-new-privileges:true
+    networks: [backend]
+    restart: unless-stopped
+
+  source-s3:
+    image: minio/minio:RELEASE.2025-07-23T15-54-02Z
+    command: server /data --console-address :9001
+    environment:
+      MINIO_ROOT_USER: datapulse
+      MINIO_ROOT_PASSWORD: ${S3_SECRET:?S3_SECRET is required}
+    volumes:
+      - s3-data:/data
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    networks: [backend]
+    restart: unless-stopped
+
+  source-s3-init:
+    image: minio/mc:RELEASE.2025-03-12T17-29-24Z
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >
+        until mc alias set local http://source-s3:9000 datapulse "$${S3_SECRET}" >/dev/null 2>&1; do sleep 1; done;
+        mc mb --ignore-existing local/counterparties &&
+        mc cp /init/counterparties.ndjson /init/counterparties.json /init/counterparties.xlsx local/counterparties/ &&
+        tail -f /dev/null
+    environment:
+      S3_SECRET: ${S3_SECRET:?S3_SECRET is required}
+    volumes:
+      - ../tools/connector-s3-init:/init:ro
+    depends_on:
+      source-s3:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "mc", "ls", "local/counterparties"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 5s
+    networks: [backend]
+    restart: unless-stopped
+
+  # Throwaway SMB/CIFS server used by tools/connector-pg-acceptance.mjs to prove the file-smb
+  # pull path end to end. The share is read-only for the source account and lives only on the
+  # internal backend network.
+  source-smb:
+    image: ghcr.io/servercontainers/samba:smbd-only-a3.24.1-s4.23.8-r0
+    environment:
+      ACCOUNT_source: ${SOURCE_SMB_PASSWORD:?SOURCE_SMB_PASSWORD is required}
+      SAMBA_GLOBAL_CONFIG_min_SPACE_protocol: SMB2
+      SAMBA_VOLUME_CONFIG_share: |
+        [share]
+        path = /exports
+        valid users = source
+        read only = yes
+        browseable = yes
+    volumes:
+      - ../tools/connector-smb-init:/exports:ro
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "grep -q ':01BD ' /proc/net/tcp"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+    networks: [backend]
+    restart: unless-stopped
+
+  # Throwaway JSON API used by tools/connector-pg-acceptance.mjs to prove the rest-api poll path.
+  rest-stub:
+    image: node:24.18.0-alpine3.23
+    command: ["node", "/stub/rest-stub.mjs"]
+    volumes:
+      - ../tools/connector-rest-stub.mjs:/stub/rest-stub.mjs:ro
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid
+    security_opt:
+      - no-new-privileges:true
+    networks: [backend]
+    restart: unless-stopped
+
+  application:
+    environment:
+      CONNECTORS_POLL_INTERVAL_MS: "1000"
+      # Secret value used only by the acceptance stack. In production the operator supplies the
+      # same-named variable from a protected source; the value never enters the database or API.
+      DATAPULSE_CONNECTOR_SECRET_SOURCE_PG: ${SOURCE_PG_PASSWORD:?SOURCE_PG_PASSWORD is required}
+      DATAPULSE_CONNECTOR_SECRET_S3_SECRET: ${S3_SECRET:?S3_SECRET is required}
+      DATAPULSE_CONNECTOR_SECRET_SOURCE_SMB: ${SOURCE_SMB_PASSWORD:?SOURCE_SMB_PASSWORD is required}
+
+volumes:
+  s3-data:

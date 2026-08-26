@@ -101,6 +101,9 @@ async function request<T>(
     throw new Error(`HTTP ${response.status} ${response.statusText || "request failed"} (empty response)`);
   }
   if (decoded === undefined && response.status !== 204) {
+    if (response.status === 401 || response.status === 403) {
+      throw new Error(`Нет прав на это действие (HTTP ${response.status}). Войдите под учётной записью с нужной ролью.`);
+    }
     throw new Error(`HTTP ${response.status} returned an empty response where JSON was expected`);
   }
   const etag = response.headers.get("ETag");

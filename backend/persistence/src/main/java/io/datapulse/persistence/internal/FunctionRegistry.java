@@ -101,11 +101,13 @@ public final class FunctionRegistry {
                     new SqlParam("p_left_source_record_id", Kind.UUID),
                     new SqlParam("p_right_source_record_id", Kind.UUID),
                     new SqlParam("p_reason", Kind.TEXT))),
-            // The single lifecycle-transition entrypoint. The base calculate_golden_record and
-            // publish_golden_record are no longer reachable from the application (also REVOKEd
-            // from app_runtime in V0014); intermediate golden calculation goes through the
-            // atomic calculate-golden-record-with-issues wrapper used by the worker.
-            Map.entry("transition-lifecycle", binding("mdm_api.transition_lifecycle",
+            // The single lifecycle-transition entrypoint (W7 V0070): transition_lifecycle_guarded
+            // performs the archive link-integrity check (restrict/flag) and delegates to the frozen
+            // base function. The base calculate_golden_record and publish_golden_record are no
+            // longer reachable from the application (also REVOKEd from app_runtime in V0014);
+            // intermediate golden calculation goes through the atomic
+            // calculate-golden-record-with-issues wrapper used by the worker.
+            Map.entry("transition-lifecycle", binding("mdm_api.transition_lifecycle_guarded",
                     new SqlParam("p_master_entity_id", Kind.UUID),
                     new SqlParam("p_event", Kind.TEXT),
                     new SqlParam("p_base_version", Kind.BIGINT),
@@ -126,7 +128,8 @@ public final class FunctionRegistry {
                     new SqlParam("p_quality_score", Kind.NUMERIC),
                     new SqlParam("p_lifecycle_state", Kind.TEXT),
                     new SqlParam("p_reason", Kind.TEXT))),
-            Map.entry("merge-match-case", binding("mdm_api.merge_match_case",
+            // W7 V0069: redirect-aware merge wrapper (frozen base + append-only redirect map).
+            Map.entry("merge-match-case", binding("mdm_api.merge_match_case_with_redirect",
                     new SqlParam("p_match_case_id", Kind.UUID),
                     new SqlParam("p_target_master_entity_id", Kind.UUID),
                     new SqlParam("p_reason", Kind.TEXT))),
@@ -134,7 +137,8 @@ public final class FunctionRegistry {
                     new SqlParam("p_match_case_id", Kind.UUID),
                     new SqlParam("p_resolution", Kind.TEXT),
                     new SqlParam("p_reason", Kind.TEXT))),
-            Map.entry("unmerge-entity", binding("mdm_api.unmerge_entity",
+            // W7 V0069: redirect-aware unmerge wrapper (interval closure + T31 ambiguity queue).
+            Map.entry("unmerge-entity", binding("mdm_api.unmerge_entity_with_redirect",
                     new SqlParam("p_master_entity_id", Kind.UUID),
                     new SqlParam("p_source_record_ids", Kind.UUID_ARRAY),
                     new SqlParam("p_reason", Kind.TEXT))),
@@ -193,6 +197,38 @@ public final class FunctionRegistry {
             Map.entry("activate-mapping-version", binding("mdm_api.activate_mapping_version",
                     new SqlParam("p_mapping_version_id", Kind.UUID),
                     new SqlParam("p_reason", Kind.TEXT))),
+            Map.entry("save-source-transport", binding("mdm_api.save_source_transport",
+                    new SqlParam("p_source_system_id", Kind.UUID),
+                    new SqlParam("p_transport_config", Kind.JSONB),
+                    new SqlParam("p_schedule_seconds", Kind.INTEGER),
+                    new SqlParam("p_freshness_expected_seconds", Kind.INTEGER),
+                    new SqlParam("p_reason", Kind.TEXT))),
+            Map.entry("enqueue-connector-run", binding("mdm_api.enqueue_connector_run",
+                    new SqlParam("p_source_object_id", Kind.UUID),
+                    new SqlParam("p_reason", Kind.TEXT))),
+            Map.entry("save-connector-profile", binding("mdm_api.save_connector_profile",
+                    new SqlParam("p_source_object_id", Kind.UUID),
+                    new SqlParam("p_profile", Kind.JSONB),
+                    new SqlParam("p_drift", Kind.JSONB),
+                    new SqlParam("p_reason", Kind.TEXT))),
+            // W5 (proposed pgvector stack): persist the current embedding of a source record.
+            Map.entry("upsert-embedding", binding("mdm_api.upsert_embedding",
+                    new SqlParam("p_source_record_id", Kind.UUID),
+                    new SqlParam("p_source_record_version_id", Kind.UUID),
+                    new SqlParam("p_model_id", Kind.TEXT),
+                    new SqlParam("p_model_version", Kind.BIGINT),
+                    new SqlParam("p_vector", Kind.JSONB))),
+            Map.entry("create-mastering-policy-draft", binding("mdm_api.create_mastering_policy_draft",
+                    new SqlParam("p_domain", Kind.TEXT),
+                    new SqlParam("p_entity_type", Kind.TEXT),
+                    new SqlParam("p_component_versions", Kind.JSONB),
+                    new SqlParam("p_reason", Kind.TEXT))),
+            Map.entry("publish-mastering-policy-version", binding("mdm_api.publish_mastering_policy_version",
+                    new SqlParam("p_policy_id", Kind.UUID),
+                    new SqlParam("p_reason", Kind.TEXT))),
+            Map.entry("reapply-mastering-policy", binding("mdm_api.reapply_mastering_policy",
+                    new SqlParam("p_policy_id", Kind.UUID),
+                    new SqlParam("p_reason", Kind.TEXT))),
             // Consumer Delivery (V0024): publication withdrawal + consumer/subscription/projection
             // registry + consistent-cut snapshot build. All postgres-owned SECURITY DEFINER.
             Map.entry("approve-withdrawal", binding("mdm_api.approve_withdrawal",
@@ -221,7 +257,8 @@ public final class FunctionRegistry {
                     new SqlParam("p_subscription_id", Kind.UUID),
                     new SqlParam("p_field_allowlist", Kind.JSONB),
                     new SqlParam("p_contract_revision", Kind.INTEGER))),
-            Map.entry("build-delivery-snapshot", binding("mdm_api.build_delivery_snapshot",
+            // W7 V0071: enriched snapshot (links = {id, display}, hierarchy = parent + path).
+            Map.entry("build-delivery-snapshot", binding("mdm_api.build_delivery_snapshot_v2",
                     new SqlParam("p_consumer_id", Kind.UUID),
                     new SqlParam("p_subscription_id", Kind.UUID))),
             // Consumer Delivery acknowledgement (V0029, P3-I3-S2 correction): append-only
@@ -235,7 +272,18 @@ public final class FunctionRegistry {
                     new SqlParam("p_snapshot_id", Kind.UUID),
                     new SqlParam("p_outcome", Kind.TEXT),
                     new SqlParam("p_error_code", Kind.TEXT),
-                    new SqlParam("p_error_message", Kind.TEXT)))
+                    new SqlParam("p_error_message", Kind.TEXT))),
+            // Managed push delivery channels (V0058/V0059): operator-configured channel
+            // configuration and manual/scheduled push enqueueing.
+            Map.entry("save-delivery-channel", binding("mdm_api.save_delivery_channel",
+                    new SqlParam("p_subscription_id", Kind.UUID),
+                    new SqlParam("p_channel_type", Kind.TEXT),
+                    new SqlParam("p_transport_config", Kind.JSONB),
+                    new SqlParam("p_format", Kind.TEXT),
+                    new SqlParam("p_reason", Kind.TEXT))),
+            Map.entry("enqueue-delivery-push", binding("mdm_api.enqueue_delivery_push",
+                    new SqlParam("p_subscription_id", Kind.UUID),
+                    new SqlParam("p_reason", Kind.TEXT)))
     );
 
     private FunctionRegistry() {

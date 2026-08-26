@@ -27,10 +27,12 @@ const COMPOSE_FILES = ["-f", join(ROOT, "deploy", "compose.yaml"), "-f", join(RO
 
 // Fixed staging constant (not a secret) — browser-visible issuer carried by every token.
 // The application fetches JWKS over the private compose-network URI configured in the overlay.
-const OIDC_ISSUER_URI = "http://localhost:8081/realms/datapulse";
-const KEYCLOAK_TOKEN_URL = "http://localhost:8081/realms/datapulse/protocol/openid-connect/token";
-const KEYCLOAK_CERTS_URL = "http://localhost:8081/realms/datapulse/protocol/openid-connect/certs";
-const API_BASE = "http://localhost:8080/api/v1";
+const KEYCLOAK_PORT = process.env.STAGING_KEYCLOAK_PORT || "8081";
+const WEB_PORT = process.env.STAGING_WEB_PORT || "8080";
+const OIDC_ISSUER_URI = `http://localhost:${KEYCLOAK_PORT}/realms/datapulse`;
+const KEYCLOAK_TOKEN_URL = `http://localhost:${KEYCLOAK_PORT}/realms/datapulse/protocol/openid-connect/token`;
+const KEYCLOAK_CERTS_URL = `http://localhost:${KEYCLOAK_PORT}/realms/datapulse/protocol/openid-connect/certs`;
+const API_BASE = `http://localhost:${WEB_PORT}/api/v1`;
 
 // Mirrors tools/staging.mjs's exported STAGING (reproducible tenant/subject UUIDs).
 const STAGING = {

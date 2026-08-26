@@ -103,6 +103,26 @@ public class DeliveryService {
                 snapshotId, "delivery-ack.recorded.v1", idempotencyKey, 0, "consumer acknowledgement", payload));
     }
 
+    public UUID saveChannel(CommandContext context, UUID idempotencyKey, UUID subscriptionId,
+                            String channelType, Map<String, Object> transportConfig, String format, String reason) {
+        var payload = new HashMap<String, Object>();
+        payload.put("subscriptionId", subscriptionId);
+        payload.put("channelType", channelType);
+        payload.put("transportConfig", transportConfig);
+        putIfPresent(payload, "format", format);
+        payload.put("reason", reason);
+        return gateway.execute(new CommandGateway.Command(context, "save-delivery-channel", "delivery-subscription",
+                subscriptionId, "delivery-channel.updated.v1", idempotencyKey, 0, reason, payload));
+    }
+
+    public UUID enqueuePush(CommandContext context, UUID idempotencyKey, UUID subscriptionId, String reason) {
+        var payload = new HashMap<String, Object>();
+        payload.put("subscriptionId", subscriptionId);
+        payload.put("reason", reason);
+        return gateway.execute(new CommandGateway.Command(context, "enqueue-delivery-push", "delivery-subscription",
+                subscriptionId, "delivery.push.due.v1", idempotencyKey, 0, reason, payload));
+    }
+
     private static void putIfPresent(Map<String, Object> payload, String key, Object value) {
         if (value != null) {
             payload.put(key, value);

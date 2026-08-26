@@ -9,9 +9,14 @@ import io.datapulse.identity.api.Candidate;
 import io.datapulse.identity.api.ClusterValidator;
 import io.datapulse.identity.api.MatchDecision;
 import io.datapulse.identity.api.MatchingEngine;
+import io.datapulse.identity.api.NgramTokens;
+import io.datapulse.integrations.api.EmbeddingProvider;
 import io.datapulse.kernel.EntityId;
 import io.datapulse.kernel.TenantId;
 import io.datapulse.persistence.api.WorkerReadPort;
+import io.datapulse.persistence.api.SemanticTokenStore;
+import io.datapulse.persistence.api.MasteringPolicyReadPort;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -26,20 +31,38 @@ import org.springframework.stereotype.Component;
 public class MatchingHandler {
 
     private final WorkerReadPort worker;
+    private final SemanticTokenStore semanticTokens;
     private final ModelService models;
     private final CommandGateway gateway;
+    private final MasteringPolicyReadPort policies;
     private final int maxClusterSize;
+    private final EmbeddingProvider embeddingProvider;
+    private final boolean semanticRecallEnabled;
+    private final String semanticModelId;
+    private final long semanticModelVersion;
 
     public MatchingHandler(
             WorkerReadPort worker,
+            SemanticTokenStore semanticTokens,
             ModelService models,
             CommandGateway gateway,
-            @Value("${datapulse.pipeline.max-cluster-size}") int maxClusterSize
+            MasteringPolicyReadPort policies,
+            @Value("${datapulse.pipeline.max-cluster-size}") int maxClusterSize,
+            EmbeddingProvider embeddingProvider,
+            @Value("${datapulse.matching.semantic-recall.enabled:false}") boolean semanticRecallEnabled,
+            @Value("${datapulse.matching.semantic-recall.model-id:dp-ngram-v1}") String semanticModelId,
+            @Value("${datapulse.matching.semantic-recall.model-version:1}") long semanticModelVersion
     ) {
         this.worker = worker;
+        this.semanticTokens = semanticTokens;
         this.models = models;
         this.gateway = gateway;
+        this.policies = policies;
         this.maxClusterSize = maxClusterSize;
+        this.embeddingProvider = embeddingProvider;
+        this.semanticRecallEnabled = semanticRecallEnabled;
+        this.semanticModelId = semanticModelId;
+        this.semanticModelVersion = semanticModelVersion;
     }
 
     public void handle(EventEnvelope event) {
@@ -55,13 +78,46 @@ public class MatchingHandler {
         if (worker.masterOf(tenantId, versionRow.sourceRecordId()).isPresent()) {
             return;
         }
+        var recallTokens = NgramTokens.tokensOf(versionRow.normalizedPayload());
+        semanticTokens.replace(tenantId, versionRow.sourceRecordId(), NgramTokens.MODEL_VERSION, recallTokens);
+        var semanticVector = embedIfEnabled(versionRow.normalizedPayload());
+        if (semanticVector != null) {
+            var payload = new HashMap<String, Object>();
+            payload.put("sourceRecordId", versionRow.sourceRecordId());
+            payload.put("sourceRecordVersionId", versionRow.sourceRecordVersionId());
+            payload.put("modelId", semanticModelId);
+            payload.put("modelVersion", semanticModelVersion);
+            payload.put("vector", semanticVector);
+            gateway.execute(new CommandGateway.Command(
+                    WorkerCommandContexts.contextFor(event, ConsumerNames.MATCHING),
+                    "upsert-embedding", "source-record-version", versionRow.sourceRecordVersionId(),
+                    "embedding.upserted.v1",
+                    WorkerCommandContexts.deterministicKey(event, "upsert-embedding"),
+                    0, "semantic recall", payload));
+        }
         var model = models.publishedModel(tenantId, versionRow.canonicalEntityType()).orElse(null);
         if (model == null) {
             addMembership(event, versionRow.canonicalEntityType(), versionRow.sourceRecordId(), null, "no published model; standalone master");
             return;
         }
+        // W7 codelist template: matching.disabled models never run the duplicate pipeline;
+        // each source record becomes its own standalone master (matching off, T14).
+        if (model.matching().disabled()) {
+            addMembership(event, versionRow.canonicalEntityType(), versionRow.sourceRecordId(), null, "matching disabled (codelist)");
+            return;
+        }
         var newCandidate = new Candidate(new EntityId(versionRow.sourceRecordId()), versionRow.normalizedPayload());
         var candidates = collectCandidates(tenantId, model, versionRow);
+        addSemanticCandidates(tenantId, versionRow, candidates);
+        if (semanticVector != null) {
+            for (var row : worker.semanticCandidates(
+                    tenantId, versionRow.canonicalEntityType(), semanticModelId, semanticModelVersion, semanticVector, 20)) {
+                if (!row.sourceRecordId().equals(versionRow.sourceRecordId())) {
+                    candidates.putIfAbsent(row.sourceRecordId(), new WorkerReadPort.CandidateRow(
+                            row.sourceRecordId(), row.sourceRecordVersionId(), row.sourceSystem(), row.normalizedPayload()));
+                }
+            }
+        }
         UUID autoTargetMaster = null;
         UUID autoPairRecord = null;
         for (var candidateRow : candidates.values()) {
@@ -117,6 +173,39 @@ public class MatchingHandler {
         return candidates;
     }
 
+    private List<Float> embedIfEnabled(Map<String, Object> payload) {
+        if (!semanticRecallEnabled) return null;
+        var text = payload.values().stream().map(String::valueOf).collect(Collectors.joining(" "));
+        var vector = embeddingProvider.embed(text);
+        var values = new ArrayList<Float>(vector.length);
+        for (float value : vector) values.add(value);
+        return List.copyOf(values);
+    }
+
+    private void addSemanticCandidates(TenantId tenantId, WorkerReadPort.SourceVersionRow versionRow,
+                                       Map<UUID, WorkerReadPort.CandidateRow> candidates) {
+        var tokens = NgramTokens.tokensOf(versionRow.normalizedPayload());
+        for (var candidateId : semanticTokens.candidates(
+                tenantId,
+                versionRow.sourceRecordId(),
+                versionRow.canonicalEntityType(),
+                tokens,
+                25
+        )) {
+            if (candidates.containsKey(candidateId)) {
+                continue;
+            }
+            worker.latestSourceVersion(tenantId, candidateId).ifPresent(candidateVersion -> {
+                candidates.put(candidateId, new WorkerReadPort.CandidateRow(
+                        candidateVersion.sourceRecordId(),
+                        candidateVersion.sourceRecordVersionId(),
+                        candidateVersion.sourceSystem(),
+                        candidateVersion.normalizedPayload()
+                ));
+            });
+        }
+    }
+
     private MatchDecision validateAgainstCluster(TenantId tenantId, EntityModel model, MatchDecision decision, Candidate candidate, UUID master) {
         if (master == null) {
             return decision;
@@ -140,12 +229,29 @@ public class MatchingHandler {
             case MatchDecision.CannotLink ignored -> "cannot-link";
             default -> "review-required";
         };
+        var model = models.publishedModel(event.tenantId(), entityType).orElse(null);
+        var domain = model == null ? null : model.domain();
+        var policyVersion = domain == null
+                ? null
+                : policies.latestPublishedVersion(event.tenantId(), domain, entityType).orElse(null);
         var explanations = decision.explanations().values().stream()
-                .map(explanation -> Map.<String, Object>of(
-                        "ruleId", explanation.ruleId(),
-                        "feature", explanation.feature(),
-                        "value", explanation.value(),
-                        "contribution", explanation.contribution()))
+                .map(explanation -> {
+                    var entry = new HashMap<String, Object>();
+                    entry.put("ruleId", explanation.ruleId());
+                    entry.put("feature", explanation.feature());
+                    entry.put("value", explanation.value());
+                    entry.put("contribution", explanation.contribution());
+                    if (model != null) {
+                        model.matching().features().stream()
+                                .filter(feature -> feature.id().equals(explanation.ruleId()))
+                                .findFirst()
+                                .ifPresent(feature -> entry.put("ruleVersion", feature.ruleVersion()));
+                    }
+                    if (policyVersion != null) {
+                        entry.put("policyVersion", policyVersion);
+                    }
+                    return entry;
+                })
                 .toList();
         var payload = new HashMap<String, Object>();
         payload.put("entityType", entityType);

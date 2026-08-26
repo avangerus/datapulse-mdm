@@ -65,13 +65,35 @@ public record EntityModel(
             Classification classification,
             boolean deprecated,
             boolean searchable,
-            String label
+            String label,
+            List<String> semanticTags,
+            String linkTarget,
+            String linkRole,
+            String archivePolicy
     ) {
         public AttributeDef {
             requireText(name, "attribute name");
             Objects.requireNonNull(type, "attribute type");
             Objects.requireNonNull(classification, "classification");
+            semanticTags = List.copyOf(semanticTags);
             // label is optional human-readable text; when present it must be plain text (no markup).
+            // Link semantics are additive (W7): only a LINK attribute may declare a target type or
+            // a role (e.g. "parent" for the canonical hierarchy). Legacy links stay valid with nulls.
+            if ((linkTarget != null || linkRole != null) && type != AttributeType.LINK) {
+                throw new IllegalArgumentException("linkTarget/linkRole are only valid on a link attribute: " + name);
+            }
+            if (linkTarget != null && linkTarget.isBlank()) {
+                throw new IllegalArgumentException("linkTarget must not be blank: " + name);
+            }
+            if (linkRole != null && linkRole.isBlank()) {
+                throw new IllegalArgumentException("linkRole must not be blank: " + name);
+            }
+            if (archivePolicy != null && !"restrict".equals(archivePolicy) && !"flag".equals(archivePolicy)) {
+                throw new IllegalArgumentException("archivePolicy must be restrict or flag: " + name);
+            }
+            if (archivePolicy != null && type != AttributeType.LINK) {
+                throw new IllegalArgumentException("archivePolicy is only valid on a link attribute: " + name);
+            }
         }
 
         /** The human-readable label, falling back to the technical name when none is declared. */
@@ -104,8 +126,13 @@ public record EntityModel(
         }
     }
 
+    /**
+     * Canonical structural classes of the {@code datapulse.io/v2} model contract (five classes
+     * plus the read-only inherited {@code COMPOSITE} that losslessly carries legacy v1
+     * {@code object}/{@code collection} values; it cannot be created in a new v2 model).
+     */
     public enum AttributeType {
-        STRING, INTEGER, DECIMAL, BOOLEAN, DATE, INSTANT, OBJECT, COLLECTION, REFERENCE
+        TEXT, NUMBER, DATE, FLAG, LINK, COMPOSITE
     }
 
     public enum Classification {
@@ -125,15 +152,19 @@ public record EntityModel(
             List<List<String>> blockingKeys,
             List<RuleRef> features,
             Decision decision,
-            int maxClusterSize
+            int maxClusterSize,
+            boolean disabled
     ) {
         public MatchingConfig {
             blockingKeys = blockingKeys.stream().map(List::copyOf).toList();
-            if (blockingKeys.isEmpty()) throw new IllegalArgumentException("blockingKeys are required");
             features = List.copyOf(features);
-            if (features.isEmpty()) throw new IllegalArgumentException("features are required");
             Objects.requireNonNull(decision, "decision");
             if (maxClusterSize < 2) throw new IllegalArgumentException("maxClusterSize must allow at least a pair");
+            // W7 (codelist template): a disabled matching config legitimately has no blocking keys.
+            // Every non-disabled config keeps the Core invariant that at least one blocking key exists.
+            if (!disabled && blockingKeys.isEmpty()) {
+                throw new IllegalArgumentException("blockingKeys are required unless matching is disabled");
+            }
         }
     }
 

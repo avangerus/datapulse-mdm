@@ -1,0 +1,28 @@
+services:
+  # Throwaway source SQL Server used by tools/connector-pg-acceptance.mjs to prove the JDBC pull
+  # path against a second JDBC vendor. It lives only on the internal backend network; the
+  # application reaches it as source-mssql:1433, and no host port is ever exposed. Schema is
+  # created by the acceptance script after the server becomes healthy.
+  source-mssql:
+    image: mcr.microsoft.com/mssql/server:2022-CU23-ubuntu-22.04
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_PID: Developer
+      MSSQL_SA_PASSWORD: ${SOURCE_MSSQL_SA_PASSWORD:?SOURCE_MSSQL_SA_PASSWORD is required}
+    volumes:
+      - ../tools/connector-mssql-init:/init:ro
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P \"$$MSSQL_SA_PASSWORD\" -C -b -Q \"SELECT 1\" >/dev/null 2>&1 || /opt/mssql-tools/bin/sqlcmd -S localhost -U sa -P \"$$MSSQL_SA_PASSWORD\" -b -Q \"SELECT 1\" >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+      start_period: 20s
+    networks: [backend]
+    restart: unless-stopped
+
+  application:
+    environment:
+      # Secret value used only by the acceptance stack; the value never enters the database or API.
+      DATAPULSE_CONNECTOR_SECRET_SOURCE_MSSQL: ${SOURCE_MSSQL_PASSWORD:?SOURCE_MSSQL_PASSWORD is required}

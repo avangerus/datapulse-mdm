@@ -1,0 +1,109 @@
+services:
+  # Throwaway consumer-owned PostgreSQL replica used by tools/delivery-push-acceptance.mjs.
+  # It lives only on the internal backend network; the managed push worker reaches it as
+  # consumer-db:5432, and DataPulse never exposes its credentials to any other contour.
+  consumer-db:
+    image: postgres:18.4-alpine3.23
+    environment:
+      POSTGRES_DB: replica
+      POSTGRES_USER: replica_owner
+      POSTGRES_PASSWORD: ${CONSUMER_DB_PASSWORD:?CONSUMER_DB_PASSWORD is required}
+    volumes:
+      - ../tools/connector-consumer-init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid
+      - /run/postgresql:size=16m,noexec,nosuid
+    user: "999:999"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U replica_owner -d replica"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    networks: [backend]
+    restart: unless-stopped
+
+  # Throwaway consumer-owned MS SQL replica used by tools/delivery-push-acceptance.mjs. Schema
+  # is created by the acceptance script after the server becomes healthy; DataPulse reaches it
+  # as consumer-mssql:1433 on the internal network only.
+  consumer-mssql:
+    image: mcr.microsoft.com/mssql/server:2022-CU23-ubuntu-22.04
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_PID: Developer
+      MSSQL_SA_PASSWORD: ${CONSUMER_MSSQL_SA_PASSWORD:?CONSUMER_MSSQL_SA_PASSWORD is required}
+    volumes:
+      - ../tools/connector-mssql-consumer-init:/init:ro
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P \"$$MSSQL_SA_PASSWORD\" -C -b -Q \"SELECT 1\" >/dev/null 2>&1 || /opt/mssql-tools/bin/sqlcmd -S localhost -U sa -P \"$$MSSQL_SA_PASSWORD\" -b -Q \"SELECT 1\" >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+      start_period: 20s
+    networks: [backend]
+    restart: unless-stopped
+
+  # Throwaway consumer-owned SMB/CIFS share used by tools/delivery-push-acceptance.mjs. The
+  # writer account is consumer-only; DataPulse reaches it as consumer-smb:445 on the internal
+  # network. The share is force-root inside the throwaway container so the named volume needs no
+  # pre-created ownership; the outbound directory is created by the one-shot init container.
+  consumer-smb-init:
+    image: ghcr.io/servercontainers/samba:smbd-only-a3.24.1-s4.23.8-r0
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - "mkdir -p /exports/outbound"
+    volumes:
+      - consumer-smb-data:/exports
+    networks: [backend]
+    restart: "no"
+
+  consumer-smb:
+    image: ghcr.io/servercontainers/samba:smbd-only-a3.24.1-s4.23.8-r0
+    environment:
+      ACCOUNT_consumer: ${CONSUMER_SMB_PASSWORD:?CONSUMER_SMB_PASSWORD is required}
+      SAMBA_GLOBAL_CONFIG_min_SPACE_protocol: SMB2
+      SAMBA_VOLUME_CONFIG_share: |
+        [share]
+        path = /exports
+        valid users = consumer
+        read only = no
+        force user = root
+        force group = root
+        create mask = 0644
+        directory mask = 0755
+        browseable = yes
+    volumes:
+      - consumer-smb-data:/exports
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      consumer-smb-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "grep -q ':01BD ' /proc/net/tcp"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+    networks: [backend]
+    restart: unless-stopped
+
+  application:
+    environment:
+      # Managed push channel secrets, resolved only by the worker from the environment.
+      DATAPULSE_CONNECTOR_SECRET_CONSUMER_PG: ${CONSUMER_PG_PASSWORD:?CONSUMER_PG_PASSWORD is required}
+      DATAPULSE_CONNECTOR_SECRET_CONSUMER_SFTP: ${CONSUMER_SFTP_PASSWORD:?CONSUMER_SFTP_PASSWORD is required}
+      DATAPULSE_CONNECTOR_SECRET_CONSUMER_S3: ${CONSUMER_S3_PASSWORD:?CONSUMER_S3_PASSWORD is required}
+      DATAPULSE_CONNECTOR_SECRET_CONSUMER_MSSQL: ${CONSUMER_MSSQL_PASSWORD:?CONSUMER_MSSQL_PASSWORD is required}
+      DATAPULSE_CONNECTOR_SECRET_CONSUMER_SMB: ${CONSUMER_SMB_PASSWORD:?CONSUMER_SMB_PASSWORD is required}
+
+volumes:
+  consumer-smb-data:

@@ -7,10 +7,13 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.stream.Collectors;
 
 public final class JdbcWorkerReadPort implements WorkerReadPort {
 
@@ -42,6 +45,34 @@ public final class JdbcWorkerReadPort implements WorkerReadPort {
     }
 
     @Override
+    public Map<UUID, SourceVersionRow> latestSourceVersions(TenantId tenantId, Collection<UUID> sourceRecordIds) {
+        if (sourceRecordIds.isEmpty()) return Map.of();
+        return db.inTransaction(tenantId, connection -> {
+            var sql = """
+                    SELECT DISTINCT ON (srv.source_record_id)
+                           srv.id, srv.source_record_id, sr.source_system, sr.canonical_entity_type,
+                           srv.version, srv.schema_version, srv.received_at,
+                           srv.original_payload, srv.normalized_payload
+                      FROM mdm_data.source_record_version srv
+                      JOIN mdm_data.source_record sr ON sr.tenant_id = srv.tenant_id AND sr.id = srv.source_record_id
+                     WHERE srv.source_record_id = ANY(?)
+                     ORDER BY srv.source_record_id, srv.version DESC
+                    """;
+            try (var statement = connection.prepareStatement(sql)) {
+                statement.setArray(1, connection.createArrayOf("uuid", sourceRecordIds.toArray()));
+                try (var resultSet = statement.executeQuery()) {
+                    var rows = new LinkedHashMap<UUID, SourceVersionRow>();
+                    while (resultSet.next()) {
+                        var sourceRecordId = resultSet.getObject("source_record_id", UUID.class);
+                        rows.put(sourceRecordId, readSourceVersionRow(resultSet, sourceRecordId));
+                    }
+                    return rows;
+                }
+            }
+        });
+    }
+
+    @Override
     public Optional<SourceVersionRow> sourceVersionById(TenantId tenantId, UUID sourceRecordVersionId) {
         return db.inTransaction(tenantId, connection -> {
             var sql = """
@@ -55,6 +86,40 @@ public final class JdbcWorkerReadPort implements WorkerReadPort {
                 try (var resultSet = statement.executeQuery()) {
                     if (!resultSet.next()) return Optional.<SourceVersionRow>empty();
                     return Optional.of(readSourceVersionRow(resultSet, resultSet.getObject("source_record_id", UUID.class)));
+                }
+            }
+        });
+    }
+
+    @Override
+    public List<SemanticCandidate> semanticCandidates(
+            TenantId tenantId, String entityType, String modelId, long modelVersion, List<Float> vector, int limit) {
+        if (vector == null || vector.isEmpty()) return List.of();
+        return db.inTransaction(tenantId, connection -> {
+            var sql = """
+                    SELECT source_record_id, source_record_version_id, source_system, normalized_payload, distance
+                      FROM mdm_api.semantic_candidates(?, ?, ?, ?, ?::jsonb, ?)
+                    """;
+            var vectorJson = vector.stream().map(String::valueOf).collect(Collectors.joining(",", "[", "]"));
+            try (var statement = connection.prepareStatement(sql)) {
+                statement.setObject(1, tenantId.value());
+                statement.setString(2, entityType);
+                statement.setString(3, modelId);
+                statement.setLong(4, modelVersion);
+                statement.setString(5, vectorJson);
+                statement.setInt(6, limit);
+                try (var resultSet = statement.executeQuery()) {
+                    var rows = new ArrayList<SemanticCandidate>();
+                    while (resultSet.next()) {
+                        rows.add(new SemanticCandidate(
+                                resultSet.getObject("source_record_id", UUID.class),
+                                resultSet.getObject("source_record_version_id", UUID.class),
+                                resultSet.getString("source_system"),
+                                JsonCodec.parseObject(resultSet.getString("normalized_payload")),
+                                resultSet.getDouble("distance")
+                        ));
+                    }
+                    return List.copyOf(rows);
                 }
             }
         });

@@ -68,6 +68,9 @@ public class OpsMetrics implements AutoCloseable {
     private final AtomicLong reclaimedPending = new AtomicLong();
     private final AtomicLong deadLetterEvents = new AtomicLong();
     private final AtomicLong dbSizeBytes = new AtomicLong();
+    private final AtomicLong sourceFreshnessTotal = new AtomicLong();
+    private final AtomicLong sourceFreshnessStale = new AtomicLong();
+    private final AtomicLong sourceFreshnessOldestSeconds = new AtomicLong();
     private final AtomicLong refreshLastSuccessEpoch = new AtomicLong();
 
     private final AtomicLong databaseUp = new AtomicLong();
@@ -170,6 +173,14 @@ public class OpsMetrics implements AutoCloseable {
         Gauge.builder("datapulse.delivery.dead.letter.events", deadLetterEvents, AtomicLong::get)
                 .description("Distinct currently-quarantined publication triples — must stay 0").register(registry);
         Gauge.builder("datapulse.db.size.bytes", dbSizeBytes, AtomicLong::get).register(registry);
+        Gauge.builder("datapulse.connectors.source.freshness.total", sourceFreshnessTotal, AtomicLong::get)
+                .description("Active JDBC-pull sources with a freshness expectation").register(registry);
+        Gauge.builder("datapulse.connectors.source.freshness.stale", sourceFreshnessStale, AtomicLong::get)
+                .description("Sources whose data is older than the operator's freshness expectation — must stay 0")
+                .register(registry);
+        Gauge.builder("datapulse.connectors.source.freshness.oldest.seconds", sourceFreshnessOldestSeconds, AtomicLong::get)
+                .description("Age of the oldest stale source; a rising value means nobody is triaging")
+                .register(registry);
         Gauge.builder("datapulse.ops.refresh.last.success.epoch.seconds", refreshLastSuccessEpoch, AtomicLong::get)
                 .description("Epoch seconds of the last successful observability refresh sweep").register(registry);
 
@@ -228,6 +239,10 @@ public class OpsMetrics implements AutoCloseable {
             reclaimedPending.set(summary.reclaimedPendingCleanup());
             deadLetterEvents.set(summary.deadLetterEvents());
             dbSizeBytes.set(summary.dbSizeBytes());
+            var freshness = ops.sourceFreshness();
+            sourceFreshnessTotal.set(freshness.sourcesTotal());
+            sourceFreshnessStale.set(freshness.staleSources());
+            sourceFreshnessOldestSeconds.set(Math.round(freshness.oldestStaleSeconds()));
             refreshLastSuccessEpoch.set(System.currentTimeMillis() / 1000);
         } catch (RuntimeException exception) {
             refreshFailures.increment();

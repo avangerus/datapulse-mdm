@@ -47,7 +47,7 @@ public class ModelController {
     }
 
     @GetMapping
-    @PreAuthorize("hasAuthority('SCOPE_mdm:read')")
+    @PreAuthorize("hasAnyAuthority('SCOPE_mdm:read', 'SCOPE_mdm:delivery-admin')")
     public ModelPageResponse listModels(
             @AuthenticationPrincipal Jwt jwt,
             @RequestParam(required = false) Integer pageSize,
@@ -63,7 +63,7 @@ public class ModelController {
     }
 
     @GetMapping("/{modelId}")
-    @PreAuthorize("hasAuthority('SCOPE_mdm:read')")
+    @PreAuthorize("hasAnyAuthority('SCOPE_mdm:read', 'SCOPE_mdm:delivery-admin')")
     public ModelDefinitionResponse getModel(@AuthenticationPrincipal Jwt jwt, @PathVariable String modelId) {
         var tenant = requestContexts.tenantOf(jwt);
         var view = models.latestPublished(tenant, modelId)
@@ -149,7 +149,7 @@ public class ModelController {
     }
 
     @GetMapping("/{modelId}/versions")
-    @PreAuthorize("hasAuthority('SCOPE_mdm:read')")
+    @PreAuthorize("hasAnyAuthority('SCOPE_mdm:read', 'SCOPE_mdm:delivery-admin')")
     public ModelVersionPageResponse listModelVersions(
             @AuthenticationPrincipal Jwt jwt,
             @PathVariable String modelId,

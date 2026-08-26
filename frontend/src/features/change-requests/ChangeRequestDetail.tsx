@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { navigate } from "../../platform/router";
 import { invoke, invokeWithMeta } from "../../platform/http";
-import { mutationContext, readContext } from "../../platform/session";
+import { canDecideChanges, canSubmitChanges, mutationContext, readContext } from "../../platform/session";
 import type { AcceptedCommand, ChangeRequestDetail as ChangeRequestDetailData } from "../../shared/api-types";
 import { useApiMutation, useApiQuery, type MutationState } from "../../shared/use-api";
 import { label } from "../../shared/i18n";
@@ -110,13 +110,17 @@ function ChangeRequestDetailContent(props: ChangeRequestDetailContentProps) {
       {detail.status === "draft" || detail.status === "submitted" || detail.status === "approved" ? (
         <Panel title="Действия">
           {detail.status === "draft" ? (
-            <div className="dp-actions">
-              <button className="dp-button" disabled={props.busy} onClick={() => props.onAction("submit")}>
-                Отправить на согласование
-              </button>
-            </div>
+            canSubmitChanges() ? (
+              <div className="dp-actions">
+                <button className="dp-button" disabled={props.busy} onClick={() => props.onAction("submit")}>
+                  Отправить на согласование
+                </button>
+              </div>
+            ) : (
+              <p className="dp-field-hint">У вашей учётной записи нет права отправлять заявку на согласование (mdm:change).</p>
+            )
           ) : null}
-          {detail.status === "submitted" ? (
+          {detail.status === "submitted" && canDecideChanges() ? (
             <>
               <ReasonField label="Причина решения" value={props.reason} onChange={props.onReasonChange} rows={3} />
               <div className="dp-actions">
@@ -129,12 +133,15 @@ function ChangeRequestDetailContent(props: ChangeRequestDetailContentProps) {
               </div>
             </>
           ) : null}
-          {detail.status === "approved" ? (
+          {detail.status === "approved" && canDecideChanges() ? (
             <div className="dp-actions">
               <button className="dp-button" disabled={props.busy} onClick={() => props.onAction("publish")}>
                 Опубликовать
               </button>
             </div>
+          ) : null}
+          {detail.status !== "draft" && !canDecideChanges() ? (
+            <p className="dp-field-hint">Для принятия решения по заявке нужна роль стюарда (mdm:steward).</p>
           ) : null}
           <MutationStatus state={props.mutationState} doneMessage="Команда принята" />
         </Panel>

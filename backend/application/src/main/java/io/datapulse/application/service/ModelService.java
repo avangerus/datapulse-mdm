@@ -1,6 +1,7 @@
 package io.datapulse.application.service;
 
 import io.datapulse.controlplane.api.EntityModel;
+import io.datapulse.controlplane.api.TagDerivedDefaults;
 import io.datapulse.kernel.TenantId;
 import io.datapulse.persistence.api.ModelReadPort;
 import java.util.Optional;
@@ -17,6 +18,6 @@ public class ModelService {
 
     public Optional<EntityModel> publishedModel(TenantId tenantId, String entityType) {
         return models.latestPublished(tenantId, entityType)
-                .map(version -> EntityModel.parse(version.definition()));
+                .map(version -> TagDerivedDefaults.augment(EntityModel.parse(version.definition())));
     }
 }

@@ -115,7 +115,10 @@ public class SourceController {
 
     private static SourceSystemResponse toSystem(SourceConfigReadPort.SourceSystemView view) {
         return new SourceSystemResponse(view.id(), view.code(), view.name(), view.description(),
-                view.connectionType(), view.status(), view.createdAt().toString());
+                view.connectionType(), view.status(), view.createdAt().toString(),
+                view.transportConfig(), view.scheduleSeconds(), view.freshnessExpectedSeconds(),
+                view.lastRunAt() == null ? null : view.lastRunAt().toString(),
+                view.lastRunStatus(), view.lastRunError(), view.lastRunBatchId());
     }
 
     private static SourceObjectResponse toObject(SourceConfigReadPort.SourceObjectView view) {
@@ -126,7 +129,7 @@ public class SourceController {
     public record CreateSourceSystemRequest(
             @NotBlank @Size(min = 1, max = 200) String name,
             @Size(max = 2000) String description,
-            @NotBlank @Pattern(regexp = "^(csv-file|rest-api)$") String connectionType,
+            @NotBlank @Pattern(regexp = "^(csv-file|rest-api|jdbc-pull|file-sftp|file-s3|file-smb)$") String connectionType,
             @NotBlank @Size(min = 3, max = 2000) String reason
     ) {
     }
@@ -141,7 +144,10 @@ public class SourceController {
     }
 
     public record SourceSystemResponse(UUID id, String code, String name, String description,
-                                       String connectionType, String status, String createdAt) {
+                                       String connectionType, String status, String createdAt,
+                                       Object transportConfig, Integer scheduleSeconds,
+                                       Integer freshnessExpectedSeconds, String lastRunAt,
+                                       String lastRunStatus, String lastRunError, UUID lastRunBatchId) {
     }
 
     public record SourceSystemPageResponse(List<SourceSystemResponse> items) {

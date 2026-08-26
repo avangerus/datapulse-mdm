@@ -23,7 +23,7 @@ function count(state: QueryState<{ items: readonly unknown[]; nextPageToken?: st
   return state.data.nextPageToken === undefined ? String(shown) : `${shown}+`;
 }
 
-export function OverviewScreen(_props: OverviewScreenProps) {
+export function OverviewScreen(props: OverviewScreenProps) {
   const catalog = useModelCatalog();
   const modelsQuery = useApiQuery(() => loadCatalogue(), []);
   const duplicatesQuery = useApiQuery(
@@ -56,6 +56,12 @@ export function OverviewScreen(_props: OverviewScreenProps) {
           Найти запись
         </button>
       </div>
+
+      {props.route.query["notice"] === undefined ? null : (
+        <div className="dp-scope-chip" role="status">
+          {props.route.query["notice"]}
+        </div>
+      )}
 
       {canConfigureSources() ? (
         <div className="dp-scope-chip">

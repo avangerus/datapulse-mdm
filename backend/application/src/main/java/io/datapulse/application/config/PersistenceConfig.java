@@ -4,16 +4,24 @@ import io.datapulse.delivery.api.OutboxReadPort;
 import io.datapulse.persistence.api.AtomicMutationStore;
 import io.datapulse.persistence.api.ChangeReadPort;
 import io.datapulse.persistence.api.DeliveryReadPort;
+import io.datapulse.persistence.api.DeliveryPushPort;
 import io.datapulse.persistence.api.IngestionReadPort;
 import io.datapulse.persistence.api.MasterDataReadPort;
 import io.datapulse.persistence.api.ApprovalReadPort;
+import io.datapulse.persistence.api.ConnectorRunStore;
+import io.datapulse.persistence.api.ConnectorAbsenceStore;
+import io.datapulse.persistence.api.ConnectorManifestStore;
+import io.datapulse.persistence.api.ConnectorSchedulerPort;
+import io.datapulse.persistence.api.SemanticTokenStore;
 import io.datapulse.persistence.api.ModelReadPort;
+import io.datapulse.persistence.api.MasteringPolicyReadPort;
 import io.datapulse.persistence.api.OpsReadPort;
 import io.datapulse.persistence.api.OverrideReadPort;
 import io.datapulse.persistence.api.Persistence;
 import io.datapulse.persistence.api.PersistenceFactory;
 import io.datapulse.persistence.api.QualityReadPort;
 import io.datapulse.persistence.api.SourceConfigReadPort;
+import io.datapulse.persistence.api.StructuresReadPort;
 import io.datapulse.persistence.api.StewardshipReadPort;
 import io.datapulse.persistence.api.WorkerReadPort;
 import org.springframework.beans.factory.annotation.Value;
@@ -55,6 +63,11 @@ public class PersistenceConfig {
     }
 
     @Bean
+    StructuresReadPort structuresReadPort(Persistence persistence) {
+        return persistence.structures();
+    }
+
+    @Bean
     StewardshipReadPort stewardshipReadPort(Persistence persistence) {
         return persistence.stewardship();
     }
@@ -67,6 +80,11 @@ public class PersistenceConfig {
     @Bean
     DeliveryReadPort deliveryReadPort(Persistence persistence) {
         return persistence.delivery();
+    }
+
+    @Bean
+    DeliveryPushPort deliveryPushPort(Persistence persistence) {
+        return persistence.deliveryPush();
     }
 
     @Bean
@@ -110,6 +128,31 @@ public class PersistenceConfig {
     }
 
     @Bean
+    ConnectorRunStore connectorRunStore(Persistence persistence) {
+        return persistence.connectorRuns();
+    }
+
+    @Bean
+    ConnectorAbsenceStore connectorAbsenceStore(Persistence persistence) {
+        return persistence.connectorAbsences();
+    }
+
+    @Bean
+    ConnectorManifestStore connectorManifestStore(Persistence persistence) {
+        return persistence.connectorManifests();
+    }
+
+    @Bean
+    ConnectorSchedulerPort connectorSchedulerPort(Persistence persistence) {
+        return persistence.connectorScheduler();
+    }
+
+    @Bean
+    SemanticTokenStore semanticTokenStore(Persistence persistence) {
+        return persistence.semanticTokens();
+    }
+
+    @Bean
     OpsReadPort opsReadPort(Persistence persistence) {
         return persistence.ops();
     }
@@ -117,5 +160,10 @@ public class PersistenceConfig {
     @Bean
     io.datapulse.persistence.api.PipelineOpsPort pipelineOpsPort(Persistence persistence) {
         return persistence.pipelineOps();
+    }
+
+    @Bean
+    MasteringPolicyReadPort masteringPolicyReadPort(Persistence persistence) {
+        return persistence.masteringPolicies();
     }
 }

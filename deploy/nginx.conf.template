@@ -21,6 +21,18 @@ server {
     proxy_set_header X-Request-Id $request_id;
   }
 
+  # The SPA entrypoint must never be served stale after a redeploy: its hashed asset names change,
+  # and a cached index.html would reference removed files (broken UI). Hashed assets are immutable.
+  location = /index.html {
+    root /usr/share/nginx/html;
+    add_header Cache-Control "no-store, no-cache, must-revalidate";
+  }
+
+  location /assets/ {
+    root /usr/share/nginx/html;
+    add_header Cache-Control "public, max-age=31536000, immutable";
+  }
+
   location / {
     root /usr/share/nginx/html;
     try_files $uri $uri/ /index.html;

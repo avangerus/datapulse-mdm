@@ -73,4 +73,19 @@ public final class JdbcOpsReadPort implements OpsReadPort {
             }
         });
     }
+
+    @Override
+    public SourceFreshness sourceFreshness() {
+        return workerDb.inTransaction(null, connection -> {
+            var sql = "SELECT sources_total, stale_sources, oldest_stale_seconds"
+                    + " FROM mdm_api.ops_source_freshness()";
+            try (var statement = connection.prepareStatement(sql); var resultSet = statement.executeQuery()) {
+                resultSet.next();
+                return new SourceFreshness(
+                        resultSet.getLong("sources_total"),
+                        resultSet.getLong("stale_sources"),
+                        resultSet.getDouble("oldest_stale_seconds"));
+            }
+        });
+    }
 }

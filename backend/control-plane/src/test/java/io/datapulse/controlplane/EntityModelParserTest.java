@@ -97,10 +97,76 @@ final class EntityModelParserTest {
     }
 
     @Test
-    void rejectsWrongApiVersion() {
+    void rejectsUnknownApiVersion() {
+        var definition = supplierDefinition();
+        definition.put("apiVersion", "datapulse.io/v3");
+        assertThrows(ModelFormatException.class, () -> EntityModel.parse(definition));
+    }
+
+    @Test
+    void v1DefinitionMapsLosslesslyToCanonicalClasses() {
+        var model = EntityModel.parse(supplierDefinition());
+        assertEquals(EntityModel.AttributeType.TEXT, model.attribute("legalName").type());
+        assertEquals(EntityModel.AttributeType.TEXT, model.attribute("taxId").type());
+        assertEquals(EntityModel.AttributeType.COMPOSITE, model.attribute("legalAddress").type());
+        assertEquals(List.of(), model.attribute("legalName").semanticTags());
+    }
+
+    @Test
+    void acceptsV2ContractWithClassesAndSemanticTags() {
         var definition = supplierDefinition();
         definition.put("apiVersion", "datapulse.io/v2");
+        definition.put("attributes", List.of(
+                Map.of("name", "legalName", "type", "text", "required", true, "classification", "internal",
+                        "semanticTags", List.of("legal-name")),
+                Map.of("name", "taxId", "type", "text", "required", true, "classification", "confidential",
+                        "semanticTags", List.of("inn")),
+                Map.of("name", "foundedAt", "type", "date", "required", false, "classification", "internal"),
+                Map.of("name", "headcount", "type", "number", "required", false, "classification", "internal")
+        ));
+        var model = EntityModel.parse(definition);
+        assertEquals(EntityModel.AttributeType.TEXT, model.attribute("legalName").type());
+        assertEquals(List.of("legal-name"), model.attribute("legalName").semanticTags());
+        assertEquals(List.of("inn"), model.attribute("taxId").semanticTags());
+        assertEquals(EntityModel.AttributeType.DATE, model.attribute("foundedAt").type());
+        assertEquals(EntityModel.AttributeType.NUMBER, model.attribute("headcount").type());
+    }
+
+    @Test
+    void rejectsInvalidSemanticTag() {
+        var definition = supplierDefinition();
+        definition.put("apiVersion", "datapulse.io/v2");
+        definition.put("attributes", List.of(
+                Map.of("name", "legalName", "type", "text", "required", true, "classification", "internal",
+                        "semanticTags", List.of("Legal Name")),
+                Map.of("name", "taxId", "type", "text", "required", true, "classification", "confidential")
+        ));
         assertThrows(ModelFormatException.class, () -> EntityModel.parse(definition));
+    }
+
+    @Test
+    void rejectsCompositeInNewV2Model() {
+        var definition = supplierDefinition();
+        definition.put("apiVersion", "datapulse.io/v2");
+        definition.put("attributes", List.of(
+                Map.of("name", "legalName", "type", "text", "required", true, "classification", "internal"),
+                Map.of("name", "legalAddress", "type", "composite", "required", false, "classification", "internal")
+        ));
+        assertThrows(ModelFormatException.class, () -> EntityModel.parse(definition));
+    }
+
+    @Test
+    void unknownSemanticTagFailsValidation() {
+        var definition = supplierDefinition();
+        definition.put("apiVersion", "datapulse.io/v2");
+        definition.put("attributes", List.of(
+                Map.of("name", "legalName", "type", "text", "required", true, "classification", "internal",
+                        "semanticTags", List.of("mystery-tag")),
+                Map.of("name", "taxId", "type", "text", "required", true, "classification", "confidential")
+        ));
+        var issues = ModelValidation.validate(definition);
+        assertTrue(issues.stream().anyMatch(issue ->
+                issue.path().equals("/attributes") && issue.message().contains("mystery-tag")));
     }
 
     @Test
@@ -219,5 +285,150 @@ final class EntityModelParserTest {
         ));
         var issues = ModelValidation.validate(definition);
         assertEquals(1, issues.size());
+    }
+
+    @Test
+    void v2LinkAttributesParseTargetAndRole() {
+        var definition = supplierDefinition();
+        definition.put("apiVersion", "datapulse.io/v2");
+        definition.put("attributes", List.of(
+                Map.of("name", "legalName", "type", "text", "required", true, "classification", "internal"),
+                Map.of("name", "taxId", "type", "text", "required", true, "classification", "confidential"),
+                Map.of("name", "registrationNumber", "type", "text", "required", false, "classification", "confidential"),
+                Map.of("name", "unitType", "type", "link", "required", false, "classification", "internal",
+                        "linkTarget", "unit-type"),
+                Map.of("name", "parent", "type", "link", "required", false, "classification", "internal",
+                        "linkTarget", "supplier", "linkRole", "parent")
+        ));
+        var model = EntityModel.parse(definition);
+        assertEquals("unit-type", model.attribute("unitType").linkTarget());
+        assertEquals(null, model.attribute("unitType").linkRole());
+        assertEquals("supplier", model.attribute("parent").linkTarget());
+        assertEquals("parent", model.attribute("parent").linkRole());
+        assertEquals(List.of(), ModelValidation.validate(definition));
+    }
+
+    @Test
+    void v2MatchingDisabledAllowsCodelistShape() {
+        var definition = supplierDefinition();
+        definition.put("apiVersion", "datapulse.io/v2");
+        definition.put("attributes", List.of(
+                Map.of("name", "legalName", "type", "text", "required", true, "classification", "internal"),
+                Map.of("name", "taxId", "type", "text", "required", true, "classification", "confidential")
+        ));
+        definition.put("matching", Map.of(
+                "blockingKeys", List.of(),
+                "features", List.of(),
+                "decision", Map.of("autoMatchAt", 100, "reviewAt", 65, "conflictFeatures", List.of()),
+                "disabled", true
+        ));
+        var model = EntityModel.parse(definition);
+        assertTrue(model.matching().disabled());
+        assertTrue(model.matching().blockingKeys().isEmpty());
+        assertEquals(List.of(), ModelValidation.validate(definition));
+    }
+
+    @Test
+    void negativeParentRoleRequiresOwnEntityTypeTarget() {
+        var definition = supplierDefinition();
+        definition.put("apiVersion", "datapulse.io/v2");
+        definition.put("attributes", List.of(
+                Map.of("name", "legalName", "type", "text", "required", true, "classification", "internal"),
+                Map.of("name", "parent", "type", "link", "required", false, "classification", "internal",
+                        "linkTarget", "other-type", "linkRole", "parent")
+        ));
+        var issues = ModelValidation.validate(definition);
+        assertTrue(issues.stream().anyMatch(issue ->
+                issue.path().equals("/attributes") && issue.message().contains("parent role")));
+    }
+
+    @Test
+    void negativeOnlyOneParentAttributeAllowed() {
+        var definition = supplierDefinition();
+        definition.put("apiVersion", "datapulse.io/v2");
+        definition.put("attributes", List.of(
+                Map.of("name", "legalName", "type", "text", "required", true, "classification", "internal"),
+                Map.of("name", "parentA", "type", "link", "required", false, "classification", "internal",
+                        "linkTarget", "supplier", "linkRole", "parent"),
+                Map.of("name", "parentB", "type", "link", "required", false, "classification", "internal",
+                        "linkTarget", "supplier", "linkRole", "parent")
+        ));
+        var issues = ModelValidation.validate(definition);
+        assertTrue(issues.stream().anyMatch(issue ->
+                issue.path().equals("/attributes") && issue.message().contains("only one parent")));
+    }
+
+    @Test
+    void negativeDisabledMatchingWithBlockingKeysRejected() {
+        var definition = supplierDefinition();
+        definition.put("apiVersion", "datapulse.io/v2");
+        definition.put("attributes", List.of(
+                Map.of("name", "legalName", "type", "text", "required", true, "classification", "internal"),
+                Map.of("name", "taxId", "type", "text", "required", true, "classification", "confidential")
+        ));
+        definition.put("matching", Map.of(
+                "blockingKeys", List.of(List.of("taxId")),
+                "features", List.of(),
+                "decision", Map.of("autoMatchAt", 100, "reviewAt", 65, "conflictFeatures", List.of()),
+                "disabled", true
+        ));
+        var issues = ModelValidation.validate(definition);
+        assertTrue(issues.stream().anyMatch(issue ->
+                issue.path().equals("/matching/blockingKeys") && issue.message().contains("must be empty")));
+    }
+
+    @Test
+    void negativeNonDisabledMatchingStillRequiresBlockingKeys() {
+        var definition = supplierDefinition();
+        definition.put("apiVersion", "datapulse.io/v2");
+        definition.put("attributes", List.of(
+                Map.of("name", "legalName", "type", "text", "required", true, "classification", "internal"),
+                Map.of("name", "taxId", "type", "text", "required", true, "classification", "confidential")
+        ));
+        definition.put("matching", Map.of(
+                "blockingKeys", List.of(),
+                "features", List.of(rule("taxIdExact", "exact", 100)),
+                "decision", Map.of("autoMatchAt", 100, "reviewAt", 65, "conflictFeatures", List.of())
+        ));
+        assertThrows(ModelFormatException.class, () -> EntityModel.parse(definition));
+    }
+
+    @Test
+    void v2LinkAttributeParsesArchivePolicy() {
+        var definition = supplierDefinition();
+        definition.put("apiVersion", "datapulse.io/v2");
+        definition.put("attributes", List.of(
+                Map.of("name", "legalName", "type", "text", "required", true, "classification", "internal"),
+                Map.of("name", "taxId", "type", "text", "required", true, "classification", "confidential"),
+                Map.of("name", "registrationNumber", "type", "text", "required", false, "classification", "confidential"),
+                Map.of("name", "unitType", "type", "link", "required", false, "classification", "internal",
+                        "linkTarget", "unit-type", "archivePolicy", "flag")
+        ));
+        var model = EntityModel.parse(definition);
+        assertEquals("flag", model.attribute("unitType").archivePolicy());
+        assertEquals(List.of(), ModelValidation.validate(definition));
+    }
+
+    @Test
+    void negativeArchivePolicyOnlyOnLink() {
+        var definition = supplierDefinition();
+        definition.put("apiVersion", "datapulse.io/v2");
+        definition.put("attributes", List.of(
+                Map.of("name", "legalName", "type", "text", "required", true, "classification", "internal",
+                        "archivePolicy", "restrict")
+        ));
+        assertThrows(ModelFormatException.class, () -> EntityModel.parse(definition));
+    }
+
+    @Test
+    void negativeUnknownArchivePolicyRejected() {
+        var definition = supplierDefinition();
+        definition.put("apiVersion", "datapulse.io/v2");
+        definition.put("attributes", List.of(
+                Map.of("name", "legalName", "type", "text", "required", true, "classification", "internal"),
+                Map.of("name", "unitType", "type", "link", "required", false, "classification", "internal",
+                        "linkTarget", "unit-type", "archivePolicy", "delete")
+        ));
+        assertThrows(ModelFormatException.class, () -> EntityModel.parse(definition));
     }
 }
