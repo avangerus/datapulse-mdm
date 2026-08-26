@@ -5,7 +5,7 @@ RUN chown gradle:gradle /workspace
 USER 1000
 RUN gradle --no-daemon :backend:application:bootJar
 
-FROM eclipse-temurin:25.0.3_9-jre-alpine-3.23 AS runtime
+FROM eclipse-temurin:26-jre-alpine-3.24 AS runtime
 RUN addgroup -g 10001 datapulse && adduser -D -H -u 10001 -G datapulse datapulse
 WORKDIR /app
 COPY --from=build --chown=10001:10001 /workspace/backend/application/build/libs/*.jar /app/application.jar
