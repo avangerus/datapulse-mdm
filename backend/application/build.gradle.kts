@@ -27,7 +27,7 @@ dependencies {
   // reported GHSA-j92g-9f8w-j867 (HIGH) against the shipped driver — a silent channel-binding
   // authentication downgrade affecting 42.7.4 up to (excluding) 42.7.12. This is a patch-level
   // bump of one runtime driver, not a framework upgrade.
-  runtimeOnly("org.postgresql:postgresql:42.7.12")
+  runtimeOnly("org.postgresql:postgresql:42.7.13")
   runtimeOnly("com.microsoft.sqlserver:mssql-jdbc:12.8.1.jre11")
   runtimeOnly("com.github.mwiede:jsch:0.2.22")
   runtimeOnly("io.minio:minio:8.5.17")
